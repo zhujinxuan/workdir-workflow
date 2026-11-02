@@ -46,7 +46,7 @@ workdirs/kangping/2026-09-06-kangping-lineups-ppu-pipeline/
 └── ...
 ```
 
-**v3 rule:** `workdir-dag.yaml` is machine-managed — agents mutate it ONLY via the `workdir` CLI (`bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts ...`). The review loop lives in the agent↔user dialog; deliverables (tracked by directory convention: `outputs/` | `plots/` | `publish/`) are shown on the workdir page at `http://127.0.0.1:12721/w/{id}`.
+**v3 rule:** `workdir-dag.yaml` is machine-managed — agents mutate it ONLY via the `workdir` CLI (`bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts ...`). The review loop lives in the agent↔user dialog; deliverables (tracked by directory convention: `outputs/` | `plots/` | `publish/`) are inspected through the CLI — `workdir status` / `workdir doctor` summarize state and findings (the live web page at `12721` was retired with the frontend; ADR-0005).
 
 ## Script Execution
 
@@ -93,19 +93,19 @@ output_file.parent.mkdir(exist_ok=True)
 
 ## Creating a Workdir
 
-Always via the `workdir` CLI (never manual mkdir — the CLI writes workdir-dag.yaml and notifies the index service):
+Always via the `workdir` CLI (never manual mkdir — the CLI acquires the workdir lock and writes workdir-dag.yaml):
 
 ```bash
 # Create the workdir under the default root (project dir is created if missing)
 bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts new my-experiment --project kangping --skill <invoking-skill>
 
-# Add steps — run from inside the tool checkout so environment is captured (or pass --from-checkout)
+# Add steps to the main axis — run from inside the tool checkout so environment is captured (or pass --from-checkout)
 cd C:/Users/zhu_j/workspace/jz-toolshed
-bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts new-step profiles --workdir C:/Users/zhu_j/workspace/workdirs/kangping/<workdir> --description "Raw turbine profiles"
-bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts new-step extract --workdir ... --inputs "../step-00-profiles/profiles.parquet"
+bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts step new profiles --workdir C:/Users/zhu_j/workspace/workdirs/kangping/<workdir> --axis main --description "Raw turbine profiles"
+bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts step new extract --workdir ... --axis main --inputs "../step-00-profiles/profiles.parquet"
 ```
 
-The board at `http://127.0.0.1:12721` lists the workdir immediately (service must be running: `bun ~/.agents/skills/workdir-workflow/src/server/serve.ts`).
+There is no board or service: the workdir is immediately visible to the CLI and on disk (`workdir status` / plain reads). The live frontend was retired (ADR-0005).
 
 ## Common Patterns
 

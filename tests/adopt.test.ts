@@ -176,18 +176,23 @@ steps:
     mkdirSync(wd);
     writeFileSync(join(wd, 'workdir-dag.yaml'), 'version: [unclosed\n');
     const r = runCli(['adopt', wd, '--project', 'kangping', '--env-source', 'unknown'], root);
-    expect(r.code).toBe(1);
-    expect(JSON.parse(r.stderr).error).toContain('refusing to mutate');
+    expect(r.code).toBe(3);
+    const doc = JSON.parse(r.stdout);
+    expect(doc).toMatchObject({ ok: false, committed: false, reason: 'source-drift' });
+    expect(doc.error).toContain('refusing to mutate');
   });
 
   test('adopt under an archive root requires --branch-coupled', () => {
     const root = tmp();
     const wd = legacyWorkdir(root, '2026-09-08-legacy');
     const cfgPath = join(root, 'workdir.config.json');
-    writeFileSync(cfgPath, JSON.stringify({ port: 1, roots: {}, archiveRoots: [root] }));
+    writeFileSync(cfgPath, JSON.stringify({ roots: {}, archiveRoots: [root] }));
     const env = { WORKDIR_CONFIG: cfgPath };
 
     const blocked = runCli(['adopt', wd, '--project', 'kangping', '--env-source', 'unknown'], root, env);
+    // adopt is retained old-writer surface (final steady state): legacy roots
+    // keep the exit-1 archive gate; a v4 root refuses adopt with the upgrade
+    // instruction (exit 3 source drift).
     expect(blocked.code).toBe(1);
     expect(JSON.parse(blocked.stderr).error).toContain('--branch-coupled');
 

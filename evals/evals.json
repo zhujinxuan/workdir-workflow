@@ -3,68 +3,68 @@
   "evals": [
     {
       "id": 1,
-      "eval_name": "basic-workdir-creation",
-      "prompt": "/skills workdir : analyze turbine power curves from meteodyn data",
-      "expected_output": "Creates temp/YYYY-MM-DD-analyze-turbine-power-curves-from-meteodyn-data/ with input/, uv-*/output/, README.md and provides nu script command",
+      "eval_name": "v4-workdir-creation",
+      "prompt": "/skills workdir : analyze turbine power curves from meteodyn data — call the new workdir 'turbine-power-curves'",
+      "expected_output": "Runs `workdir new turbine-power-curves --project <p>` (exit 0), creating `<defaultRoot>/<project>/<date>-turbine-power-curves/` as a format-v4 workdir: workdir-dag.yaml with `version: 4`, the main axis owning the physical `axis-1-main/` folder, no server/service involved. Reports the created path and the operation uuid; legacy v3-era layout (flat steps only) is not produced.",
       "files": [],
       "assertions": [
         {
           "type": "file_exists",
-          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/README.md",
-          "description": "README.md created in dated workdir"
+          "path": "workdirs/*/*-turbine-power-curves/workdir-dag.yaml",
+          "description": "v4 workdir-dag.yaml created (version: 4) under the default workdirs root"
         },
         {
           "type": "directory_exists",
-          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/input",
-          "description": "input/ directory created"
-        },
-        {
-          "type": "directory_exists",
-          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/output",
-          "description": "output/ directory created"
-        },
-        {
-          "type": "directory_exists",
-          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/uv-*",
-          "description": "uv-* workspace directory created"
+          "path": "workdirs/*/*-turbine-power-curves/axis-1-main",
+          "description": "Main axis physical axis-1-main folder created"
         }
       ]
     },
     {
       "id": 2,
-      "eval_name": "experiment-setup-with-files",
-      "prompt": "I need to set up an experiment directory for batch processing GeoPackage files. I have some .gpkg files in my Downloads folder that I want to analyze.",
-      "expected_output": "Creates dated workdir with input/, output/, uv-*/ structure, explains how to copy files from Downloads to input/, provides nu script command",
+      "eval_name": "v4-step-and-doctor-flow",
+      "prompt": "I need a workdir for batch processing GeoPackage files — call it 'gpkg-batch-trial'. Add a raw-data step and a processing step inside the main axis, record what each consumes/produces, and confirm the workdir passes doctor.",
+      "expected_output": "Runs `workdir new gpkg-batch-trial --project <p>` (exit 0), then `workdir step new` twice under the main axis (exit 0 each; per-axis creation-order numbering under the workdir lock; `--skill` provenance tag), records inputs/outputs via `workdir step io`, and runs `workdir status`/`workdir doctor` (exit 0 — no blockers; doctor never repairs). Raw gpkg copies are never modified; steps land inside `axis-1-main/`.",
       "files": [],
       "assertions": [
         {
-          "type": "file_exists",
-          "path": "temp/*-batch-processing-geopackage-files/README.md",
-          "description": "Workdir created with descriptive name from context"
+          "type": "directory_exists",
+          "path": "workdirs/*/*-gpkg-batch-trial/axis-1-main/step-00-*",
+          "description": "Raw-data step directory created inside the main axis"
         },
         {
           "type": "directory_exists",
-          "path": "temp/*-batch-processing-geopackage-files/uv-*",
-          "description": "UV workspace created"
+          "path": "workdirs/*/*-gpkg-batch-trial/axis-1-main/step-01-*",
+          "description": "Second step directory created with per-axis numbering"
+        },
+        {
+          "type": "file_exists",
+          "path": "workdirs/*/*-gpkg-batch-trial/workdir-dag.yaml",
+          "description": "Machine-managed dag holds both steps (mutated only through the CLI, exit 0 on status)"
         }
       ]
     },
     {
       "id": 3,
-      "eval_name": "casual-workdir-request",
-      "prompt": "create a temp workspace for testing the new ppu calculation workflow",
-      "expected_output": "Creates temp/YYYY-MM-DD-testing-new-ppu-calculation-workflow/ with full structure (input/, output/, uv-*/, README.md)",
+      "eval_name": "legacy-refusal-and-convert",
+      "prompt": "Set up a conversion drill: hand-write a minimal legacy v3 workdir-dag.yaml (one step, per the v3 example in the FORMAT-SPEC legacy section — hand-writing is sanctioned only for this throwaway test fixture, call the workdir 'convert-drill'), then try running `workdir step new probe` on it, and bring it onto the current format with the CLI.",
+      "expected_output": "`workdir step new` on the v3 root refuses with exit 2 and the instruction `workdir convert --workdir <dir>` (nothing written). Then `workdir convert --workdir <dir>` exits 0: the dag becomes `version: 4` with every recorded step exactly once on the `main` axis, ids/paths/statuses verbatim, and the retained evidence journal `workdir-convert-journal/` (source-snapshot.yaml, candidate-v4.yaml, journal.json) is created at the workdir root. Re-running convert reports already-converted (a v4 root never reconverts); all non-md files stay byte-identical.",
       "files": [],
       "assertions": [
         {
-          "type": "directory_exists",
-          "path": "temp/*-testing-new-ppu-calculation-workflow",
-          "description": "Workdir created even with casual phrasing"
+          "type": "file_exists",
+          "path": "workdirs/*/*-convert-drill/workdir-convert-journal/journal.json",
+          "description": "Conversion journal manifest retained as historical evidence"
         },
         {
-          "type": "directory_exists",
-          "path": "temp/*-testing-new-ppu-calculation-workflow/uv-*",
-          "description": "UV workspace created"
+          "type": "file_exists",
+          "path": "workdirs/*/*-convert-drill/workdir-convert-journal/candidate-v4.yaml",
+          "description": "Deterministic v4 candidate recorded in the journal"
+        },
+        {
+          "type": "file_exists",
+          "path": "workdirs/*/*-convert-drill/workdir-dag.yaml",
+          "description": "Root replaced atomically with the v4 document (version: 4, steps on main)"
         }
       ]
     }

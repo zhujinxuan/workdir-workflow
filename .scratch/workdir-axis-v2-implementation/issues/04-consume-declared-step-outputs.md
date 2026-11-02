@@ -4,7 +4,7 @@
 
 **Blocked by:** 03 — Create and operate v4 axes and steps
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] New declared outputs have stable names and relative member paths, and same-axis inputs identify producer step/output through the public `step io` interface.
 - [ ] Managed consumers record canonical path, length and SHA-256 fingerprints before execution, integration or publication; missing fingerprints are unknown evidence rather than fresh.

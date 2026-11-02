@@ -1,3 +1,5 @@
 # Migration write-scope: workdir-dag.yaml and step *.md only
 
+**Note (2026-11-03):** format v4 (the axis workflow, ADR-0008) is now the current root format; the `workdir migrate` command named below is removed and the write-scope rule it established remains in force, binding `workdir convert` (plus its retained `workdir-convert-journal/` evidence) instead.
+
 `workdir migrate` may write only the workdir-root `workdir-dag.yaml` (and, when needed, step-level `*.md` files). It must never rename or move step folders and never touch non-md files (GPKG, parquet, xlsx, scripts, plots). QGIS projects and other external applications hold absolute references to those paths; a migration that moves bytes breaks living projects invisibly. Consequences: v2 step ids are literal existing directory names (legacy non-padded names like `step-0-raw-data` stay; zero-padding binds new steps only), all input/output paths carry over verbatim including absolute and cross-workdir references, and a mandatory safety test asserts non-md files are byte-identical after migration. Lint treats legacy folder names as a note, not an error.

@@ -4,7 +4,7 @@
 
 **Blocked by:** 09 — Diagnose integrity and freshness across scoped dependencies
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `workdir integrate` registers immutable exact-input→output integrations for explicit integration steps and never rewrites historical integrations.
 - [ ] `delivery target/show/deliver` supports named followed or pinned targets and a `review_required` policy without inferring targets from newest state or continuation lineage.

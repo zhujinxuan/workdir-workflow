@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 — Consume declared same-axis step outputs
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `result publish/show/select/supersede` stages selected declared members with a manual method, consumer README, optional contracts and the settled self-contained revision layout.
 - [ ] RFC 8785 manifests and canonical IDs bind exact inputs, method and member/README/contracts bytes; producer axis/step is registered without entering the hash preimage.

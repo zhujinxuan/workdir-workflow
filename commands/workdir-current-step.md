@@ -17,8 +17,8 @@ Do work in the current step: run scripts, generate outputs, analyze — and keep
 4. **Record what was produced via CLI**:
 
    ```bash
-   bun {SKILL}/src/cli/workdir.ts io <step-id> --outputs "outputs/result.parquet" --adhoc "plots/8760-curve.png"
-   bun {SKILL}/src/cli/workdir.ts step-status <step-id> done   # when the step is complete
+   bun {SKILL}/src/cli/workdir.ts step io <AXIS/STEP> --outputs "outputs/result.parquet" --adhoc "plots/8760-curve.png"
+   bun {SKILL}/src/cli/workdir.ts step status <AXIS/STEP> done   # when the step is complete
    ```
 
 5. **Update README** — Outputs table, prepend Timeline entry.
@@ -26,7 +26,7 @@ Do work in the current step: run scripts, generate outputs, analyze — and keep
 6. **Report** — work done, files produced, state changes recorded.
 
 **Guardrails**
-- Every produced file the DAG should know about goes through `io` — the index service's deliverables feed is only as good as these records.
+- Every produced file the DAG should know about goes through `step io` — `status`/`doctor` findings and the derived views are only as good as these records, and on v4 roots the what-shipped story is the delivery targets and their immutable delivery records.
 - Data deliverables in `outputs/`; images in `plots/`; reports in `publish/`.
-- If work reveals new inputs, record them (`io --inputs`) and update the README Inputs table.
+- If work reveals new inputs, record them (`step io --inputs`) and update the README Inputs table.
 - Timeline prepend-only.

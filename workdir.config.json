@@ -1,5 +1,4 @@
 {
-  "port": 12721,
   "activeDays": 7,
   "defaultRoot": "workdirs",
   "archiveRoots": [

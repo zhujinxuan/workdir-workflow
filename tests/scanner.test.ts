@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkdirConfig } from '../src/core/schema.ts';
-import { scanRoots } from '../src/server/scanner.ts';
+import { scanRoots } from '../src/core/scanner.ts';
 
 function writeDag(dir: string, yaml: string): void {
   mkdirSync(dir, { recursive: true });
@@ -30,7 +30,6 @@ ${project ? `project: ${project}\n` : ''}steps:
 /** Config shaped as ConfigSchema.parse outputs it (defaults filled). */
 function makeCfg(roots: Record<string, string>, defaultRoot?: string): WorkdirConfig {
   return {
-    port: 0,
     activeDays: 7,
     roots,
     archiveRoots: [],

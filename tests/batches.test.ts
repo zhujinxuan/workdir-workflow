@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assignBatches, BATCH_GAP_MS } from '../src/server/serve.ts';
+import { assignBatches, BATCH_GAP_MS } from '../src/core/derive.ts';
 
 type Raw = Parameters<typeof assignBatches>[0][number];
 const entry = (step: string, mtime: string | null, path = 'outputs/x.csv'): Raw => ({

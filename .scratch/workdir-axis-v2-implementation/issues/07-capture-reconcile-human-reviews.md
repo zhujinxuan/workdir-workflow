@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 — Publish and select immutable manual result revisions
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `review new/show/intake/resolve` creates per-result review instances with exact source revision/member provenance and independent editable live copies, never hardlinks.
 - [ ] Explicit intake respects Office/sharing locks, verifies hashes before and after capture, and allocates immutable per-review numbered snapshots without reuse.

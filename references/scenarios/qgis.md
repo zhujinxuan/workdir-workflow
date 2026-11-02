@@ -64,7 +64,7 @@ decisions/2026-05-24-turbine-layout/
     └── deliverable.dxf
 ```
 
-**v2 rule:** `workdir-dag.yaml` is machine-managed via the `workdir` CLI only. The review loop lives in the agent↔user dialog; deliverables (tracked by directory convention: `outputs/` | `plots/` | `publish/`) are shown on the workdir page at `http://127.0.0.1:12721/w/{id}`.
+**v2 rule:** `workdir-dag.yaml` is machine-managed via the `workdir` CLI only. The review loop lives in the agent↔user dialog; deliverables are tracked by directory convention (`outputs/` | `plots/` | `publish/`) and read straight from disk — there is no workdir page; the live frontend was retired (ADR-0005).
 
 ## Script Execution
 
@@ -239,14 +239,14 @@ step-03-publish/            ← DXF/GPKG deliverables
 
 ### Creating a New Decision Package
 
-Always via the `workdir` CLI (never manual mkdir — the CLI writes workdir-dag.yaml and notifies the index service):
+Always via the `workdir` CLI (never manual mkdir — the CLI acquires the workdir lock and writes workdir-dag.yaml):
 
 ```bash
 bun .agents/skills/workdir-workflow/src/cli/workdir.ts new turbine-layout --root <path-to-decisions> --skill <invoking-skill>
-cd decisions/2026-05-24-turbine-layout
-bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts new-step survey-data --description "Raw survey data"
-bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts new-step apply-constraints
-bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts new-step select-layout
+cd decisions/2026-05-24-turbine-layout/axis-1-main
+bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts step new survey-data --description "Raw survey data"
+bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts step new apply-constraints
+bun ~/.agents/skills/workdir-workflow/src/cli/workdir.ts step new select-layout
 ```
 
 Then add the Justfile by hand (scenario-specific, not CLI-managed).

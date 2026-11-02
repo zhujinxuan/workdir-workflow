@@ -4,15 +4,14 @@
   "private": true,
   "type": "module",
   "bin": {
-    "workdir": "src/cli/workdir.ts",
-    "workdir-index": "src/server/serve.ts"
+    "workdir": "src/cli/workdir.ts"
   },
   "scripts": {
     "test": "bun test",
-    "workdir": "bun src/cli/workdir.ts",
-    "serve": "bun src/server/serve.ts"
+    "workdir": "bun src/cli/workdir.ts"
   },
   "dependencies": {
+    "commander": "12",
     "yaml": "^2.5.1",
     "zod": "^3.23.8"
   },

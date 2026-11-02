@@ -1,7 +1,8 @@
 import { stringify } from 'yaml';
 import type { DagFile, ImportedFromEdge, StepEnvironment, StepSpec } from './schema.ts';
 
-function serializeEnvironment(env: StepEnvironment): Record<string, unknown> {
+/** v3 environment block → canonical key order. Shared with the v4 serializer. */
+export function serializeEnvironment(env: StepEnvironment): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (env.repo !== undefined) out.repo = env.repo;
   if (env.branch !== undefined) out.branch = env.branch;
@@ -14,7 +15,8 @@ function serializeEnvironment(env: StepEnvironment): Record<string, unknown> {
   return out;
 }
 
-function serializeImportedFrom(edges: ImportedFromEdge[]): Record<string, unknown>[] {
+/** v3 provenance edges → canonical key order. Shared with the v4 serializer. */
+export function serializeImportedFrom(edges: ImportedFromEdge[]): Record<string, unknown>[] {
   return edges.map((e) => {
     const out: Record<string, unknown> = {
       workdir: e.workdir,

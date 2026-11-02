@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 — Convert legacy roots to the v4 main axis
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `workdir new` creates a v4 main axis, and `axis new/list/show` manages ordinary purpose-specific axes with physical axis folders and stable IDs independent of paths.
 - [ ] `step new/show/status/io/supersede` supports per-axis creation-order numbering, explicit root-relative paths, append-only lifecycle and the twelve-non-raw-step continuation proposal without automatic creation.
@@ -12,3 +12,4 @@
 - [ ] Existing title, tag, archive and hard-copy import behavior works on v4 with import provenance and no modification of imported step inputs.
 - [ ] Human output, single-document `--json`, operation IDs and the shared exit-code contract are observable for every implemented command.
 - [ ] CLI/filesystem tests cover new and converted paths, scope selection, metadata, imports, lifecycle transitions and invalid ambiguity.
+- [ ] Command groups, nested subcommands and options use Commander rather than bespoke argument parsing while preserving the specified public CLI, JSON and exit behavior.

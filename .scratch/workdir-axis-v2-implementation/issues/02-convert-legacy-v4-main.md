@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 — Soft-lock existing CLI mutations
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `workdir convert` supports the settled legacy/v2/v3 shapes through an explicit journaled transaction containing original source snapshot/hash, v4 candidate and invariant report.
 - [ ] Candidate generation occurs outside the lock; commit rechecks the source hash, aborts on drift and atomically replaces the authoritative root.

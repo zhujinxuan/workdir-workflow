@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 — Publish and select immutable manual result revisions
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Command method descriptors bind VCS commit/tree and hashed dirty overlays/deletions or canonical non-VCS code files, plus ordered argv and applicable runtime/platform/dependency-lock environment.
 - [ ] Revision-bound contracts declare required check IDs, and applicable checks run against staged publication bytes before registration.

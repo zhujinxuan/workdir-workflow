@@ -4,7 +4,7 @@
 
 **Blocked by:** 11 — Complete orphan recovery and platform qualification; 12 — Retire the live frontend and touch surface
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Steady-state parsing, mutation and CLI operation contain no legacy reader/writer fallback, dual-read, conversion-on-read, v3 output or superseded migration entry points.
 - [ ] The standalone legacy/v2/v3→v4 converter and its fixtures/tests remain functional, and old writers refuse v4 with an upgrade instruction.

@@ -4,7 +4,7 @@
 
 **Blocked by:** 06 — Bind command methods and verification evidence; 07 — Capture and reconcile independent human reviews; 08 — Branch and continue axes with followed or pinned intakes
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Root, axis and selected-result `status`/`doctor` forms render the same structured findings through human and JSON output.
 - [ ] Follow edges compare current revisions transitively, pins prune only upstream freshness, and historical pinned closures retain integrity and required-evidence checks.

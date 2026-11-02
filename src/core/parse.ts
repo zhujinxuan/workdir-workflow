@@ -9,6 +9,7 @@ import {
   type ParsedDag,
   type StepSpec,
 } from './schema.ts';
+import { V4_OLD_WRITER_REFUSAL } from './parse-v4.ts';
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -17,6 +18,9 @@ function detectFormat(raw: unknown): DagFormat {
   if (!isPlainObject(raw)) return 'unknown';
   if (raw.version === 2) return 'v2';
   if (raw.version === 3) return 'v3';
+  // Decision ticket 03: an old parser must never classify a v4 file as legacy —
+  // this check precedes the steps-shape fallbacks below.
+  if (raw.version === 4) return 'v4';
   if (Array.isArray(raw.steps)) return 'v1-list';
   if (isPlainObject(raw.steps)) return 'v1-map';
   return 'unknown';
@@ -70,6 +74,7 @@ export function parseDag(text: string, dirName: string): ParsedDag {
   if (format === 'unknown') {
     return { dag: null, format, drift: ['unrecognized workdir-dag.yaml shape'], notes };
   }
+  if (format === 'v4') return { dag: null, format: 'v4', drift: [V4_OLD_WRITER_REFUSAL], notes: [] };
   if (!isPlainObject(raw)) return { dag: null, format: 'unknown', drift: ['empty workdir-dag.yaml'], notes };
 
   if (format === 'v2' || format === 'v3') {

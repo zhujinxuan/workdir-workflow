@@ -55,14 +55,15 @@ Track non-default output locations here. Images, plots, temp files, etc.
 - [ ] `workdir-dag.yaml` inputs match README Inputs table
 - [ ] `workdir-dag.yaml` outputs match README Outputs table
 
-## v2 Machine-State Checks
+## Machine-State Checks (v4 roots)
 
-- [ ] `workdir status` reports `format: v2` (legacy formats → suggest `migrate`; `unknown`/drift → report, never hand-fix as an agent)
+- [ ] The workdir is a format-v4 root — `workdir status` succeeds. A legacy (v1/v2/v3) root refuses with exit 2 and `workdir convert --workdir <dir>` → report the conversion instruction, never hand-fix (`migrate` no longer exists)
+- [ ] `workdir status` / `workdir doctor` structured findings are clean — or every finding is relayed with its stable code, expected/actual values and required action (missing input fingerprints = unknown evidence, never "fresh"; stale typed inputs; publication-integrity, verification-evidence and review blockers). `doctor` is read-only and never repairs; `status` on a corrupt v4 root exits 4 with drift findings — report, never hand-fix as an agent
 - [ ] Step `status` is a valid enum: pending / in-progress / done / failed / abandoned
 - [ ] `superseded_by` (if present) points at an existing step
 - [ ] Workdir has at least one `skill:` tag (warning only — provenance axis)
-- [ ] Legacy non-padded step dir names (`step-0-*`) → NOTE, not error — folders are never renamed (ADR-0003)
-- [ ] workdir-dag.yaml shows no signs of hand-editing drift (schema violations) — all mutations should have gone through the CLI
+- [ ] Every registered step carries its explicit workdir-root-relative `path`; legacy non-padded step dir names (`step-0-*`) → NOTE, not error — folders are never renamed (ADR-0003)
+- [ ] workdir-dag.yaml shows no signs of hand-editing drift (schema violations) — all mutations should have gone through the CLI under the workdir lock
 - [ ] A legacy `tasks.yaml` (pre-2026-08-26 workdirs), if present, is inert — ignore it, never edit or delete it (`@references/stale-formats.md`)
 
 ## verify.py (Optional)

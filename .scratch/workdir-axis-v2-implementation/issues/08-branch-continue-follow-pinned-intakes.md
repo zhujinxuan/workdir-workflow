@@ -4,7 +4,7 @@
 
 **Blocked by:** 03 — Create and operate v4 axes and steps; 05 — Publish and select immutable manual result revisions
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Branch creation records an inclusive source anchor and accepts only explicitly selected result intakes, without automatic file copying or moving source integration work.
 - [ ] Continuation creation records acyclic peer lineage while retaining independent purpose, contract, verification, dependencies and delivery targets.

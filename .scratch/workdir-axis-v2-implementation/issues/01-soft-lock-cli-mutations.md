@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Every structural/root mutation acquires one fixed exclusive-create lock file containing operation, process and lease diagnostics, waits at most twenty seconds, then re-reads and revalidates the latest root before an atomic commit.
 - [ ] Long computation stays outside the lock; normal release occurs in a finally path only when the operation UUID matches, and lease renewal never permits timed takeover.

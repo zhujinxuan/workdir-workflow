@@ -4,7 +4,7 @@
 
 **Blocked by:** 10 — Integrate results and deliver scoped targets
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Browser assets/routes, deliverable feeds, SSE/events, touch ingestion, file-serving/teleport/open actions, server metadata mutations, the server entry and obsolete port configuration are removed.
 - [ ] CLI mutations emit no touch dependency and every management/doctor/delivery operation works with no listening service.

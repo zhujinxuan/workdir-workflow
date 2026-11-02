@@ -55,8 +55,6 @@ export interface DerivedWorkdir {
 export interface DeriveOptions {
   /** absolute path to the workdir directory */
   workdirRoot: string;
-  /** ISO timestamp of the most recent event for this workdir, if any */
-  latestEventTs?: string | null;
   activeDays: number;
   now?: Date;
 }
@@ -129,7 +127,9 @@ function addEdge(edges: DerivedEdge[], edge: DerivedEdge): void {
 /**
  * Pure per-workdir derivation. No I/O: everything needed is passed in.
  * consumedBy / terminal are computed from same-workdir input edges only;
- * cross-workdir consumption is resolved at the index level (deliverables feed).
+ * cross-workdir consumption stays visible as a flagged input, not an edge.
+ * Retained seam for the retired frontend's derived views (ticket 12) — no
+ * service, no events: activity derives from recorded step dates alone.
  */
 export function deriveWorkdir(id: string, parsed: ParsedDag, opts: DeriveOptions): DerivedWorkdir {
   const dag = parsed.dag;
@@ -199,7 +199,6 @@ export function deriveWorkdir(id: string, parsed: ParsedDag, opts: DeriveOptions
   for (const s of stepsSpec) {
     if (s.updated) lastMs = Math.max(lastMs, parseDate(s.updated));
   }
-  if (opts.latestEventTs) lastMs = Math.max(lastMs, parseDate(opts.latestEventTs));
   const lastActivity = lastMs > 0 ? new Date(lastMs).toISOString() : null;
 
   const inProgress = stepsSpec.some((s) => s.status === 'in-progress');
@@ -221,4 +220,44 @@ export function deriveWorkdir(id: string, parsed: ParsedDag, opts: DeriveOptions
     steps: derivedSteps,
     edges,
   };
+}
+
+// ---- mtime batch clustering (retained derivation seam, ticket 12) ----
+// Moved out of the retired server's deliverables feed: pure function over
+// stated entries, reusable by a future generated-HTML overview.
+
+/** consecutive deliverable mtimes further apart than this start a new batch (2h) */
+export const BATCH_GAP_MS = 7_200_000;
+
+export interface BatchedEntry {
+  step: string;
+  path: string;
+  kind: DeliverableKind;
+  mtime: string | null;
+  batch: number;
+}
+
+/**
+ * Pure clustering: entries with a real mtime are sorted newest-first and split
+ * into batches whenever the gap to the previous entry exceeds BATCH_GAP_MS
+ * (batch 0 = newest cluster). Entries whose file is missing (mtime null) get
+ * batch -1 and sort last.
+ */
+export function assignBatches(entries: Array<Omit<BatchedEntry, 'batch'>>): BatchedEntry[] {
+  const stamped = entries
+    .filter((e): e is Omit<BatchedEntry, 'batch'> & { mtime: string } => e.mtime !== null)
+    .sort((a, b) => Date.parse(b.mtime) - Date.parse(a.mtime));
+  const out: BatchedEntry[] = [];
+  let batch = 0;
+  let prevMs = Number.NaN;
+  for (const e of stamped) {
+    const ms = Date.parse(e.mtime);
+    if (!Number.isNaN(prevMs) && prevMs - ms > BATCH_GAP_MS) batch++;
+    out.push({ ...e, batch });
+    prevMs = ms;
+  }
+  for (const e of entries) {
+    if (e.mtime === null) out.push({ ...e, batch: -1 });
+  }
+  return out;
 }

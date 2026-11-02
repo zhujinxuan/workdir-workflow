@@ -4,7 +4,7 @@
 
 **Blocked by:** 10 — Integrate results and deliver scoped targets
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `workdir recover` inventories consumer-invisible private/final-path orphans and supports same-operation resume after full byte/precondition revalidation or explicit discard.
 - [ ] Orphans never block unrelated operations, allocation never overwrites their paths, and a never-registered index is reusable only after explicit discard.
