@@ -1,0 +1,21 @@
+{
+  "port": 12721,
+  "activeDays": 7,
+  "defaultRoot": "workdirs",
+  "archiveRoots": [
+    "jz-toolshed",
+    "kp-more-analysis",
+    "kp-more-analysis-h2-sim",
+    "jz-toolshed-hydrosim-fill"
+  ],
+  "roots": {
+    "workdirs": "C:/Users/zhu_j/workspace/workdirs",
+    "jz-toolshed": "C:/Users/zhu_j/workspace/jz-toolshed/temp",
+    "kp-more-analysis": "C:/Users/zhu_j/workspace/kp-more-analysis/temp",
+    "kp-more-analysis-h2-sim": "C:/Users/zhu_j/workspace/kp-more-analysis-h2-sim/temp",
+    "jz-toolshed-hydrosim-fill": "C:/Users/zhu_j/workspace/jz-toolshed-hydrosim-fill/temp",
+    "grid-search-ppu": "C:/Users/zhu_j/workspace/grid-search-ppu/temp",
+    "developing": "C:/Users/zhu_j/workspace/developing",
+    "jilb-publish": "C:/Users/zhu_j/workspace/sensitive/jilb-吉林/吉林油田松原1.2GW/publish"
+  }
+}

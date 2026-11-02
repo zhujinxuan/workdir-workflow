@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>workdir — detail</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="detail-head">
+    <a class="back" href="/">← board</a>
+    <div class="detail-title">
+      <h1 id="wd-title">loading…</h1>
+      <div id="wd-meta" class="wd-meta"></div>
+    </div>
+  </header>
+
+  <main class="detail">
+    <section id="graph-wrap">
+      <div id="graph" aria-label="step DAG graph"></div>
+      <div id="legend" class="legend" aria-hidden="true"></div>
+    </section>
+
+    <section id="deliverables-panel" class="panel">
+      <h2 class="panel-title">deliverables</h2>
+      <div id="deliverables" class="deliverables"></div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">step info</h2>
+      <div id="step-info" class="step-info"></div>
+    </section>
+  </main>
+
+  <script src="/vendor/dagre.min.js"></script>
+  <script src="/vendor/cytoscape.min.js"></script>
+  <script src="/vendor/cytoscape-dagre.js"></script>
+  <script src="/workdir.js"></script>
+</body>
+</html>

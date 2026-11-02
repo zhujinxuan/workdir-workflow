@@ -1,0 +1,72 @@
+{
+  "skill_name": "workdir-workflow",
+  "evals": [
+    {
+      "id": 1,
+      "eval_name": "basic-workdir-creation",
+      "prompt": "/skills workdir : analyze turbine power curves from meteodyn data",
+      "expected_output": "Creates temp/YYYY-MM-DD-analyze-turbine-power-curves-from-meteodyn-data/ with input/, uv-*/output/, README.md and provides nu script command",
+      "files": [],
+      "assertions": [
+        {
+          "type": "file_exists",
+          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/README.md",
+          "description": "README.md created in dated workdir"
+        },
+        {
+          "type": "directory_exists",
+          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/input",
+          "description": "input/ directory created"
+        },
+        {
+          "type": "directory_exists",
+          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/output",
+          "description": "output/ directory created"
+        },
+        {
+          "type": "directory_exists",
+          "path": "temp/*-analyze-turbine-power-curves-from-meteodyn-data/uv-*",
+          "description": "uv-* workspace directory created"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "eval_name": "experiment-setup-with-files",
+      "prompt": "I need to set up an experiment directory for batch processing GeoPackage files. I have some .gpkg files in my Downloads folder that I want to analyze.",
+      "expected_output": "Creates dated workdir with input/, output/, uv-*/ structure, explains how to copy files from Downloads to input/, provides nu script command",
+      "files": [],
+      "assertions": [
+        {
+          "type": "file_exists",
+          "path": "temp/*-batch-processing-geopackage-files/README.md",
+          "description": "Workdir created with descriptive name from context"
+        },
+        {
+          "type": "directory_exists",
+          "path": "temp/*-batch-processing-geopackage-files/uv-*",
+          "description": "UV workspace created"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "eval_name": "casual-workdir-request",
+      "prompt": "create a temp workspace for testing the new ppu calculation workflow",
+      "expected_output": "Creates temp/YYYY-MM-DD-testing-new-ppu-calculation-workflow/ with full structure (input/, output/, uv-*/, README.md)",
+      "files": [],
+      "assertions": [
+        {
+          "type": "directory_exists",
+          "path": "temp/*-testing-new-ppu-calculation-workflow",
+          "description": "Workdir created even with casual phrasing"
+        },
+        {
+          "type": "directory_exists",
+          "path": "temp/*-testing-new-ppu-calculation-workflow/uv-*",
+          "description": "UV workspace created"
+        }
+      ]
+    }
+  ]
+}
