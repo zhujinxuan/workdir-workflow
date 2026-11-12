@@ -38,6 +38,7 @@ import { commitUnderLockV4, readDagV4OrThrow } from './v4.ts';
 import { peekIsV4 } from './parse-v4.ts';
 import { jcsStringify, sha256Hex } from './canonical.ts';
 import { walkFiles } from './fsutil.ts';
+import { axisStorageNamespaceV4, storageNamespaceOwnerV4 } from './storage.ts';
 import { isPublicationManifest, type PublicationManifest } from './results.ts';
 import {
   VERIFICATION_CHECKS_DIR,
@@ -114,17 +115,6 @@ function listDirs(dir: string): string[] {
 // ---------------------------------------------------------------------------
 // Inventory
 // ---------------------------------------------------------------------------
-
-export type OrphanKind =
-  | 'publication-staging'
-  | 'publication-revision'
-  | 'review-staging'
-  | 'review-instance'
-  | 'intake-snapshot'
-  | 'delivery-staging'
-  | 'delivery-bundle'
-  | 'import-staging'
-  | 'import-installation';
 
 /** True when the revision directory contains exactly the settled layout the
  *  manifest and the verification records describe (spec §3). */
@@ -244,14 +234,24 @@ export function inventoryOrphansV4(workdirDir: string, workdirName: string): Rec
   if (!peekIsV4(readFileSync(dagPath, 'utf8'))) refuseLegacyRoot(workdirDir);
   const dag = readDagV4OrThrow(workdirDir);
   const orphans: OrphanEntry[] = [];
+  const registeredPaths = [
+    ...dag.axes.flatMap((axis) => [
+      ...(axis.results ?? []).flatMap((result) => result.revisions.map((revision) => revision.path)),
+      ...(axis.reviews ?? []).flatMap((registry) => registry.reviews.map((review) => review.path)),
+    ]),
+    ...(dag.deliveries ?? []).map((delivery) => delivery.path),
+  ];
   const add: inventoryAdd = (kind, path, resumable, discardable, note) => {
+    // No aggregate orphan may make registered historical bytes discardable,
+    // including valid registered paths outside the usual directory layout.
+    if (registeredPaths.some((registered) => registered === path || registered.startsWith(`${path}/`))) return;
     orphans.push({ kind, path, resumable, discardable, note });
   };
 
   // -- publications ----------------------------------------------------------
   const publicationsAbs = join(workdirDir, PUBLICATIONS_DIR);
   for (const axisDir of listDirs(publicationsAbs)) {
-    const axis = dag.axes.find((a) => a.id === axisDir);
+    const axis = storageNamespaceOwnerV4(dag, axisDir);
     if (!axis) {
       add('publication-revision', `${PUBLICATIONS_DIR}/${axisDir}`, false, true,
         'no axis registers publications here — the whole tree is unregistered');
@@ -260,16 +260,17 @@ export function inventoryOrphansV4(workdirDir: string, workdirName: string): Rec
     for (const resultDir of listDirs(join(publicationsAbs, axisDir))) {
       const registry = (axis.results ?? []).find((r) => r.name === resultDir);
       const revisionsAbs = join(publicationsAbs, axisDir, resultDir, REVISIONS_DIR);
-      const registeredTokens = new Set((registry?.revisions ?? []).map((r) => r.path.split('/').pop() ?? ''));
+      const registeredPaths = new Set((axis.results ?? []).flatMap((r) => r.revisions.map((rev) => rev.path)));
       for (const dir of listDirs(revisionsAbs)) {
         const rel = [PUBLICATIONS_DIR, axisDir, resultDir, REVISIONS_DIR, dir].join('/');
+        if (registeredPaths.has(rel)) continue;
         if (dir.startsWith(STAGING_PREFIX)) {
           add('publication-staging', rel, false, true,
             'private operation staging from an interrupted publication — the identity manifest is'
             + ' written last, so the bytes cannot be proven complete; discard it or re-run publish');
           continue;
         }
-        if (!REVISION_TOKEN_PATTERN.test(dir) || registeredTokens.has(dir)) continue;
+        if (!REVISION_TOKEN_PATTERN.test(dir)) continue;
         const registryShape = registry;
         add('publication-revision', rel, registryShape?.superseded_by === undefined, true,
           registryShape === undefined
@@ -284,7 +285,7 @@ export function inventoryOrphansV4(workdirDir: string, workdirName: string): Rec
   // -- reviews ----------------------------------------------------------------
   const reviewsRootAbs = join(workdirDir, REVIEWS_DIR);
   for (const axisDir of listDirs(reviewsRootAbs)) {
-    const axis = dag.axes.find((a) => a.id === axisDir);
+    const axis = storageNamespaceOwnerV4(dag, axisDir);
     if (!axis) {
       add('review-instance', `${REVIEWS_DIR}/${axisDir}`, false, true,
         'no axis registers reviews here — the whole tree is unregistered');
@@ -292,26 +293,28 @@ export function inventoryOrphansV4(workdirDir: string, workdirName: string): Rec
     }
     for (const resultDir of listDirs(join(reviewsRootAbs, axisDir))) {
       const resultRegistry = (axis.results ?? []).find((r) => r.name === resultDir);
-      const reviewRegistry = (axis.reviews ?? []).find((r) => r.result === resultDir);
       const resultReviewsAbs = join(reviewsRootAbs, axisDir, resultDir);
-      if (!resultRegistry) {
+      const registeredPaths = new Set((axis.reviews ?? []).flatMap((r) => r.reviews.map((review) => review.path)));
+      if (!resultRegistry && ![...registeredPaths].some((path) => path.startsWith(`${REVIEWS_DIR}/${axisDir}/${resultDir}/`))) {
         add('review-instance', [REVIEWS_DIR, axisDir, resultDir].join('/'), false, true,
           'no result registry shares this name — review copies cannot be provenanced to a source revision');
         continue;
       }
-      const registeredTokens = new Set((reviewRegistry?.reviews ?? []).map((r) => r.path.split('/').pop() ?? ''));
+      // Exact registered paths, not equal-numbered directories elsewhere.
       for (const dir of listDirs(resultReviewsAbs)) {
         const rel = [REVIEWS_DIR, axisDir, resultDir, dir].join('/');
+        if (registeredPaths.has(rel)) continue;
         if (dir.startsWith(STAGING_PREFIX)) {
           add('review-staging', rel, false, true,
             'private operation staging from an interrupted review creation — discard it or re-run review new');
           continue;
         }
-        if (!REVIEW_DIR_PATTERN.test(dir) || registeredTokens.has(dir)) continue;
+        if (!REVIEW_DIR_PATTERN.test(dir)) continue;
         add('review-instance', rel, true, true,
           'an installed but unregistered review instance — resumable with --revision <source revision id>');
       }
-      for (const review of reviewRegistry?.reviews ?? []) {
+      for (const review of (axis.reviews ?? []).flatMap((registry) => registry.reviews)
+        .filter((record) => record.path.startsWith(`${REVIEWS_DIR}/${axisDir}/${resultDir}/`))) {
         const intakesAbs = join(workdirDir, ...review.path.split('/'), INTAKES_DIR);
         const registeredIntakes = new Set(review.intakes.map((i) => String(i.intake)));
         for (const dir of listDirs(intakesAbs)) {
@@ -562,7 +565,7 @@ function resumePublicationRevision(workdirDir: string, rel: string, opts: Resume
   if (parts.length !== 5 || parts[0] !== PUBLICATIONS_DIR || parts[3] !== REVISIONS_DIR) {
     throw new UsageRefusedError(`'${rel}' is not a publication revision orphan path`);
   }
-  const [_, axisId, resultName, , token] = parts;
+  const [_, namespace, resultName, , token] = parts;
   const tokenMatch = REVISION_TOKEN_PATTERN.exec(token);
   if (!tokenMatch) throw new UsageRefusedError(`'${rel}' does not carry a revision directory token`);
   const revision = `r${tokenMatch[1]}:sha256:${tokenMatch[2]}`;
@@ -581,10 +584,11 @@ function resumePublicationRevision(workdirDir: string, rel: string, opts: Resume
     throw new UsageRefusedError(`--producer must be a canonical AXIS/STEP selector (got '${opts.producer}')`);
   }
   const [producerAxisId, producerStepId] = producerParts;
-  if (producerAxisId !== axisId) {
+  const initial = readDagV4OrThrow(workdirDir);
+  const storageOwner = storageNamespaceOwnerV4(initial, namespace);
+  if (!storageOwner || producerAxisId !== storageOwner.id) {
     throw new UsageRefusedError(
-      `--producer axis '${producerAxisId}' does not match the orphan path axis '${axisId}' —`
-        + ' a publication registers its revision on the producing axis',
+      `--producer axis '${producerAxisId}' does not own storage namespace '${namespace}' — use its current owning axis`,
     );
   }
   const outputName = opts.output ?? resultName;
@@ -651,7 +655,7 @@ function resumePublicationRevision(workdirDir: string, rel: string, opts: Resume
   const pre = readDagV4OrThrow(workdirDir);
   const producerAxis = pre.axes.find((a) => a.id === producerAxisId);
   const producerStep = producerAxis?.steps.find((s) => s.id === producerStepId);
-  if (!producerStep) {
+  if (!producerAxis || !producerStep || producerAxis.path !== storageOwner.path) {
     throw new UsageRefusedError(
       `producer step '${opts.producer}' does not exist — recovery never guesses provenance;`
         + ' discard the orphan or restore the step record',
@@ -688,8 +692,11 @@ function resumePublicationRevision(workdirDir: string, rel: string, opts: Resume
   return commitUnderLockV4(workdirDir, 'recover-resume', (dag, lock) => {
     const freshAxis = dag.axes.find((a) => a.id === producerAxisId);
     if (!freshAxis) throw new StalePreconditionError(`axis ${producerAxisId} disappeared before registration`);
+    if (freshAxis.path !== producerAxis.path || storageNamespaceOwnerV4(dag, namespace)?.id !== producerAxisId) {
+      throw new StalePreconditionError(`axis ${producerAxisId} changed identity, working path or storage ownership before registration`);
+    }
     const freshStep = freshAxis.steps.find((s) => s.id === producerStepId);
-    if (!freshStep) {
+    if (!freshStep || freshStep.path !== producerStep.path) {
       throw new StalePreconditionError(`producer step ${opts.producer} disappeared before registration`);
     }
     const freshDeclared = (freshStep.declared_outputs ?? []).find((d) => d.name === outputName);
@@ -718,6 +725,7 @@ function resumePublicationRevision(workdirDir: string, rel: string, opts: Resume
       throw new StalePreconditionError(`orphan path vanished before registration: ${rel}`);
     }
     const registry = freshRegistry ?? { name: resultName, revisions: [] };
+    freshAxis.storage_namespace = axisStorageNamespaceV4(dag, freshAxis);
     const created = new Date().toISOString();
     const record: ResultRevision = {
       revision,
@@ -764,7 +772,7 @@ function resumeReviewInstance(workdirDir: string, rel: string, opts: ResumeOptio
   if (parts.length !== 4 || parts[0] !== REVIEWS_DIR) {
     throw new UsageRefusedError(`'${rel}' is not a review instance orphan path`);
   }
-  const [_, axisId, resultName, token] = parts;
+  const [_, namespace, resultName, token] = parts;
   const reviewMatch = REVIEW_DIR_PATTERN.exec(token);
   if (!reviewMatch) throw new UsageRefusedError(`'${rel}' does not carry a review directory token`);
   const reviewNumber = Number.parseInt(reviewMatch[1], 10);
@@ -779,10 +787,11 @@ function resumeReviewInstance(workdirDir: string, rel: string, opts: ResumeOptio
 
   // -- full byte revalidation (outside the lock) -----------------------------
   const pre = readDagV4OrThrow(workdirDir);
-  const axis = pre.axes.find((a) => a.id === axisId);
-  const registry = axis?.results.find((r) => r.name === resultName);
+  const axis = storageNamespaceOwnerV4(pre, namespace);
+  const axisId = axis?.id ?? namespace;
+  const registry = (axis?.results ?? []).find((r) => r.name === resultName);
   const rev = registry?.revisions.find((r) => r.revision === opts.revision);
-  if (!rev) {
+  if (!axis || !rev) {
     throw new UsageRefusedError(
       `source revision ${opts.revision} is not registered on ${axisId}/${resultName}`
         + ' — recovery never guesses provenance; discard the orphan',
@@ -822,8 +831,11 @@ function resumeReviewInstance(workdirDir: string, rel: string, opts: ResumeOptio
   return commitUnderLockV4(workdirDir, 'recover-resume', (dag, lock) => {
     const freshAxis = dag.axes.find((a) => a.id === axisId);
     if (!freshAxis) throw new StalePreconditionError(`axis ${axisId} disappeared before registration`);
+    if (freshAxis.path !== axis.path || storageNamespaceOwnerV4(dag, namespace)?.id !== axisId) {
+      throw new StalePreconditionError(`axis ${axisId} changed identity, working path or storage ownership before registration`);
+    }
     const freshResults = (freshAxis.results ?? []).find((r) => r.name === resultName);
-    if (!freshResults?.revisions.some((r) => r.revision === opts.revision)) {
+    if (!freshResults?.revisions.some((r) => r.revision === opts.revision && r.path === rev.path)) {
       throw new StalePreconditionError(
         `source revision ${opts.revision} is no longer registered on ${axisId}/${resultName}`,
       );
@@ -836,6 +848,7 @@ function resumeReviewInstance(workdirDir: string, rel: string, opts: ResumeOptio
       throw new StalePreconditionError(`orphan path vanished before registration: ${rel}`);
     }
     const created = new Date().toISOString();
+    freshAxis.storage_namespace = axisStorageNamespaceV4(dag, freshAxis);
     const record: ReviewRecord = {
       review: reviewNumber,
       source_revision: opts.revision!,
@@ -872,7 +885,7 @@ function resumeIntakeSnapshot(workdirDir: string, rel: string): ResumeResult {
   if (parts.length !== 6 || parts[0] !== REVIEWS_DIR || parts[4] !== INTAKES_DIR) {
     throw new UsageRefusedError(`'${rel}' is not an intake snapshot orphan path`);
   }
-  const [_, axisId, resultName, reviewToken, , intakeToken] = parts;
+  const [_, namespace, resultName, reviewToken, , intakeToken] = parts;
   const reviewMatch = REVIEW_DIR_PATTERN.exec(reviewToken);
   const intakeMatch = INTAKE_DIR_PATTERN.exec(intakeToken);
   if (!reviewMatch || !intakeMatch) {
@@ -884,9 +897,10 @@ function resumeIntakeSnapshot(workdirDir: string, rel: string): ResumeResult {
 
   // -- full byte revalidation (outside the lock) -----------------------------
   const pre = readDagV4OrThrow(workdirDir);
-  const axis = pre.axes.find((a) => a.id === axisId);
+  const axis = storageNamespaceOwnerV4(pre, namespace);
+  const axisId = axis?.id ?? namespace;
   const reviews = (axis?.reviews ?? []).find((r) => r.result === resultName);
-  const review = reviews?.reviews.find((r) => r.review === reviewNumber);
+  const review = reviews?.reviews.find((r) => r.review === reviewNumber && `${r.path}/${INTAKES_DIR}/${intakeToken}` === rel);
   if (!review) {
     throw new UsageRefusedError(
       `the snapshot's review ${axisId}/${resultName}/review-${reviewNumber} is not registered`
@@ -910,6 +924,10 @@ function resumeIntakeSnapshot(workdirDir: string, rel: string): ResumeResult {
   // -- locked registration ------------------------------------------------------
   return commitUnderLockV4(workdirDir, 'recover-resume', (dag, lock) => {
     const freshAxis = dag.axes.find((a) => a.id === axisId);
+    if (!freshAxis || !axis || freshAxis.path !== axis.path
+      || storageNamespaceOwnerV4(dag, namespace)?.id !== axisId) {
+      throw new StalePreconditionError(`axis ${axisId} changed identity, working path or storage ownership before registration`);
+    }
     const freshReviews = (freshAxis?.reviews ?? []).find((r) => r.result === resultName);
     const freshReview = freshReviews?.reviews.find((r) => r.review === reviewNumber);
     if (!freshReview || freshReview.path !== review!.path) {
@@ -1167,6 +1185,7 @@ function completeStagedImport(workdirDir: string, stagingRel: string, manifest: 
     );
   }
   const pre = readDagV4OrThrow(workdirDir);
+  const preOwner = stepAt(pre, stepPath);
   if (importEdgeCovers(pre, stepPath, manifest.source.workdir, manifest.source.step)) {
     throw new UsageRefusedError(
       `the import destination ${manifest.dest} is already registered — nothing to resume; discard the staging shell ${stagingRel}`,
@@ -1176,7 +1195,8 @@ function completeStagedImport(workdirDir: string, stagingRel: string, manifest: 
   // -- locked installation + registration ------------------------------------
   return commitUnderLockV4(workdirDir, 'recover-resume', (dag, lock) => {
     const owner = stepAt(dag, stepPath);
-    if (!owner) {
+    if (!owner || !preOwner || owner.axis.id !== preOwner.axis.id
+      || owner.axis.path !== preOwner.axis.path || owner.step.id !== preOwner.step.id) {
       throw new StalePreconditionError(`the target step at '${stepPath}' disappeared before registration`);
     }
     if (importEdgeCovers(dag, stepPath, manifest.source.workdir, manifest.source.step)) {

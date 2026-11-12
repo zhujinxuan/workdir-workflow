@@ -482,11 +482,25 @@ export const ReviewRegistrySchema = z.object({
 });
 export type ReviewRegistry = z.infer<typeof ReviewRegistrySchema>;
 
+/** Working-tree replayability acknowledgement after a physical axis move.
+ *  Absence records no move-repair requirement, not proof of replayability. */
+export const AxisReplayabilitySchema = z.object({
+  dirty: z.boolean(),
+  reason: z.string().refine((value) => value.trim().length > 0, 'must not be blank'),
+  updated_at: z.string().min(1),
+  verification_note: z.string().refine((value) => value.trim().length > 0, 'must not be blank').optional(),
+});
+export type AxisReplayability = z.infer<typeof AxisReplayabilitySchema>;
+
 export const AxisSpecSchema = z.object({
   id: AxisIdSchema,
   title: z.string().optional(),
   purpose: z.string(),
   path: z.string().min(1),
+  /** Immutable storage ownership; never an axis selector or alias. */
+  storage_namespace: SlugSchema.optional(),
+  /** Only an explicit replayable acknowledgement clears a move requirement. */
+  replayability: AxisReplayabilitySchema.optional(),
   steps: z.array(StepSpecV4Schema).default([]),
   /** Named published results (spec §1/§2) — absent until first publication. */
   results: z.array(ResultRegistrySchema).optional(),

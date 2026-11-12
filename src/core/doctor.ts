@@ -45,6 +45,7 @@ import {
   resolveIntakeRecordV4,
 } from './intakes.ts';
 import { DAG_FILENAME, type DagFileV4, type ResultRevision } from './schema.ts';
+import { storageNamespaceOwnerV4 } from './storage.ts';
 
 // ---------------------------------------------------------------------------
 // Workflow-state reading for diagnosis (spec §8 exit codes)
@@ -363,21 +364,36 @@ export function nodeOfFinding(dag: DagFileV4, f: DoctorFinding): string | null {
     const m = / -> (.+)$/.exec(f.subject);
     return m ? nodeOfDependency(dag, m[1]) : null;
   }
-  // Review-instance findings travel with their review (and thus its source
-  // revision); unregistered review trees stay at their owning axis.
-  if (f.subject.startsWith('reviews/') || f.path?.startsWith('reviews/')) {
+  // Only review producers use review paths as finding identities. Other
+  // findings may mention review storage in a path without belonging to it.
+  if (f.code.startsWith('REVIEW_')) {
     if (f.code === 'REVIEW_UNREGISTERED_DIRECTORY') {
-      const m = /^reviews\/([a-z0-9][a-z0-9-]*)/.exec(f.subject);
-      return m && findAxisOf(dag, m[1]) ? axisNode(m[1]) : null;
+      const [root, namespace] = f.subject.split('/');
+      const owner = root === 'reviews' && namespace
+        ? storageNamespaceOwnerV4(dag, namespace) : undefined;
+      return owner ? axisNode(owner.id) : null;
     }
-    const m = /^reviews\/([a-z0-9][a-z0-9-]*)\/([a-z0-9][a-z0-9-]*)\/review-(\d+)/.exec(f.subject);
-    if (m) {
-      const axis = findAxisOf(dag, m[1]);
-      if (axis) {
-        // A damaged review registry (missing source result) is provenance
-        // trouble at the axis level — still visible in the axis scope.
-        if (findRegistryOn(axis, m[2])) return reviewNode(m[1], m[2], m[3]);
-        return axisNode(axis.id);
+    // Historical paths do not follow axis renames, and an allocated namespace
+    // need not equal any axis ID. Resolve only registered review identities.
+    for (const axis of dag.axes) {
+      for (const registry of axis.reviews ?? []) {
+        for (const review of registry.reviews) {
+          const matchesReview = f.subject === review.path
+            || f.subject.startsWith(`${review.path}:`)
+            || f.path === review.path
+            || review.intakes.some((intake) => {
+              const subject = `${review.path}/intake-${intake.intake}`;
+              const snapshot = `${review.path}/${intake.snapshot}`;
+              return f.subject === subject || f.subject.startsWith(`${subject}:`)
+                || f.path === snapshot || f.path?.startsWith(`${snapshot}/`);
+            });
+          if (!matchesReview) continue;
+          // A review with no source-result registry remains an axis-level
+          // provenance finding rather than disappearing from its axis scope.
+          return findRegistryOn(axis, registry.result)
+            ? reviewNode(axis.id, registry.result, String(review.review))
+            : axisNode(axis.id);
+        }
       }
     }
     return null;
@@ -386,7 +402,8 @@ export function nodeOfFinding(dag: DagFileV4, f: DoctorFinding): string | null {
     // Unregistered publication trees (subject and target are the path) stay
     // at their owning axis — or at root scope when no axis claims the path.
     const m = /^publications\/([a-z0-9][a-z0-9-]*)/.exec(f.subject);
-    return m && findAxisOf(dag, m[1]) ? axisNode(m[1]) : null;
+    const owner = m ? storageNamespaceOwnerV4(dag, m[1]) : undefined;
+    return owner ? axisNode(owner.id) : null;
   }
   const revMatch = new RegExp(
     `^([a-z0-9][a-z0-9-]*)\\/([a-z0-9][a-z0-9-]*)@(${REVISION_ID_PATTERN})`,
@@ -405,11 +422,35 @@ export function nodeOfFinding(dag: DagFileV4, f: DoctorFinding): string | null {
 // Scoped diagnosis
 // ---------------------------------------------------------------------------
 
-/** Deterministic order: blockers first, then code/target/subject/path. */
+/** A move dirties working scripts/links, not intact immutable publications.
+ * Attach to the axis node without adding edges to historical result scopes. */
+function replayabilityFindingsV4(dag: DagFileV4): DoctorFinding[] {
+  return dag.axes.flatMap((axis): DoctorFinding[] => {
+    if (!axis.replayability?.dirty) return [];
+    return [{
+      code: 'AXIS_REPLAYABILITY_DIRTY',
+      severity: 'warning',
+      scope: 'root',
+      target: axis.id,
+      subject: `${axis.id} replayability`,
+      path: axis.path,
+      expected: 'explicit acknowledgement after repair and replay/verification in the recorded environments',
+      actual: `dirty since ${axis.replayability.updated_at}`,
+      reason: axis.replayability.reason,
+      required_action: `Dispatch a subagent to repair moved-axis scripts, links, paths and relevant cross-boundary consumers;`
+        + ' run the relevant replay/verification commands in the recorded environments.'
+        + ` Only after verification, acknowledge with workdir axis replayable ${axis.id} --note "<verification evidence>".`
+        + ' Keep dirty and report blockers if verification cannot complete; capturing inputs, marking done,'
+        + ' publishing or integrating does not verify replayability.',
+    }];
+  });
+}
+
+/** Deterministic order: blockers, warnings, informational, then code/target/subject/path. */
 const findingCompare = (a: DoctorFinding, b: DoctorFinding): number => {
   const str = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
-  const rankA = a.severity === 'blocker' ? 0 : 1;
-  const rankB = b.severity === 'blocker' ? 0 : 1;
+  const rankA = a.severity === 'blocker' ? 0 : a.severity === 'warning' ? 1 : 2;
+  const rankB = b.severity === 'blocker' ? 0 : b.severity === 'warning' ? 1 : 2;
   return rankA - rankB
     || str(a.code, b.code)
     || str(a.target, b.target)
@@ -467,6 +508,7 @@ export function scopedDiagnosisV4(dag: DagFileV4, workdirDir: string, scope: Dia
 
   const closure = dependencyClosure(dag, workdirDir, roots);
   const findings = [
+    ...replayabilityFindingsV4(dag),
     ...doctorFindingsV4(dag, workdirDir),
     ...publicationFindingsV4(dag, workdirDir),
     ...reviewFindingsV4(dag, workdirDir),
@@ -475,7 +517,8 @@ export function scopedDiagnosisV4(dag: DagFileV4, workdirDir: string, scope: Dia
   ].filter((f) => {
     // A delivery-target scope always shows the findings naming its own target,
     // even when no closure root exists (the axis/result are gone entirely).
-    if (scope.kind === 'delivery-target' && f.target === scope.target) return true;
+    if (scope.kind === 'delivery-target'
+      && f.code === 'DELIVERY_TARGET_BROKEN_REFERENCE' && f.target === scope.target) return true;
     const node = nodeOfFinding(dag, f);
     if (node === null) return scope.kind === 'root';
     if (!closure.nodes.has(node)) return false;

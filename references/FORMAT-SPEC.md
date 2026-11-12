@@ -52,8 +52,8 @@ axes:                 # purpose containers (ADR-0006)
         current_revision: "r1:sha256:3c…64"  # explicit selector — publication advances by default, `result select` reselects
         revisions:
           - revision: "r1:sha256:3c…64"       # canonical id r<index>:sha256:<hash>; index from 1, never reused
-            produced_by: {axis: main, step: step-03-report}   # registered, outside the hash preimage
-            path: publications/main/report/revisions/r1-sha256-3c…64/   # storage token: colons → hyphens
+            produced_by: {axis: main, step: step-03-report}   # registry producer identity, outside the hash preimage
+            path: publications/main/report/revisions/r1-sha256-3c…64/   # registered storage path; not reconstructed from live axis id
             manifest_sha256: "e7…64"            # RFC 8785 canonical manifest identity = revision hash preimage
             created: 2026-08-14                 # excluded from revision identity
             verification:                       # per-check record bindings (path/length/sha256)
@@ -100,16 +100,42 @@ deliveries:           # immutable audit records — NEVER a readiness stamp
 
 ### Rules
 
-1. Exactly one authoritative root DAG at `version: 4`; the filesystem is the source of truth. Workdir, axis and step ids are immutable identity; titles and paths are not.
-2. **Axes are purpose containers (ADR-0006).** `main` is the delivery-story container, NOT a topology judgment; side axes are first-class. Axis ids are lowercase slugs; new axes live in physical `axis-N-<id>` folders. Legacy conversion selects initial ownership without moving files; explicit `axis relocate` can later move a root-backed axis and update live paths (limits and caller updates: `@references/migration.md`). Branch origins and continuation lineage are recorded relationships — never rewiring, rerouting or inherited contracts.
+1. Exactly one authoritative root DAG at `version: 4`; the filesystem is the source of truth. Workdir and step ids remain immutable. **Axis ids change only through explicit physical `axis rename`**, deliberately superseding the former immutable-axis-ID contract; there are no aliases. Titles and registered working paths are not identity.
+2. **Axes are purpose containers (ADR-0006).** `main` is the delivery-story container, NOT a topology judgment; side axes are first-class. Axis ids are lowercase slugs; new axes live in physical `axis-N-<id>` folders. Legacy conversion selects initial ownership without moving files; explicit `axis relocate` can later move a root-backed axis and update live paths (limits and caller updates: `@references/migration.md`). A root-backed axis refuses rename until relocated. Branch origins and continuation lineage remain relationships to the same work after rename — never inherited contracts or retargeting to a fresh axis.
 3. Steps stay append-only with explicit supersession; numbering restarts within each axis (a split/continuation is *proposed*, never forced, at twelve non-raw steps). Every registered step carries one explicit root-relative `path`; scope inference resolves through registered paths and refuses ambiguous/unregistered selections.
-4. Same-axis handoffs use declared outputs + typed inputs with consumer-captured fingerprints; cross-axis consumption uses named intakes (follow `current_revision`, or pin the exact revision with a mandatory reason). Conversion preserves legacy string inputs/outputs verbatim; only explicit physical relocation applies the narrow root-prefix remapping documented in `@references/migration.md`, without rewriting immutable evidence.
+4. Same-axis handoffs use declared outputs + typed inputs with consumer-captured fingerprints; cross-axis consumption uses named intakes (follow `current_revision`, or pin the exact revision with a mandatory reason). Conversion preserves legacy string inputs/outputs verbatim. Explicit relocation/rename updates live working paths only within its documented scope; captured fingerprints are not silently re-certified and immutable integration evidence is never rewritten. A moved workflow may genuinely need repair, replay and recapture.
 5. Revision ids are `r<index>:sha256:<hash>`; indices begin at one per result and visible indices are never reused; identical hashes under different indices remain distinct revision events. `current_revision` is explicit — never "newest directory or timestamp".
-6. Publication bytes are immutable ordinary-copy revision directories under `publications/<axis>/<result>/revisions/<revision>/`, installed completely before registry-last registration; verification records bind to the exact revision — missing evidence is unknown, failed checks are blockers, and doctor never executes verifiers.
+6. Publication bytes are immutable ordinary-copy revision directories under `publications/<storage-namespace>/<result>/revisions/<revision>/`, installed completely before registry-last registration; verification records bind to the exact revision — missing evidence is unknown, failed checks are blockers, and doctor never executes verifiers. Registered revision/review paths establish ownership even if they contain an axis's old ID; a new axis reusing that ID gets a collision-free storage namespace, never the old artifacts.
 7. Readiness is derived, never stored: `unintegrated` (no exact integration) and `stale` (followed input moved) gate managed delivery alongside integrity, verification and required reviews. Delivery targets and records are the what-shipped evidence — **superseding the old "no mainline, no curated deliverables list" rule on v4 roots (ADR-0006)** — and a delivery record is audit evidence, not a readiness stamp.
 8. Derived, never stored (unchanged): terminal outputs (consumed by nobody), consumed-by edges, workdir active/dormant status, deliverable batches.
 
-On-disk companions of the root: `publications/<axis>/<result>/revisions/<revision>/` (canonical `manifest.json`, `members/`, revision-bound `README.md`, optional `contracts/`, `verification/`), `reviews/<axis>/<result>/review-<n>/` (editable `live/` copies, immutable `intakes/<decimal>/` snapshots), `deliveries/<target>/delivery-<n>/`, and `workdir-convert-journal/` — the retained conversion evidence (source snapshot + v4 candidate + invariant report), kept forever as historical evidence and never read at runtime.
+On-disk companions of the root: `publications/<storage-namespace>/<result>/revisions/<revision>/` (canonical `manifest.json`, `members/`, revision-bound `README.md`, optional `contracts/`, `verification/`), `reviews/<storage-namespace>/<result>/review-<n>/` (editable `live/` copies, immutable `intakes/<decimal>/` snapshots), `deliveries/<target>/delivery-<n>/`, and `workdir-convert-journal/` — the retained conversion evidence (source snapshot + v4 candidate + invariant report), kept forever as historical evidence and never read at runtime.
+
+### Live axis identity, historical storage and replayability
+
+`axis rename <old> <new>` changes the live axis ID and physically moves its single owned working directory, preserving its ordinal where possible (for example `axis-1-main` → `axis-1-archive-2026-11-12`). It updates registered working paths and live references (lineage, intake sources, `results[].revisions[].produced_by.axis` registry ownership, and delivery targets) so existing consumers still select the renamed old work. It does not rename step IDs, reset/archive/freeze the axis, create a fresh `main`, or leave an alias. Use `axis new main --purpose "<new purpose>"` separately when a new independent empty main is wanted; no steps, results, intakes or targets are inherited.
+
+Immutable publication bytes/manifests, review snapshots, historical integrations and delivery records, imported source provenance, and conversion journals retain their original identities and paths. Historical text containing `main` is not a live selector to a newly created `main`. Resolve historical artifacts through their registered paths rather than deriving storage from the current axis ID.
+
+An axis may carry optional `storage_namespace: <slug>`: a storage-ownership token, **not** an axis ID alias or valid selector. Rename freezes the resolved old namespace even before any artifacts exist. Existing registered publication/review paths establish ownership; absent an explicit namespace or registered storage, the axis ID is the default. When an old ID is reused and that namespace belongs to the renamed axis, the fresh axis uses its collision-free physical folder basename (for example `axis-2-main`) as namespace. New publications/reviews record the resolved namespace lazily. Historical artifact directories stay in place.
+
+The optional axis field `replayability` has this shape:
+
+```yaml
+replayability:
+  dirty: true
+  reason: "axis main -> archive-2026-11-12; working path axis-1-main -> axis-1-archive-2026-11-12"
+  updated_at: "2026-11-12T02:00:00.000Z"
+  # verification_note: nonblank caller evidence, present after acknowledgement
+```
+
+- Rename records `dirty: true`, a concrete old/new identity-and-path reason and an ISO timestamp, replacing any prior verification note. Absence means no recorded move-repair requirement, not proof of replayability.
+- `axis list`/`show` include this optional object in JSON and show concise dirty/verified-acknowledgement text to humans. `status` includes it; scoped `doctor` emits warning `AXIS_REPLAYABILITY_DIRTY`. It is advisory: intact immutable historical results stay usable, with no additional delivery-readiness gate. Genuine stale, missing or corrupt evidence findings still apply independently.
+- `axis replayable <id> --note <evidence>` requires a nonblank note and an existing move marker. It preserves the reason, sets `dirty: false`, updates the timestamp and retains `verification_note`. The command only records the caller's acknowledgement; it never executes scripts or certifies freshness. Capturing inputs, setting done, publishing and integrating do not clear the flag. The mandatory repair-and-evidence workflow is in `@SKILL.md`, “Physical rename and replay repair.”
+
+Both commands accept `--workdir`, `--json` and archive-root `--branch-coupled`; they apply the shared archive guard. Successful rename JSON is `{ok: true, committed: true, workdir, operation, old_axis, axis, old_path, path, replayability}`; acknowledgement returns `{ok: true, committed: true, workdir, operation, axis, replayability}`. Human output reports the operation, identities/paths or verification note, and acknowledgement semantics. Validation/selection refusals use exit 2 and `{ok: false, committed: false, reason: "refused", error}`; lock/source-drift/stale preconditions use exit 3 and the shared non-commit envelope.
+
+Rename validates slug, source ownership, collisions and candidate DAG under the root lock, refusing overwrite/merge or unsafe/shared working directories. A root-backed `path: .` refuses with `axis relocate` instructions; that separate command retains its explicit companion selection and existing evidence limits. Rename attempts to roll the filesystem move back if the atomic DAG commit fails. Prepared operations carrying the previous live identity/path refuse stale rather than writing into a fresh axis that reused the old ID.
 
 ## Step README (hand-edited)
 

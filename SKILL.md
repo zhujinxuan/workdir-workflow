@@ -1,19 +1,19 @@
 ---
 name: workdir-workflow
-description: Create and manage experiment/sandbox work directories with a step DAG, managed entirely through the `workdir` CLI and the filesystem. Trigger on: "create workdir", "experiment directory", "temp workspace", "new step", "revise step", "current step", "lint step", or when starting a new one-off analysis, wind farm assessment, or spatial analysis project.
+description: Create and manage experiment/sandbox work directories with a step DAG through the workdir CLI. Use for new one-off analyses, creating or revising steps, recording handoffs and deliveries, physical axis rename, and repairing replayability after a move.
 ---
 
 # Workdir Workflow Skill
 
 Create organized, step-based experiment workdirs whose dependency graph, statuses, published results and delivery records live in machine-managed YAML and step directories on disk, mutated only through the `workdir` CLI. There is no server or web UI — the former live frontend was retired (ADR-0005). The runtime is **v4-only** (ADR-0008): commands operate on format-v4 roots (the axis workflow); legacy v1/v2/v3 roots convert with `workdir convert`.
 
-**Use when:** creating a workdir, adding/revising/linting steps, working in the current step, recording what a step produced, publishing results or managing deliveries.
+**Use when:** creating a workdir, adding/revising/linting steps, working in the current step, recording what a step produced, publishing results, managing deliveries, or renaming an axis and repairing its replayability.
 
 **Do NOT use when:** inspecting existing workdirs (just read them), deleting workdirs, building permanent tools.
 
 ## The one hard rule
 
-**`workdir-dag.yaml` is machine-managed. Agents NEVER hand-edit it.** Every structural mutation goes through the `workdir` CLI, which acquires the soft workdir lock (ADR-0007), revalidates the latest root, and writes atomically. The step `README.md` is the only file agents edit by hand.
+**`workdir-dag.yaml` is machine-managed. Agents NEVER hand-edit it.** Every structural mutation goes through the `workdir` CLI, which acquires the soft workdir lock (ADR-0007), revalidates the latest root, and writes atomically. Edit working scripts and prose directly as needed; preserve immutable publication, review-intake and delivery evidence.
 
 ## CLI
 
@@ -34,6 +34,8 @@ bun {SKILL}/src/cli/workdir.ts <command>
 | `axis new <id> --continues-from AXIS …` | Continuation axis (acyclic lineage, no inherited contract or delivery retargeting) |
 | `axis list` / `axis show <id>` | Inspect axes with their paths and steps |
 | `axis relocate <id> --path <axis-N-id> [--include a;b]` | Physically move a root-backed legacy axis's registered steps plus explicit unregistered companions; update live paths (limits and caller updates: `@references/migration.md`) |
+| `axis rename <old> <new>` | Rename the live axis and physically move its working folder; mark replayability dirty, preserve historical evidence and existing consumers; root-backed axes must relocate first |
+| `axis replayable <id> --note <evidence>` | Explicitly acknowledge repaired and verified replayability; requires a nonblank evidence note and a prior move marker; never executes scripts |
 | `step new <name> [--skill s] [--inputs a;b] [--description d] [--from-checkout <p>] [--tools a;b]` | Create `step-NN-<name>/` inside the scoped axis (numbering restarts per axis; NN auto-allocated under the workdir lock); captures the enclosing checkout as the step `environment:` block |
 | `step show [AXIS/STEP]` | Show a step (canonical selector, bare id, or cwd inference) |
 | `step status <AXIS/STEP> <pending\|in-progress\|done\|failed\|abandoned>` | Set step status (append-only: no delete, supersede instead) |
@@ -78,6 +80,29 @@ All commands accept `--workdir <path>`; without it they walk up from cwd to the 
 uv run --project <env.repo> python <workdir>/<step>/script.py
 # e.g. uv run --project C:/Users/zhu_j/workspace/kp-more-analysis python workdirs/kangping/<wd>/<step>/verify.py
 ```
+
+## Physical rename and replay repair
+
+`axis rename` deliberately supersedes the old immutable-axis-ID rule (ADR-0006). It changes the live ID and working folder together, preserving the folder ordinal where possible; it leaves no alias. Existing intakes, lineage and delivery targets follow the renamed **old work**, never a later axis reusing its old name. Publication/review storage, immutable manifests, integrations, deliveries, source provenance and conversion evidence retain their historical identities and paths. Use registered artifact paths, not paths reconstructed from the current axis ID.
+
+1. Inspect `axis show <old>` and select an unused lowercase-slug ID. A converted axis with `path: .` refuses rename: first use `axis relocate <old> --path axis-N-<old>` with explicit `--include` companions as required by `@references/migration.md`. Respect relocation's existing evidence/overlap refusals; this is not permission to move the root manually.
+2. Run the physical rename:
+
+   ```bash
+   bun {SKILL}/src/cli/workdir.ts axis rename main archive-2026-11-12 --workdir <dir>
+   ```
+
+   The old axis stays editable. The command does not reset steps, archive/freeze the axis, or create a replacement `main`. Only when requested, create a separate empty axis with `axis new main --purpose "<new delivery purpose>" --workdir <dir>`; it inherits no results, steps, inputs or targets. Existing consumers continue to select `archive-2026-11-12`.
+3. **Dispatch a subagent to repair replayability after the physical rename.** Give it the old/new identities and paths and the affected step environments. It MUST inspect moved scripts, README/prose links, embedded absolute/root-relative paths, and cross-boundary callers/consumers (including references from other axes or external projects). Repair live references to the moved work; account for every affected caller without rewriting immutable historical evidence.
+4. The repair subagent MUST run the relevant replay/verification commands using the steps' recorded environments (`uv run --project <environment.repo> …` for uv projects), and report commands, environment facts, observed outcomes and evidence paths. Missing environment/data/access, failing commands or unverified affected callers are blockers: report them and leave replayability dirty. Capturing fingerprints alone is not replay evidence; marking steps done, publishing or integrating also never clears the marker. Preserve genuine stale/unknown findings and recapture only as part of actual repaired execution.
+5. Only after concrete successful evidence covers the moved workflow and affected callers, record the acknowledgement:
+
+   ```bash
+   bun {SKILL}/src/cli/workdir.ts axis replayable archive-2026-11-12 --workdir <dir> \
+     --note "<commands, recorded environment, observed successful outcomes and evidence paths>"
+   ```
+
+   The CLI records the caller's acknowledgement, not automatic proof of script execution or delivery readiness. `axis list`/`show` and `status` expose the marker; `doctor` reports advisory `AXIS_REPLAYABILITY_DIRTY`. Dirty does not itself invalidate intact immutable results or add a readiness gate. An absent marker means no move-repair requirement was recorded, not verified replayability.
 
 ## Core concepts
 

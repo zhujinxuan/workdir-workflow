@@ -594,6 +594,11 @@ export function integrateStepV4(workdirDir: string, opts: IntegrateOptions): Int
     if (!freshStep) {
       throw new StalePreconditionError(`integration step ${axis.id}/${step.id} disappeared before registration`);
     }
+    if (freshAxis.path !== axis.path || freshStep.path !== step.path) {
+      throw new StalePreconditionError(
+        `integration owner ${axis.id}/${step.id} moved or was replaced before registration — re-run integrate`,
+      );
+    }
     if (
       JSON.stringify(freshStep.intake_inputs ?? null) !== JSON.stringify(step.intake_inputs ?? null)
       || JSON.stringify(freshStep.typed_inputs ?? null) !== JSON.stringify(step.typed_inputs ?? null)
@@ -622,7 +627,8 @@ export function integrateStepV4(workdirDir: string, opts: IntegrateOptions): Int
       if (input.kind !== 'intake') continue;
       const live = (freshAxis.intakes ?? []).find((i) => i.name === input.intake);
       const now = live ? resolveIntakeRecordV4(dag, live) : undefined;
-      if (now?.resolved_revision !== input.revision) {
+      if (now?.resolved_revision !== input.revision
+        || live?.source.axis !== input.source.axis || live?.source.result !== input.source.result) {
         throw new StalePreconditionError(
           `intake '${input.intake}' moved during integration (expected ${input.revision},`
             + ` ${now?.resolved_revision ?? 'unresolved'}) — re-run integrate`,
@@ -977,7 +983,9 @@ export function deliverTargetV4(workdirDir: string, name: string): DeliverSucces
           `delivery expectations drifted during delivery: ${summary} — re-run: workdir delivery deliver ${name}`,
         );
       }
-      if (fresh.revision !== gate.revision || fresh.basis !== gate.basis) {
+      if (fresh.axis !== gate.axis || fresh.result !== gate.result
+        || findAxisOf(dag, fresh.axis!)?.path !== axis.path
+        || fresh.revision !== gate.revision || fresh.basis !== gate.basis) {
         throw new StalePreconditionError(
           `the target selection moved during delivery (${gate.basis} ${gate.revision} →`
             + ` ${fresh.basis} ${fresh.revision}) — re-run: workdir delivery deliver ${name}`,

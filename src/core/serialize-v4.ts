@@ -117,7 +117,8 @@ function serializeReviewRegistry(r: ReviewRegistry): Record<string, unknown> {
 
 /** Canonical v4 serialization (contract §1 key order — root: version, workdir,
  *  project?, title?, tags, created?, archived?, axes; axis: id, title?, purpose,
- *  path, steps, results?, reviews?, branch_origin?, continues_from?, intakes?;
+ *  path, storage_namespace?, replayability?, steps, results?, reviews?,
+ *  branch_origin?, continues_from?, intakes?;
  *  step: id, path, v3 step conventions, then declared_outputs?, typed_inputs?,
  *  intake_inputs?). Optionals omitted
  *  when absent, superseded_by truthy-only — same rules as the v3 serializer. */
@@ -136,6 +137,17 @@ export function serializeDagV4(dag: DagFileV4): string {
     if (a.title !== undefined) axis.title = a.title;
     axis.purpose = a.purpose;
     axis.path = a.path;
+    if (a.storage_namespace !== undefined) axis.storage_namespace = a.storage_namespace;
+    if (a.replayability !== undefined) {
+      axis.replayability = {
+        dirty: a.replayability.dirty,
+        reason: a.replayability.reason,
+        updated_at: a.replayability.updated_at,
+        ...(a.replayability.verification_note !== undefined
+          ? { verification_note: a.replayability.verification_note }
+          : {}),
+      };
+    }
     axis.steps = a.steps.map(serializeStepV4);
     // ticket-05 result registries — omitted until first publication (converted
     // roots and never-publishing axes keep their exact bytes)

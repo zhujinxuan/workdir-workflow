@@ -53,9 +53,8 @@ export function registerDiagnosisCommands(program: Command, cfg: WorkdirConfig):
               ? `doctor (result scope ${diagnosis.axis}/${diagnosis.result}): this result's revision closure — integrity, verification, evidence and review provenance`
               : `doctor (delivery scope ${diagnosis.target}): the target's selected revision closure — integration exactness, staleness, required reviews and shared integrity`];
         for (const f of findings) lines.push(...findingHumanLines(f));
-        // Informational findings (invisible unregistered publication
-        // directories, unresolved review intakes) accompany exit 0 — only
-        // blockers gate the exit code.
+        // Warnings (including moved-axis replayability) and informational
+        // findings accompany exit 0 — only blockers gate the exit code.
         const blockers = findings.filter((f) => f.severity === 'blocker').length;
         emitV4({
           ok: blockers === 0,
@@ -128,6 +127,7 @@ export function registerDiagnosisCommands(program: Command, cfg: WorkdirConfig):
             ...(a.title !== undefined ? { title: a.title } : {}),
             purpose: a.purpose,
             path: a.path,
+            ...(a.replayability !== undefined ? { replayability: a.replayability } : {}),
             steps: a.steps.map((s) => stepSummary(s, s.path)),
           })),
           findings,
@@ -139,6 +139,10 @@ export function registerDiagnosisCommands(program: Command, cfg: WorkdirConfig):
             ? ['axes: (none)']
             : scopedAxes.flatMap((a) => [
                 `axis ${a.id}  ${a.path}  ${a.steps.length} step(s)`,
+                ...(a.replayability !== undefined
+                  ? [`  replayability: ${a.replayability.dirty ? 'DIRTY — repair and verify after move' : 'acknowledged (explicit caller evidence)'}`
+                      + (a.replayability.verification_note !== undefined ? ` — ${a.replayability.verification_note}` : '')]
+                  : []),
                 ...a.steps.map((s) => `  ${s.id}  ${s.status}  ${s.path}`),
               ])),
           ...(findings.length === 0

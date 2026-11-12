@@ -34,6 +34,7 @@ import { NonCommitError, StalePreconditionError } from './lock.ts';
 import { commitUnderLockV4, readDagV4OrThrow } from './v4.ts';
 import { findAxisOrRefuse } from './refusals.ts';
 import { walkFiles } from './fsutil.ts';
+import { axisStorageNamespaceV4, storageNamespaceOwnerV4 } from './storage.ts';
 import { isPublicationManifest, parseResultSelector, type ByteDescriptor, type PublicationManifest } from './results.ts';
 import { jcsStringify, sha256Hex } from './canonical.ts';
 import type { DoctorFinding } from './handoffs.ts';
@@ -342,7 +343,8 @@ export function createReviewV4(workdirDir: string, rawSelector: string, opts: Re
 
   // Private staging of the independent live copy (spec §6) — the instance
   // directory appears at its final path only when it registers.
-  const reviewsRoot = join(workdirDir, 'reviews', axis.id, sel.result);
+  const namespace = axisStorageNamespaceV4(pre, axis);
+  const reviewsRoot = join(workdirDir, 'reviews', namespace, sel.result);
   const staging = join(reviewsRoot, `${STAGING_PREFIX}${randomUUID()}`);
   mkdirSync(join(staging, LIVE_DIR), { recursive: true });
   try {
@@ -362,9 +364,14 @@ export function createReviewV4(workdirDir: string, rawSelector: string, opts: Re
   // -- register the exact provenance
   try {
     return commitUnderLockV4(workdirDir, 'review-new', (dag, lock) => {
-      const freshAxis = findAxisOrRefuse(dag, sel.axis);
+      const freshAxis = dag.axes.find((candidate) => candidate.id === axis.id);
+      if (!freshAxis || freshAxis.path !== axis.path
+        || axisStorageNamespaceV4(dag, freshAxis) !== namespace) {
+        throw new StalePreconditionError(`axis ${axis.id} changed identity or working path before review registration`);
+      }
+      freshAxis.storage_namespace = namespace;
       const freshRegistry = (freshAxis.results ?? []).find((r) => r.name === sel.result);
-      if (!freshRegistry || !freshRegistry.revisions.some((r) => r.revision === sourceRevision)) {
+      if (!freshRegistry || !freshRegistry.revisions.some((r) => r.revision === sourceRevision && r.path === rev.path)) {
         throw new StalePreconditionError(
           `source revision ${sourceRevision} of ${axis.id}/${sel.result} is no longer registered`,
         );
@@ -382,7 +389,7 @@ export function createReviewV4(workdirDir: string, rawSelector: string, opts: Re
         if (m) n = Math.max(n, Number.parseInt(m[1], 10));
       }
       n += 1;
-      const reviewPathRel = ['reviews', axis.id, sel.result, `review-${n}`].join('/');
+      const reviewPathRel = ['reviews', namespace, sel.result, `review-${n}`].join('/');
       const finalAbs = join(workdirDir, ...reviewPathRel.split('/'));
       if (existsSync(finalAbs)) {
         throw new StalePreconditionError(`review path already exists: ${reviewPathRel}`);
@@ -608,9 +615,12 @@ export function captureReviewIntakeV4(workdirDir: string, rawSelector: string): 
   // -- register the intake record
   try {
     return commitUnderLockV4(workdirDir, 'review-intake', (dag, lock) => {
-      const freshAxis = findAxisOrRefuse(dag, sel.axis);
-      const freshRegistry = findRegistryOrRefuse(freshAxis, sel.result);
-      const freshReview = findReviewOrRefuse(freshRegistry, sel.review);
+      const freshAxis = dag.axes.find((candidate) => candidate.id === axis.id);
+      const freshRegistry = (freshAxis?.reviews ?? []).find((candidate) => candidate.result === sel.result);
+      const freshReview = freshRegistry?.reviews.find((candidate) => candidate.review === sel.review);
+      if (!freshAxis || freshAxis.path !== axis.path || !freshReview) {
+        throw new StalePreconditionError(`review ${rawSelector} changed owner identity or working path before registration`);
+      }
       if (freshReview.path !== reviewPathRel) {
         throw new StalePreconditionError(
           `review ${sel.result}/review-${sel.review} moved from '${reviewPathRel}' to '${freshReview.path}' before registration`,
@@ -841,18 +851,25 @@ export function reviewFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
   const reviewsRootAbs = join(workdirDir, 'reviews');
   // Directory trees with no review registry at all are invisible orphans.
   for (const axisDir of listDirs(reviewsRootAbs)) {
-    const axis = dag.axes.find((a) => a.id === axisDir);
+    const axis = storageNamespaceOwnerV4(dag, axisDir);
     if (!axis) {
       findings.push(unregisteredFinding(`reviews/${axisDir}`, 'no axis registers reviews here'));
       continue;
     }
-    const registered = new Set((axis.reviews ?? []).map((r) => r.result));
+    const registeredPaths = new Set((axis.reviews ?? []).flatMap((r) => r.reviews.map((review) => review.path)));
     for (const resultDir of listDirs(join(reviewsRootAbs, axisDir))) {
-      if (!registered.has(resultDir)) {
+      if (![...registeredPaths].some((path) => path.startsWith(`reviews/${axisDir}/${resultDir}/`))) {
         findings.push(unregisteredFinding(
           `reviews/${axisDir}/${resultDir}`,
           'no review registry shares this result name',
         ));
+      } else {
+        for (const dir of listDirs(join(reviewsRootAbs, axisDir, resultDir))) {
+          const path = `reviews/${axisDir}/${resultDir}/${dir}`;
+          if (!registeredPaths.has(path)) {
+            findings.push(unregisteredFinding(path, 'no registered review uses this directory'));
+          }
+        }
       }
     }
   }
@@ -860,16 +877,7 @@ export function reviewFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
     for (const registry of axis.reviews ?? []) {
       const target = `${axis.id}/${registry.result}`;
       const result = (axis.results ?? []).find((r) => r.name === registry.result);
-      const resultReviewsAbs = join(reviewsRootAbs, axis.id, registry.result);
-      const registeredTokens = new Set(registry.reviews.map((r) => r.path.split('/').pop() ?? ''));
-      for (const dir of listDirs(resultReviewsAbs)) {
-        if (!registeredTokens.has(dir)) {
-          findings.push(unregisteredFinding(
-            `reviews/${axis.id}/${registry.result}/${dir}`,
-            'no registered review uses this directory',
-          ));
-        }
-      }
+      // Registered paths, not the current axis ID, locate historical storage.
       for (const review of registry.reviews) {
         const subject = review.path;
         // -- provenance: the exact source revision and member binding --------

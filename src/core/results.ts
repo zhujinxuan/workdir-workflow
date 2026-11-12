@@ -40,6 +40,7 @@ import { jcsStringify, parseRevisionId, revisionId, revisionIndex, revisionToken
 import { memberPathProblem, assertAcyclicStepDag, type DoctorFinding } from './handoffs.ts';
 import { captureCommandMethod } from './methods.ts';
 import { walkFiles } from './fsutil.ts';
+import { axisStorageNamespaceV4, storageNamespaceOwnerV4 } from './storage.ts';
 import {
   VERIFICATION_CHECKS_DIR,
   VERIFICATION_DIR,
@@ -464,7 +465,8 @@ export function publishResultV4(workdirDir: string, opts: PublishOptions): Publi
 
   // Private operation-UUID staging (spec §3/§6) — never generated into a
   // visible revision directory.
-  const revisionsDir = join(workdirDir, 'publications', axis.id, resultName, 'revisions');
+  const namespace = axisStorageNamespaceV4(pre, axis);
+  const revisionsDir = join(workdirDir, 'publications', namespace, resultName, 'revisions');
   const staging = join(revisionsDir, `${STAGING_PREFIX}${randomUUID()}`);
   mkdirSync(join(staging, MEMBERS_DIR), { recursive: true });
   try {
@@ -505,18 +507,17 @@ export function publishResultV4(workdirDir: string, opts: PublishOptions): Publi
   // -- inside the lock: revalidate, allocate, install, register ------------
   try {
     const result = commitUnderLockV4(workdirDir, 'result-publish', (dag, lock) => {
-      const fresh = resolveStepRef(dag, workdirDir, opts.producer);
+      const freshAxisBeforeResolve = dag.axes.find((candidate) => candidate.id === axis.id);
+      const freshStepBeforeResolve = freshAxisBeforeResolve?.steps.find((candidate) => candidate.id === step.id);
+      if (!freshAxisBeforeResolve || freshAxisBeforeResolve.path !== axis.path
+        || !freshStepBeforeResolve || freshStepBeforeResolve.path !== step.path
+        || axisStorageNamespaceV4(dag, freshAxisBeforeResolve) !== namespace) {
+        throw new StalePreconditionError(
+          `producer ${axis.id}/${step.id} changed identity or working path before registration — re-run publish`,
+        );
+      }
+      const fresh = { axis: freshAxisBeforeResolve, step: freshStepBeforeResolve };
       const freshStep = fresh.step;
-      if (!freshStep) {
-        throw new StalePreconditionError(
-          `producer step ${axis.id}/${step.id} disappeared before registration`,
-        );
-      }
-      if (freshStep.path !== step.path) {
-        throw new StalePreconditionError(
-          `producer step ${axis.id}/${step.id} moved from '${step.path}' to '${freshStep.path}' before registration`,
-        );
-      }
       const freshDeclared = (freshStep.declared_outputs ?? []).find((d) => d.name === opts.output);
       if (!freshDeclared) {
         throw new StalePreconditionError(
@@ -562,6 +563,7 @@ export function publishResultV4(workdirDir: string, opts: PublishOptions): Publi
         );
       }
       const freshAxis = fresh.axis;
+      freshAxis.storage_namespace = namespace;
       const freshRegistry = resultOf(freshAxis, resultName);
       if (freshRegistry?.superseded_by) {
         throw new StalePreconditionError(
@@ -609,7 +611,7 @@ export function publishResultV4(workdirDir: string, opts: PublishOptions): Publi
       // exists at its final path but no registry entry names it (invisible
       // final-path orphan class).
       crashPoint('after-install');
-      const relPath = ['publications', axis.id, resultName, 'revisions', revisionToken(revision)].join('/');
+      const relPath = ['publications', namespace, resultName, 'revisions', revisionToken(revision)].join('/');
       const record: ResultRevision = {
         revision,
         produced_by: { axis: axis.id, step: step.id },
@@ -1079,23 +1081,22 @@ export function publicationFindingsV4(dag: DagFileV4, workdirDir: string): Docto
     });
   };
   for (const axisDir of listDirs(publicationsAbs)) {
-    const axis = dag.axes.find((a) => a.id === axisDir);
+    const axis = storageNamespaceOwnerV4(dag, axisDir);
     if (!axis) {
       unregistered(`publications/${axisDir}`, 'no axis registers publications here');
       continue;
     }
     const results = axis.results ?? [];
-    const registeredNames = new Set(results.map((r) => r.name));
+    const registeredPaths = new Set(results.flatMap((r) => r.revisions.map((rev) => rev.path)));
     for (const resultDir of listDirs(join(publicationsAbs, axisDir))) {
-      if (!registeredNames.has(resultDir)) {
+      if (![...registeredPaths].some((path) => path.startsWith(`publications/${axisDir}/${resultDir}/`))
+        && !results.some((result) => result.name === resultDir)) {
         unregistered(`publications/${axisDir}/${resultDir}`, 'no result registry shares this name');
         continue;
       }
-      const registry = results.find((r) => r.name === resultDir)!;
       const revisionsAbs = join(publicationsAbs, axisDir, resultDir, 'revisions');
-      const tokens = new Set(registry.revisions.map((r) => r.path.split('/').pop() ?? ''));
       for (const tokenDir of listDirs(revisionsAbs)) {
-        if (!tokens.has(tokenDir)) {
+        if (!registeredPaths.has(`publications/${axisDir}/${resultDir}/revisions/${tokenDir}`)) {
           unregistered(`publications/${axisDir}/${resultDir}/revisions/${tokenDir}`, 'no registered revision uses this directory');
         }
       }

@@ -538,6 +538,8 @@ export type FindingCode =
   | 'BRANCH_ORIGIN_MISSING'
   | 'CONTINUATION_SOURCE_MISSING'
   | 'CONTINUATION_LINEAGE_CYCLE'
+  // Advisory working-tree repair after an axis move; never a readiness gate.
+  | 'AXIS_REPLAYABILITY_DIRTY'
   // ticket-06 verification evidence chains
   | 'VERIFICATION_RECORD_MISSING'
   | 'VERIFICATION_FAILED'
@@ -582,11 +584,11 @@ export interface FindingCause {
 /** Structured finding per spec §5/§8: stable code, severity, scope/target,
  *  canonical subject/path, expected vs actual where applicable, dependency
  *  path, reason and required action. Doctor findings never mutate anything.
- *  Informational findings may accompany exit 0 (spec §8) — e.g. invisible
- *  unregistered publication directories. */
+ *  Advisory warnings and informational findings may accompany exit 0 —
+ *  only blocker severity gates readiness and command success. */
 export interface DoctorFinding {
   code: FindingCode;
-  severity: 'blocker' | 'informational';
+  severity: 'blocker' | 'warning' | 'informational';
   scope: 'root';
   /** The dependent (consumer) step, or the cycle entry node. */
   target: string;

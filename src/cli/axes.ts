@@ -1,6 +1,6 @@
 /**
- * `workdir axis` family (tickets 03/08): create and inspect ordinary, branch
- * and continuation axes — beside its core module src/core/v4.ts.
+ * `workdir axis` family: create, move, rename and inspect purpose-specific
+ * axes, including explicit post-move replayability acknowledgements.
  */
 import { basename } from 'node:path';
 import type { Command } from 'commander';
@@ -15,15 +15,17 @@ import {
   v4StepSummary,
 } from '../core/v4.ts';
 import { showIntakesV4 } from '../core/intakes.ts';
+import { renameAxisV4 } from '../core/axis-rename.ts';
+import { markAxisReplayableV4 } from '../core/axis-replayability.ts';
 import { emitV4, failV4, guardArchiveRootV4, resolveWorkdir, splitList, withArchiveOverride, withTarget, type Opts } from './shared.ts';
 import { intakeHumanLines, lineageSummaries, resultSummaries } from './render.ts';
 
 export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void {
   const axis = program
     .command('axis')
-    .description('create and inspect ordinary purpose-specific axes')
+    .description('create, rename, repair and inspect purpose-specific axes')
     .action(() => {
-      throw new UsageRefusedError('usage: workdir axis new <id> --purpose <text> | axis relocate <id> --path <directory> | axis list | axis show <id>');
+      throw new UsageRefusedError('usage: workdir axis new <id> --purpose <text> | axis relocate <id> --path <directory> | axis rename <old> <new> | axis replayable <id> --note <evidence> | axis list | axis show <id>');
     });
 
   withTarget(axis
@@ -106,6 +108,59 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
       }
     });
 
+  withArchiveOverride(withTarget(axis
+    .command('rename <old> <new>')
+    .description('rename an axis and physically move its working folder; marks replayability dirty, never creates a fresh main')))
+    .action(async (oldId: string, newId: string, opts: Opts) => {
+      const json = opts.json === true;
+      try {
+        const workdirDir = resolveWorkdir(opts);
+        guardArchiveRootV4(cfg, opts, workdirDir);
+        const res = renameAxisV4(workdirDir, oldId, newId);
+        emitV4({
+          ok: true,
+          committed: true,
+          workdir: basename(workdirDir),
+          ...res,
+        }, [
+          `axis renamed: ${res.old_axis} -> ${res.axis}`,
+          `path: ${res.old_path} -> ${res.path}`,
+          `replayability: dirty — ${res.replayability.reason}`,
+          `repair and verify moved scripts and callers, then acknowledge with: axis replayable ${res.axis} --note <evidence>`,
+          `operation: ${res.operation}`,
+        ], json);
+      } catch (e) {
+        failV4(e, json);
+      }
+    });
+
+  withArchiveOverride(withTarget(axis
+    .command('replayable <id>')
+    .description('acknowledge post-move replay verification evidence; does not execute scripts or prove freshness')
+    .requiredOption('--note <text>', 'nonblank evidence of repaired paths and successful replay/verification')))
+    .action(async (id: string, opts: Opts) => {
+      const json = opts.json === true;
+      try {
+        const workdirDir = resolveWorkdir(opts);
+        guardArchiveRootV4(cfg, opts, workdirDir);
+        const res = markAxisReplayableV4(workdirDir, id, typeof opts.note === 'string' ? opts.note : '');
+        emitV4({
+          ok: true,
+          committed: true,
+          workdir: basename(workdirDir),
+          ...res,
+        }, [
+          `axis replay verification acknowledged: ${res.axis}`,
+          `verification note: ${res.replayability.verification_note}`,
+          `move reason: ${res.replayability.reason}`,
+          'replayability: verified (caller acknowledgement; CLI did not execute scripts)',
+          `operation: ${res.operation}`,
+        ], json);
+      } catch (e) {
+        failV4(e, json);
+      }
+    });
+
   withTarget(axis
     .command('list')
     .description('list every axis with its path and steps'))
@@ -121,6 +176,7 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
             ...(a.title !== undefined ? { title: a.title } : {}),
             purpose: a.purpose,
             path: a.path,
+            ...(a.replayability !== undefined ? { replayability: a.replayability } : {}),
             steps: a.steps.map(v4StepSummary),
             ...(results.length > 0 ? { results } : {}),
             ...lineageSummaries(a),
@@ -143,6 +199,11 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
               + (results.length > 0 ? `  ${results.length} result${results.length === 1 ? '' : 's'}` : '')
               + intakes
               + lineage
+              + (a.replayability !== undefined
+                ? a.replayability.dirty
+                  ? '  replayability: dirty (repair required)'
+                  : `  replayability: verified (acknowledged): ${a.replayability.verification_note}`
+                : '')
               + (a.title !== undefined ? `  ${a.title}` : `  ${a.purpose}`);
           }),
         ], json);
@@ -178,6 +239,7 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
             ...(a.title !== undefined ? { title: a.title } : {}),
             purpose: a.purpose,
             path: a.path,
+            ...(a.replayability !== undefined ? { replayability: a.replayability } : {}),
           },
           steps: a.steps.map(v4StepSummary),
           ...(results.length > 0 ? { results } : {}),
@@ -191,6 +253,15 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
           ...(a.title !== undefined ? [`title: ${a.title}`] : []),
           `path: ${a.path}`,
           `purpose: ${a.purpose}`,
+          ...(a.replayability !== undefined
+            ? [
+                `replayability: ${a.replayability.dirty ? 'dirty (repair required)' : 'verified (caller acknowledgement)'}`,
+                `move reason: ${a.replayability.reason}`,
+                ...(a.replayability.verification_note !== undefined
+                  ? [`verification note: ${a.replayability.verification_note}`]
+                  : []),
+              ]
+            : []),
           ...(a.branch_origin !== undefined ? [`branch origin: ${a.branch_origin.axis}/${a.branch_origin.anchor} (anchor inclusive)`] : []),
           ...(a.continues_from !== undefined ? [`continues from: ${a.continues_from}`] : []),
           'steps:',

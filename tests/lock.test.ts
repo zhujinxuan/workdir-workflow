@@ -436,6 +436,15 @@ describe('soft lock: import stages outside the lock', () => {
     await waitUntil(() => existsSync(importedDir) && readdirSync(importedDir).some((f) => f.startsWith('.staging-')));
     const staging = readdirSync(importedDir).filter((f) => f.startsWith('.staging-'));
     expect(staging.length).toBe(1);
+    await waitUntil(() => {
+      try {
+        JSON.parse(readFileSync(join(importedDir, staging[0], 'import-manifest.json'), 'utf8'));
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    expect(readLock(dstWd).pid).toBe(process.pid);
     // Settled staging contract (ticket 14): `tree/` mirrors the source-step-
     // relative layout (outputs/result.csv) and a completeness manifest binds
     // the staged bytes — the imported/<src-workdir>/<src-step>/ namespacing

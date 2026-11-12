@@ -264,6 +264,11 @@ export async function runImport(
           `stale precondition: target step gone in latest root: ${target.axisId}/${target.stepId}`,
         );
       }
+      if (found.path !== target.path) {
+        throw new StalePreconditionError(
+          `stale precondition: target step ${target.axisId}/${target.stepId} moved from '${target.path}' to '${found.path}'`,
+        );
+      }
       if (existsSync(destBase)) {
         throw new UsageRefusedError(
           `import destination already exists: ${[...found.path.split('/'), 'imported', srcDirname, srcStep].join('/')}`

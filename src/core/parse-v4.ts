@@ -1,5 +1,6 @@
 import { parse as yamlParse } from 'yaml';
 import { DagFileV4Schema, type DagFileV4 } from './schema.ts';
+import { registeredStorageNamespacesV4 } from './storage.ts';
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -68,9 +69,18 @@ export function parseDagV4(text: string): ParsedV4 {
   const stepPaths = new Set<string>();
   const revisionPaths = new Set<string>();
   const reviewPaths = new Set<string>();
+  const storageOwners = new Map<string, string>();
   for (const axis of dag.axes) {
     if (axisIds.has(axis.id)) drift.push(`axis ${axis.id}: duplicate axis id`);
     axisIds.add(axis.id);
+    for (const namespace of registeredStorageNamespacesV4(axis)) {
+      const owner = storageOwners.get(namespace);
+      if (owner !== undefined && owner !== axis.id) {
+        drift.push(`storage namespace ${namespace}: owned by both axes ${owner} and ${axis.id}`);
+      } else {
+        storageOwners.set(namespace, axis.id);
+      }
+    }
     const axisPathProblem = pathShapeProblem(axis.path, true);
     if (axisPathProblem) drift.push(`axis ${axis.id}: invalid path '${axis.path}': ${axisPathProblem}`);
     const stepIds = new Set<string>();
