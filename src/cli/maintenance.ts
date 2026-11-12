@@ -85,7 +85,9 @@ export function registerMaintenanceCommands(program: Command, cfg: WorkdirConfig
   withArchiveOverride(withTarget(program
     .command('convert')
     .description('one-time journaled conversion of a legacy/v2/v3 root to deterministic v4'
-      + ' (the candidate is validated as v4 before anything is committed)')))
+      + ' (the candidate is validated as v4 before anything is committed)')
+    .option('--axis <id>', 'assign legacy steps to this axis without moving their directories (default: main)')
+    .option('--axis-purpose <text>', 'purpose of the selected axis (required for a named axis)')))
     .action(async (opts: Opts) => {
       const json = opts.json === true;
       try {
@@ -101,9 +103,12 @@ export function registerMaintenanceCommands(program: Command, cfg: WorkdirConfig
           process.exitCode = 1;
           return;
         }
-        const res = convertWorkdir(workdirDir);
+        const res = convertWorkdir(workdirDir, {
+          axis: typeof opts.axis === 'string' ? opts.axis : undefined,
+          axisPurpose: typeof opts.axisPurpose === 'string' ? opts.axisPurpose : undefined,
+        });
         emitV4({ ...res }, [
-          `${res.action}: ${res.workdir} (${res.axis} axis, ${res.steps} step(s) on main)`,
+          `${res.action}: ${res.workdir} (${res.axis} axis, ${res.steps} step(s) on ${res.axis})`,
           `source sha256: ${res.source_sha256}`,
           `output sha256: ${res.output_sha256}`,
           `journal: ${res.journal}/`,

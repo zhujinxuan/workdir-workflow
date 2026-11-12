@@ -9,7 +9,7 @@
  * (spec §7: no legacy fallback, no conversion-on-read). Legacy roots are
  * served by the v2/v3 mutation functions in mutate.ts until `workdir convert`.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join, relative, resolve } from 'node:path';
 import { UsageRefusedError } from './contract.ts';
@@ -521,6 +521,223 @@ export function createAxis(
       ...(intakeRecords.length > 0 ? { intakes: intakeRecords.map((i) => i.name) } : {}),
       operation: lock.operation_uuid,
     };
+  });
+}
+
+export interface AxisRelocated {
+  axis_id: string;
+  old_path: string;
+  new_path: string;
+  changed: boolean;
+  moved: Array<{ old_path: string; new_path: string }>;
+}
+
+/** Relocation deliberately supports converted root-backed axes only. Moving
+ * live paths with captured contracts requires a separate, explicit migration. */
+export function relocateAxisV4(
+  workdirDir: string,
+  axisId: string,
+  opts: { path: string; include?: string[] },
+): AxisRelocated {
+  const destination = opts.path;
+  if (!AxisIdSchema.safeParse(axisId).success
+    || !new RegExp(`^axis-[1-9][0-9]*-${axisId}$`).test(destination)) {
+    throw new UsageRefusedError(`axis relocate requires a canonical root-level --path axis-N-${axisId}`);
+  }
+  const fold = (path: string): string => path.toLowerCase();
+  const overlaps = (a: string, b: string): boolean =>
+    relAtOrUnder(fold(a), fold(b)) || relAtOrUnder(fold(b), fold(a));
+  const canonicalSource = (path: string): void => {
+    if (!path || path.split('/').some((part) =>
+      !part || part === '.' || part === '..' || /[<>:"\\|?*\x00-\x1f]/.test(part)
+      || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
+      throw new UsageRefusedError(`unsafe relocation source path: '${path}'`);
+    }
+  };
+  const managed = (path: string): boolean => {
+    const first = fold(path.split('/')[0]!);
+    return ['publications', 'reviews', 'deliveries', 'workdir-convert-journal', DAG_FILENAME, 'workdir.lock'].includes(first)
+      || first.startsWith('workdir.lock.quarantine-') || first.startsWith('.workdir.lock-');
+  };
+  // Inspect every component without following links; case-only aliases must
+  // refuse even on a case-sensitive host, rather than becoming Windows merges.
+  const directoryAt = (path: string): boolean => {
+    let current = workdirDir;
+    for (const part of path.split('/')) {
+      const matches = readdirSync(current).filter((entry) => fold(entry) === fold(part));
+      if (matches.length === 0) return false;
+      if (matches.length !== 1 || matches[0] !== part) {
+        throw new UsageRefusedError(`case-insensitive relocation collision at '${path}'`);
+      }
+      current = join(current, part);
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new UsageRefusedError(`relocation source must be a real directory, not a link: '${path}'`);
+      }
+    }
+    return true;
+  };
+  const refuseTreeLinks = (path: string): void => {
+    const visit = (absolute: string): void => {
+      for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+        const child = join(absolute, entry.name);
+        if (entry.isSymbolicLink()) {
+          throw new UsageRefusedError(`relocation source contains a link: '${relative(workdirDir, child)}'`);
+        }
+        if (entry.isDirectory()) visit(child);
+      }
+    };
+    visit(join(workdirDir, path));
+  };
+  return withWorkdirLock(workdirDir, 'axis-relocate', () => {
+    const dag = readDagV4OrThrow(workdirDir);
+    const axis = findAxisOrRefuse(dag, axisId);
+    const alreadyThere = axis.path === destination;
+    if (axis.path !== '.' && !alreadyThere) {
+      throw new UsageRefusedError(`axis relocate supports root-backed axes only; ${axisId} is at '${axis.path}'`);
+    }
+    const sources = axis.steps.map((step) => {
+      if (alreadyThere && (!step.path.startsWith(`${destination}/`)
+        || step.path.slice(destination.length + 1).includes('/'))) {
+        throw new UsageRefusedError(`already-relocated step is not a direct child of '${destination}': '${step.path}'`);
+      }
+      return alreadyThere ? step.path.slice(destination.length + 1) : step.path;
+    });
+    sources.push(...(opts.include ?? []));
+    const moves = sources.map((source) => {
+      canonicalSource(source);
+      if (managed(source) || overlaps(source, destination)) {
+        throw new UsageRefusedError(`relocation source overlaps managed storage or destination: '${source}'`);
+      }
+      return { old_path: source, new_path: `${destination}/${source.split('/').at(-1)!}` };
+    });
+    for (let i = 0; i < moves.length; i++) {
+      for (let j = 0; j < i; j++) {
+        if (overlaps(moves[i]!.old_path, moves[j]!.old_path)
+          || fold(moves[i]!.new_path) === fold(moves[j]!.new_path)) {
+          throw new UsageRefusedError(`overlapping or duplicate-basename relocation sources: '${moves[j]!.old_path}', '${moves[i]!.old_path}'`);
+        }
+      }
+    }
+    for (const other of dag.axes) {
+      if (other.id === axisId) continue;
+      const owned = [...(other.path === '.' ? [] : [other.path]), ...other.steps.map((step) => step.path)];
+      for (const path of owned) {
+        canonicalSource(path);
+        if (overlaps(destination, path) || moves.some((move) => overlaps(move.old_path, path))) {
+          throw new UsageRefusedError(`relocation overlaps another axis '${other.id}' at '${path}'`);
+        }
+      }
+    }
+    const storagePaths = [
+      ...dag.axes.flatMap((owner) => [
+        ...(owner.results ?? []).flatMap((result) => result.revisions.map((revision) => revision.path)),
+        ...(owner.reviews ?? []).flatMap((registry) => registry.reviews.map((review) => review.path)),
+      ]),
+      ...(dag.deliveries ?? []).map((delivery) => delivery.path),
+    ];
+    for (const path of storagePaths) {
+      canonicalSource(path);
+      if (overlaps(destination, path) || moves.some((move) => overlaps(move.old_path, path))) {
+        throw new UsageRefusedError(`relocation overlaps registered managed storage at '${path}'`);
+      }
+    }
+    if (alreadyThere) {
+      if (!directoryAt(destination)) throw new UsageRefusedError(`relocated axis directory is missing: '${destination}'`);
+      for (const move of moves) {
+        if (directoryAt(move.old_path) || !directoryAt(move.new_path)) {
+          throw new UsageRefusedError(`relocation no-op requires source absent and destination present: '${move.old_path}' -> '${move.new_path}'`);
+        }
+        refuseTreeLinks(move.new_path);
+      }
+      return { axis_id: axisId, old_path: destination, new_path: destination, changed: false, moved: [] };
+    }
+    if (directoryAt(destination)) {
+      throw new UsageRefusedError(`relocation destination already exists; refusing collision or merge: '${destination}'`);
+    }
+    for (const move of moves) {
+      if (!directoryAt(move.old_path)) {
+        throw new UsageRefusedError(`relocation source directory is missing: '${move.old_path}'`);
+      }
+      refuseTreeLinks(move.old_path);
+    }
+    if ((axis.results ?? []).some((result) => result.revisions.length > 0)
+      || axis.steps.some((step) => (step.integrations ?? []).length > 0
+        || (step.typed_inputs ?? []).some((input) => input.fingerprints.length > 0))) {
+      throw new UsageRefusedError(`axis '${axisId}' has publications, integrations or captured fingerprints; relocation would invalidate immutable contracts`);
+    }
+    // Historical observations anywhere in the root must stay valid, not just
+    // observations on the relocated axis. Never rewrite their evidence.
+    for (const other of dag.axes) {
+      for (const step of other.steps) {
+        const captured = [
+          ...(step.typed_inputs ?? []).flatMap((input) => input.fingerprints),
+          ...(step.integrations ?? []).flatMap((integration) => integration.inputs.flatMap((input) =>
+            input.kind === 'handoff' ? input.fingerprints : [])),
+        ];
+        if (captured.some((fingerprint) => moves.some((move) => overlaps(move.old_path, fingerprint.path)))) {
+          throw new UsageRefusedError(`relocation would invalidate captured fingerprint contracts on '${other.id}/${step.id}'`);
+        }
+      }
+    }
+    axis.path = destination;
+    for (let i = 0; i < axis.steps.length; i++) axis.steps[i]!.path = moves[i]!.new_path;
+    const remapLegacy = (value: string): string => {
+      // Only unmistakable direct root-relative paths: not prose, annotations,
+      // external paths, sibling references, or provenance records.
+      if (/[\s\\:]/.test(value) || value.split('/').some((part) => !part || part === '.' || part === '..')) return value;
+      const move = moves.find((candidate) =>
+        value === candidate.old_path || value.startsWith(`${candidate.old_path}/`));
+      return move ? `${move.new_path}${value.slice(move.old_path.length)}` : value;
+    };
+    for (const liveAxis of dag.axes) {
+      for (const step of liveAxis.steps) {
+        step.inputs = step.inputs.map(remapLegacy);
+        step.outputs = step.outputs.map(remapLegacy);
+        step.adhoc_outputs = step.adhoc_outputs.map(remapLegacy);
+      }
+    }
+    const candidate = serializeDagV4(dag);
+    const parsed = parseDagV4(candidate);
+    if (!parsed.dag) {
+      throw new UsageRefusedError(`relocation candidate is invalid: ${parsed.drift.join('; ')}`);
+    }
+    const completed: typeof moves = [];
+    let created = false;
+    try {
+      mkdirSync(join(workdirDir, destination));
+      created = true;
+      for (const move of moves) {
+        renameSync(join(workdirDir, move.old_path), join(workdirDir, move.new_path));
+        completed.push(move);
+      }
+      atomicWrite(join(workdirDir, DAG_FILENAME), candidate);
+    } catch (error) {
+      const unresolved: string[] = [];
+      for (let i = completed.length - 1; i >= 0; i--) {
+        const move = completed[i]!;
+        try {
+          // A concurrently-created source must never be overwritten by rollback.
+          if (directoryAt(move.old_path)) throw new Error('original source is occupied');
+          renameSync(join(workdirDir, move.new_path), join(workdirDir, move.old_path));
+        } catch (rollbackError) {
+          unresolved.push(`'${move.new_path}' -> '${move.old_path}': ${String(rollbackError)}`);
+        }
+      }
+      if (created) {
+        try {
+          // Non-recursive removal only: unresolved payload is never deleted.
+          rmdirSync(join(workdirDir, destination));
+        } catch (cleanupError) {
+          unresolved.push(`target '${destination}' retained: ${String(cleanupError)}`);
+        }
+      }
+      if (unresolved.length > 0) {
+        throw new Error(`axis relocation failed (${String(error)}); rollback incomplete; unresolved locations: ${unresolved.join('; ')}`, { cause: error });
+      }
+      throw error;
+    }
+    return { axis_id: axisId, old_path: '.', new_path: destination, changed: true, moved: moves };
   });
 }
 

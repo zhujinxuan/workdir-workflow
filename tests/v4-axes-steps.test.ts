@@ -5,10 +5,10 @@ import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse, stringify } from 'yaml';
 
-// Consumer-visible v4 axis/step tests (ticket 03): every scenario runs the
-// public workdir CLI against isolated workdir roots and asserts exit codes,
-// the single JSON document, operation ids, committed root state and filesystem
-// visibility. The seam is the CLI + the filesystem only — no internal imports.
+// Consumer-visible v4 axis/step tests: scenarios run the public workdir CLI
+// against isolated roots and assert exit codes, JSON, committed state and
+// filesystem visibility. Failure-atomicity cases call the public relocation
+// seam in isolated children so their filesystem mocks cannot affect the suite.
 
 const CLI = join(import.meta.dir, '..', 'src', 'cli', 'workdir.ts');
 const DAG_FILE = 'workdir-dag.yaml';
@@ -436,6 +436,333 @@ describe('converted roots operate as v4', () => {
     expect(JSON.parse(fresh.stdout)).toMatchObject({ step: 'step-03-fresh', path: 'step-03-fresh' });
     expect(existsSync(join(wd, 'step-03-fresh'))).toBe(true);
   });
+});
+
+describe('axis relocate', () => {
+  const axisId = 'pa-report-2026-08-27';
+  const destination = `axis-1-${axisId}`;
+  const raw = 'step-00-raw';
+  const ids = [
+    'step-01-region-env-overview',
+    'step-02-reference-met-station',
+    'step-03-era5-longterm-wind',
+    'step-04-turbine-selection',
+    'step-05-power-generation',
+  ];
+  const sources = [...ids, raw];
+  const inputs = [
+    raw,
+    `${raw}/observations.bin`,
+    `${ids[0]}/outputs/artifact.bin`,
+    `../${raw}/observations.bin`,
+    `C:/archive/${raw}/observations.bin`,
+    `${raw}-backup/observations.bin`,
+    `provenance: ${raw}/observations.bin`,
+    `${raw}/observations.bin (copied)`,
+  ];
+  const relocatedInputs = [
+    `${destination}/${raw}`,
+    `${destination}/${raw}/observations.bin`,
+    `${destination}/${ids[0]}/outputs/artifact.bin`,
+    ...inputs.slice(3),
+  ];
+
+  function fixture(): { root: string; wd: string } {
+    const root = tmp();
+    const wd = join(root, '2026-08-27-songyuan-pa-report');
+    for (const id of sources) {
+      mkdirSync(join(wd, id, 'outputs', 'empty'), { recursive: true });
+      writeFileSync(join(wd, id, 'outputs', 'artifact.bin'), Buffer.from([0, 255, 13, 10, sources.indexOf(id)]));
+      writeFileSync(join(wd, id, 'runtime.py'), `from pathlib import Path\nRAW = Path(__file__).resolve().parent.parent / "${raw}"\n`);
+    }
+    writeFileSync(join(wd, raw, 'observations.bin'), Buffer.from([255, 0, 128, 10]));
+    writeDag(wd, {
+      version: 3,
+      workdir: basename(wd),
+      project: 'songyuan',
+      title: 'PA report',
+      created: '2026-08-27',
+      tags: ['skill:pa-report', 'preserve-me'],
+      steps: ids.map((id) => ({
+        id,
+        status: 'done',
+        description: `Keep provenance text ${raw}/observations.bin unchanged`,
+        updated: '2026-08-27',
+        inputs,
+        outputs: [`${id}/outputs/artifact.bin`, 'outputs/artifact.bin'],
+        adhoc_outputs: [raw, 'plots/local.png'],
+      })),
+    });
+    const converted = runCli(['convert', '--axis', axisId, '--axis-purpose', 'Songyuan PA report', '--workdir', wd, '--json'], root);
+    if (converted.code !== 0) throw new Error(`fixture conversion failed: ${converted.stdout}\n${converted.stderr}`);
+    expect(readDag(wd).axes.map((axis: { id: string; path: string }) => [axis.id, axis.path]))
+      .toEqual([['main', '.'], [axisId, '.']]);
+    expect(readDag(wd).axes[0].steps).toEqual([]);
+    return { root, wd };
+  }
+
+  function payloadBytes(wd: string): Record<string, string> {
+    const files: Record<string, string> = {};
+    function visit(dir: string, prefix: string): void {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (path === DAG_FILE) continue;
+        if (entry.isDirectory()) visit(join(dir, entry.name), path);
+        else files[path] = readFileSync(join(dir, entry.name)).toString('hex');
+      }
+    }
+    visit(wd, '');
+    return files;
+  }
+
+  function relocate(root: string, wd: string, extra: string[] = []): CliResult {
+    const pathArgs = extra.includes('--path') ? [] : ['--path', destination];
+    const includeArgs = extra.includes('--include') ? [] : ['--include', raw];
+    return runCli(['axis', 'relocate', axisId, ...pathArgs, ...includeArgs, '--workdir', wd, '--json', ...extra], root);
+  }
+
+  test('moves all five registered steps and the unregistered raw sibling without changing metadata or payload bytes', () => {
+    const { root, wd } = fixture();
+    const before = readDag(wd);
+    const payload = payloadBytes(wd);
+    const r = relocate(root, wd);
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.stdout);
+    expect(doc).toMatchObject({
+      ok: true,
+      committed: true,
+      axis_id: axisId,
+      old_path: '.',
+      new_path: destination,
+      changed: true,
+    });
+    expect(doc.moved).toHaveLength(sources.length);
+    expect(doc.moved).toEqual(expect.arrayContaining(sources.map((path) => ({
+      old_path: path,
+      new_path: `${destination}/${path}`,
+    }))));
+
+    const expected = structuredClone(before);
+    const axis = expected.axes[1];
+    axis.path = destination;
+    for (const step of axis.steps) {
+      step.path = `${destination}/${step.id}`;
+      step.inputs = relocatedInputs;
+      step.outputs = [`${destination}/${step.id}/outputs/artifact.bin`, 'outputs/artifact.bin'];
+      step.adhoc_outputs = [`${destination}/${raw}`, 'plots/local.png'];
+    }
+    expect(readDag(wd)).toEqual(expected);
+    expect(readDag(wd).axes.flatMap((item: { steps: Array<{ id: string }> }) => item.steps.map((step) => step.id))).toEqual(ids);
+
+    const relocatedPayload = Object.fromEntries(Object.entries(payload).map(([path, bytes]) => [
+      sources.some((source) => path.startsWith(`${source}/`)) ? `${destination}/${path}` : path,
+      bytes,
+    ]));
+    expect(payloadBytes(wd)).toEqual(relocatedPayload);
+    for (const source of sources) {
+      expect(existsSync(join(wd, source))).toBe(false);
+      expect(existsSync(join(wd, destination, source, 'outputs', 'empty'))).toBe(true);
+    }
+    const shown = runCli(['step', 'show', '--json'], join(wd, destination, ids[2]));
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout)).toMatchObject({ axis: axisId, step: { id: ids[2], path: `${destination}/${ids[2]}`, status: 'done' } });
+  });
+
+  test('rerunning the same explicit command is a byte-identical no-op with no additional axis folder', () => {
+    const { root, wd } = fixture();
+    expect(relocate(root, wd).code).toBe(0);
+    const before = dagBytes(wd);
+    const payload = payloadBytes(wd);
+    const r = relocate(root, wd);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({
+      ok: true,
+      committed: false,
+      axis_id: axisId,
+      old_path: destination,
+      new_path: destination,
+      changed: false,
+      moved: [],
+    });
+    expect(dagBytes(wd).equals(before)).toBe(true);
+    expect(payloadBytes(wd)).toEqual(payload);
+    expect(readdirSync(wd).filter((name) => name.startsWith('axis-'))).toEqual([destination]);
+  });
+
+  test('remaps live legacy I/O on other axes without changing relative, absolute, prose or lookalike references', () => {
+    const { root, wd } = fixture();
+    const dag = readDag(wd);
+    const consumer = 'step-06-consumer';
+    mkdirSync(join(wd, consumer));
+    dag.axes[0].steps.push({
+      id: consumer,
+      path: consumer,
+      status: 'done',
+      inputs,
+      outputs: [`${raw}/observations.bin`, 'outputs/local.bin'],
+      adhoc_outputs: [raw, 'plots/local.png'],
+      description: `${raw}/observations.bin is historical prose`,
+    });
+    writeDag(wd, dag);
+    const beforeConsumer = structuredClone(readDag(wd).axes[0].steps[0]);
+    expect(relocate(root, wd).code).toBe(0);
+    expect(readDag(wd).axes[0]).toEqual({
+      ...dag.axes[0],
+      steps: [{
+        ...beforeConsumer,
+        inputs: relocatedInputs,
+        outputs: [`${destination}/${raw}/observations.bin`, 'outputs/local.bin'],
+        adhoc_outputs: [`${destination}/${raw}`, 'plots/local.png'],
+      }],
+    });
+    expect(existsSync(join(wd, consumer))).toBe(true);
+  });
+
+  const refusals: Array<{ name: string; setup?: (wd: string) => void; args: string[] }> = [
+    { name: 'missing companion', args: ['--include', 'step-00-missing'] },
+    { name: 'overlapping companion directories', args: ['--include', `${raw};${raw}/outputs`] },
+    { name: 'registered step overlaps a companion', args: ['--include', `${raw};${ids[0]}/outputs`] },
+    { name: 'companion traversal', args: ['--include', '../outside'] },
+    { name: 'destination traversal', args: ['--path', `../${destination}`] },
+    { name: 'noncanonical destination', args: ['--path', 'reports'] },
+    { name: 'existing empty destination', setup: (wd) => { mkdirSync(join(wd, destination)); }, args: [] },
+    {
+      name: 'existing populated destination',
+      setup: (wd) => {
+        mkdirSync(join(wd, destination));
+        writeFileSync(join(wd, destination, 'keep.bin'), Buffer.from([9, 0, 255]));
+      },
+      args: [],
+    },
+    {
+      name: 'companion owned by another root-backed axis',
+      setup: (wd) => {
+        const dag = readDag(wd);
+        dag.axes[0].steps.push({ id: raw, path: raw, status: 'done', inputs: [], outputs: [], adhoc_outputs: [] });
+        writeDag(wd, dag);
+      },
+      args: [],
+    },
+    {
+      name: 'registered source enclosing another axis registered step',
+      setup: (wd) => {
+        const dag = readDag(wd);
+        dag.axes[0].steps.push({ id: 'step-06-other-owner', path: `${ids[1]}/outputs`, status: 'done', inputs: [], outputs: [], adhoc_outputs: [] });
+        writeDag(wd, dag);
+      },
+      args: [],
+    },
+    {
+      name: 'companion enclosing another axis folder',
+      setup: (wd) => {
+        const dag = readDag(wd);
+        mkdirSync(join(wd, raw, 'axis-2-other'));
+        dag.axes.push({ id: 'other', purpose: 'separate ownership', path: `${raw}/axis-2-other`, steps: [] });
+        writeDag(wd, dag);
+      },
+      args: [],
+    },
+  ];
+
+  for (const scenario of refusals) {
+    test(`refuses ${scenario.name} before moving any source`, () => {
+      const { root, wd } = fixture();
+      scenario.setup?.(wd);
+      const before = dagBytes(wd);
+      const payload = payloadBytes(wd);
+      const folders = readdirSync(wd).sort();
+      const r = relocate(root, wd, scenario.args);
+      expect(r.code).toBe(2);
+      refused(JSON.parse(r.stdout));
+      expect(dagBytes(wd).equals(before)).toBe(true);
+      expect(payloadBytes(wd)).toEqual(payload);
+      expect(readdirSync(wd).sort()).toEqual(folders);
+      for (const source of sources) expect(existsSync(join(wd, source))).toBe(true);
+    });
+  }
+
+  test('a missing registered directory refuses before moving the other registered steps or raw', () => {
+    const { root, wd } = fixture();
+    const dag = readDag(wd);
+    dag.axes[1].steps[4].path = 'step-05-missing';
+    writeDag(wd, dag);
+    const before = dagBytes(wd);
+    const payload = payloadBytes(wd);
+    const r = relocate(root, wd);
+    expect(r.code).toBe(2);
+    refused(JSON.parse(r.stdout));
+    expect(dagBytes(wd).equals(before)).toBe(true);
+    expect(payloadBytes(wd)).toEqual(payload);
+    expect(existsSync(join(wd, destination))).toBe(false);
+    for (const source of sources) expect(existsSync(join(wd, source))).toBe(true);
+  });
+
+  for (const failure of ['second-payload-move', 'dag-commit'] as const) {
+    test(`rolls back directories and original DAG bytes after an ordinary ${failure} failure`, () => {
+      const { wd } = fixture();
+      const before = dagBytes(wd);
+      const payload = payloadBytes(wd);
+      const folders = readdirSync(wd).sort();
+      const coreUrl = new URL('../src/core/v4.ts', import.meta.url).href;
+      const childSource = `
+        import * as realFs from 'node:fs';
+        import { join } from 'node:path';
+        import { mock } from 'bun:test';
+        const root = ${JSON.stringify(wd)};
+        const failure = ${JSON.stringify(failure)};
+        const normalize = (path) => String(path).replaceAll('\\\\', '/');
+        const sourcePaths = new Set(${JSON.stringify(sources)}.map((source) => normalize(join(root, source))));
+        const dagPath = normalize(join(root, ${JSON.stringify(DAG_FILE)}));
+        const rename = realFs.renameSync;
+        let moves = 0;
+        let injected = false;
+        const wrappedFs = {
+          ...realFs,
+          renameSync(from, to) {
+            const isPayloadMove = sourcePaths.has(normalize(from));
+            if (isPayloadMove) moves++;
+            if (!injected && (
+              (failure === 'second-payload-move' && isPayloadMove && moves === 2) ||
+              (failure === 'dag-commit' && normalize(to) === dagPath)
+            )) {
+              injected = true;
+              throw new Error('injected ordinary relocation failure: ' + failure);
+            }
+            return rename(from, to);
+          },
+        };
+        mock.module('node:fs', () => wrappedFs);
+        mock.module('fs', () => wrappedFs);
+        // Load only after scoped mocks are installed; static imports would bypass this test boundary.
+        const { relocateAxisV4 } = await import(${JSON.stringify(coreUrl)});
+        try {
+          await relocateAxisV4(root, ${JSON.stringify(axisId)}, {
+            path: ${JSON.stringify(destination)},
+            include: [${JSON.stringify(raw)}],
+          });
+          console.log(JSON.stringify({ rejected: false, injected }));
+        } catch (error) {
+          console.log(JSON.stringify({ rejected: true, injected, error: String(error) }));
+        }
+      `;
+      const child = spawnSync('bun', ['-e', childSource], {
+        cwd: wd,
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+      expect(child.status, child.stderr).toBe(0);
+      expect(JSON.parse(child.stdout.trim())).toMatchObject({
+        rejected: true,
+        injected: true,
+        error: expect.stringContaining('injected ordinary relocation failure'),
+      });
+      expect(dagBytes(wd).equals(before)).toBe(true);
+      expect(payloadBytes(wd)).toEqual(payload);
+      expect(readdirSync(wd).sort()).toEqual(folders);
+      expect(existsSync(join(wd, destination))).toBe(false);
+      for (const source of sources) expect(existsSync(join(wd, source))).toBe(true);
+    });
+  }
 });
 
 describe('metadata and import on v4', () => {

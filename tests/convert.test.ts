@@ -179,7 +179,7 @@ describe('convert: mixed-legacy v3 fixture converts verbatim to v4', () => {
       steps: 2,
       journal: JOURNAL,
     });
-    expect(out.report).toMatchObject({ source_format: 'v3', steps_on_main: 2 });
+    expect(out.report.source_format).toBe('v3');
     expect(out.report.findings).toEqual([]);
     expect(out.output_sha256).toBe(sha256Text(readFileSync(join(wd, DAG_FILE), 'utf8')));
 
@@ -420,6 +420,188 @@ steps:
     expect(dagText).not.toContain('scratch');
     expect(readDag(wd).axes[0].steps).toHaveLength(2);
   });
+
+  test('a named target owns all five legacy steps without moving or rewriting payloads', () => {
+    const root = tmp();
+    const source = `${RICH_V3}  - id: step-09-analysis
+    description: retained analysis
+    status: pending
+    inputs: []
+    outputs: []
+    adhoc_outputs: []
+  - id: step-10-review
+    status: in-progress
+    inputs:
+      - ../step-09-analysis/outputs/table.csv
+    outputs: []
+    adhoc_outputs: []
+  - id: step-11-hydrosim-engine-r35s55
+    status: failed
+    inputs: []
+    outputs: []
+    adhoc_outputs: []
+`;
+    const wd = legacyWorkdir(root, '2026-07-21-legacy-rich', source);
+    const legacy = parse(source);
+    for (const step of legacy.steps) {
+      mkdirSync(join(wd, step.id, 'outputs'), { recursive: true });
+      writeFileSync(join(wd, step.id, 'README.md'), `# ${step.id}\r\nLegacy notes.\r\n`);
+      writeFileSync(join(wd, step.id, 'outputs', 'payload.bin'), Buffer.from([0x00, 0xff, 0x80, 0x0d, 0x0a]));
+    }
+    mkdirSync(join(wd, 'step-00-unregistered-raw'), { recursive: true });
+    writeFileSync(join(wd, 'step-00-unregistered-raw', 'original.bin'), Buffer.from([0xff, 0x00, 0xfe]));
+    const before = snapshot(wd);
+
+    const r = runCli([
+      'convert', '--axis', 'pa', '--axis-purpose', 'Songyuan PA assessment',
+      '--workdir', wd, '--json',
+    ], root);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ ok: true, action: 'converted', axis: 'pa', steps: 5 });
+
+    const dag = readDag(wd);
+    expect(dag.axes).toHaveLength(2);
+    expect(dag.axes.find((axis: { id: string }) => axis.id === 'main'))
+      .toEqual({ id: 'main', purpose: '', path: '.', steps: [] });
+    const owner = dag.axes.find((axis: { id: string }) => axis.id === 'pa');
+    expect(owner).toMatchObject({ id: 'pa', purpose: 'Songyuan PA assessment', path: '.' });
+    expect(owner.steps).toEqual(legacy.steps.map((step: { id: string }) => ({ ...step, path: step.id })));
+    expect(dag.axes.flatMap((axis: { steps: { id: string }[] }) => axis.steps.map((step) => step.id)))
+      .toEqual(legacy.steps.map((step: { id: string }) => step.id));
+
+    const after = snapshot(wd);
+    expect(after.dirs.filter((dir) => !dir.startsWith(JOURNAL)).sort()).toEqual(before.dirs.sort());
+    expect([...after.files.keys()].filter((file) => !file.startsWith(`${JOURNAL}/`)).sort())
+      .toEqual([...before.files.keys()].sort());
+    for (const [file, bytes] of before.files) {
+      if (file !== DAG_FILE) expect(after.files.get(file)!.equals(bytes)).toBe(true);
+    }
+    expect(readFileSync(join(wd, JOURNAL, 'source-snapshot.yaml')).equals(before.files.get(DAG_FILE)!)).toBe(true);
+    expect(manifestOf(wd).report.step_map).toEqual(legacy.steps.map((step: { id: string }) => ({
+      id: step.id, path: step.id, axis: 'pa',
+    })));
+  });
+
+  test('invalid target or purpose refuses before creating or changing any files', () => {
+    const root = tmp();
+    const cases = [
+      ['--axis', '../pa', '--axis-purpose', 'PA assessment'],
+      ['--axis', 'PA', '--axis-purpose', 'PA assessment'],
+      ['--axis', 'pa'],
+      ['--axis', 'pa', '--axis-purpose', ' \t '],
+      ['--axis-purpose', 'PA assessment'],
+    ];
+    for (const [index, options] of cases.entries()) {
+      const wd = legacyWorkdir(root, `2026-09-09-invalid-${index}`);
+      const before = snapshot(wd);
+      const r = runCli(['convert', ...options, '--workdir', wd, '--json'], root);
+      expect(r.code).toBe(2);
+      expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, committed: false, reason: 'refused' });
+      expect(snapshot(wd)).toEqual(before);
+    }
+  });
+
+  test('conflicting ownership options cannot reinterpret a committed v4 root or its journal', () => {
+    const root = tmp();
+    const wd = legacyWorkdir(root, '2026-09-09-committed-owner');
+    const options = ['--axis', 'pa', '--axis-purpose', 'PA assessment'];
+    expect(runCli(['convert', ...options, '--workdir', wd, '--json'], root).code).toBe(0);
+    const before = snapshot(wd);
+    for (const conflict of [
+      ['--axis', 'main'],
+      ['--axis', 'other', '--axis-purpose', 'Other assessment'],
+      ['--axis', 'pa', '--axis-purpose', 'Changed assessment'],
+    ]) {
+      const r = runCli(['convert', ...conflict, '--workdir', wd, '--json'], root);
+      expect(r.code).toBe(2);
+      expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, committed: false, reason: 'refused' });
+      expect(snapshot(wd)).toEqual(before);
+    }
+  });
+
+  for (const point of ['before-commit', 'after-commit']) {
+    test(`a named ${point} journal resumes only its recorded target and reports it on reruns`, () => {
+      const root = tmp();
+      const wd = legacyWorkdir(root, `2026-09-09-named-${point}`);
+      const options = ['--axis', 'pa', '--axis-purpose', 'PA assessment'];
+      const first = runCli(['convert', ...options, '--workdir', wd, '--json'], root, {
+        WORKDIR_CONVERT_CRASH: point,
+      });
+      expect(first.code).toBe(90);
+      const candidate = readFileSync(join(wd, JOURNAL, 'candidate-v4.yaml'));
+      const interruptedManifest = manifestOf(wd);
+      const journalBeforeConflict = snapshot(join(wd, JOURNAL));
+      const dagBeforeConflict = dagBytes(wd);
+      const conflict = runCli([
+        'convert', '--axis', 'other', '--axis-purpose', 'Other assessment', '--workdir', wd, '--json',
+      ], root);
+      expect(conflict.code).toBe(2);
+      expect(JSON.parse(conflict.stdout)).toMatchObject({ ok: false, committed: false, reason: 'refused' });
+      expect(snapshot(join(wd, JOURNAL))).toEqual(journalBeforeConflict);
+      expect(dagBytes(wd).equals(dagBeforeConflict)).toBe(true);
+
+      const resumed = runCli([
+        'convert', ...(point === 'before-commit' ? [] : options), '--workdir', wd, '--json',
+      ], root);
+      expect(resumed.code).toBe(0);
+      expect(JSON.parse(resumed.stdout)).toMatchObject({
+        ok: true, action: point === 'before-commit' ? 'converted' : 'finalized', axis: 'pa', steps: 2,
+      });
+      expect(dagBytes(wd).equals(candidate)).toBe(true);
+      expect(readDag(wd).axes.find((axis: { id: string }) => axis.id === 'main').steps).toEqual([]);
+      expect(manifestOf(wd).state).toBe('committed');
+      expect(manifestOf(wd)).toMatchObject({
+        operation_uuid: interruptedManifest.operation_uuid,
+        created_at: interruptedManifest.created_at,
+        source: interruptedManifest.source,
+        candidate: interruptedManifest.candidate,
+        report: interruptedManifest.report,
+      });
+      for (const file of ['source-snapshot.yaml', 'candidate-v4.yaml']) {
+        expect(readFileSync(join(wd, JOURNAL, file)).equals(journalBeforeConflict.files.get(file)!)).toBe(true);
+      }
+      const committedJournal = snapshot(join(wd, JOURNAL));
+
+      for (const rerunOptions of [options, []]) {
+        const rerun = runCli(['convert', ...rerunOptions, '--workdir', wd, '--json'], root);
+        expect(rerun.code).toBe(0);
+        expect(JSON.parse(rerun.stdout)).toMatchObject({
+          ok: true, action: 'already-converted', axis: 'pa', steps: 2,
+        });
+        expect(dagBytes(wd).equals(candidate)).toBe(true);
+        expect(snapshot(join(wd, JOURNAL))).toEqual(committedJournal);
+      }
+    }, 30_000);
+  }
+
+  test('a historical main-only journal remains readable without rewriting its evidence', () => {
+    const root = tmp();
+    const wd = legacyWorkdir(root, '2026-09-09-historical-journal');
+    expect(runCli(['convert', '--workdir', wd, '--json'], root).code).toBe(0);
+    const manifest = manifestOf(wd);
+    const report = manifest.report;
+    manifest.report = {
+      source_format: report.source_format,
+      steps_on_main: 2,
+      step_map: report.step_map,
+      invariants: {
+        every_step_once_on_main: true,
+        verbatim_fields: report.invariants.verbatim_fields,
+        invented_none: report.invariants.invented_none,
+      },
+      findings: report.findings,
+      notes: report.notes,
+    };
+    writeFileSync(join(wd, JOURNAL, MANIFEST), JSON.stringify(manifest, null, 2));
+    const before = snapshot(wd);
+
+    const rerun = runCli(['convert', '--workdir', wd, '--json'], root);
+    expect(rerun.code).toBe(0);
+    expect(JSON.parse(rerun.stdout)).toMatchObject({
+      ok: true, action: 'already-converted', axis: 'main', steps: 2,
+    });
+    expect(snapshot(wd)).toEqual(before);
+  });
 });
 
 describe('convert: journal evidence', () => {
@@ -449,7 +631,6 @@ describe('convert: journal evidence', () => {
       { id: 'step-00-raw-data', path: 'step-00-raw-data', axis: 'main' },
       { id: 'step-01-report', path: 'step-01-report', axis: 'main' },
     ]);
-    expect(manifest.report.invariants.every_step_once_on_main).toBe(true);
     expect(Array.isArray(manifest.report.findings)).toBe(true);
     expect(Array.isArray(manifest.report.notes)).toBe(true);
   });

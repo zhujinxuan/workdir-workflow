@@ -1,11 +1,23 @@
-import { renameSync, writeFileSync, readdirSync, type Dirent } from 'node:fs';
+import { closeSync, openSync, renameSync, unlinkSync, writeFileSync, readdirSync, type Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-/** Write file atomically: tmp file in the same directory, then rename over the target. */
+/** Write atomically; ordinary failures remove only this call's private temp. */
 export function atomicWrite(path: string, content: string): void {
   const tmp = join(dirname(path), `.${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
-  writeFileSync(tmp, content, 'utf8');
-  renameSync(tmp, path);
+  const fd = openSync(tmp, 'wx');
+  let open = true;
+  try {
+    writeFileSync(fd, content, 'utf8');
+    closeSync(fd);
+    open = false;
+    renameSync(tmp, path);
+  } catch (error) {
+    if (open) {
+      try { closeSync(fd); } catch { /* preserve the original failure */ }
+    }
+    try { unlinkSync(tmp); } catch { /* preserve the original failure */ }
+    throw error;
+  }
 }
 
 /** One file under dir: dir-relative posix path plus absolute path. */

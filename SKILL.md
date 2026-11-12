@@ -33,6 +33,7 @@ bun {SKILL}/src/cli/workdir.ts <command>
 | `axis new <id> --branch-from AXIS/STEP …` | Branch axis; the eligible source range runs through the anchor **inclusively**; actual consumption stays explicit via `--intakes name=AXIS/RESULT` |
 | `axis new <id> --continues-from AXIS …` | Continuation axis (acyclic lineage, no inherited contract or delivery retargeting) |
 | `axis list` / `axis show <id>` | Inspect axes with their paths and steps |
+| `axis relocate <id> --path <axis-N-id> [--include a;b]` | Physically move a root-backed legacy axis's registered steps plus explicit unregistered companions; update live paths (limits and caller updates: `@references/migration.md`) |
 | `step new <name> [--skill s] [--inputs a;b] [--description d] [--from-checkout <p>] [--tools a;b]` | Create `step-NN-<name>/` inside the scoped axis (numbering restarts per axis; NN auto-allocated under the workdir lock); captures the enclosing checkout as the step `environment:` block |
 | `step show [AXIS/STEP]` | Show a step (canonical selector, bare id, or cwd inference) |
 | `step status <AXIS/STEP> <pending\|in-progress\|done\|failed\|abandoned>` | Set step status (append-only: no delete, supersede instead) |
@@ -54,7 +55,7 @@ bun {SKILL}/src/cli/workdir.ts <command>
 | `title <text>` / `tag add\|rm <tag>` / `archive [--off]` | Workdir root metadata (v4 roots) |
 | `status [--axis a] [--result r] [--delivery-target t]` | Parsed dag summary as JSON incl. the structured findings for the selected scope |
 | `doctor [--axis a] [--result r] [--delivery-target t]` | Read-only structured findings (stable codes, expected/actual, dependency paths, required actions); never repairs, never mutates |
-| `convert [--workdir p]` | One-time journaled legacy/v1/v2/v3 → v4 conversion — the **only** migration entry point (see `@references/migration.md`) |
+| `convert [--workdir p] [--axis <id>] [--axis-purpose <text>]` | One-time journaled legacy/v1/v2/v3 → v4 conversion; optional initial axis ownership only, **no moves** (see `@references/migration.md`) — the only legacy-format conversion entry point |
 | `recover` | Quarantine the lock of a dead/rebooted/unknown owner |
 | `recover orphans` / `resume <path>` / `discard <path>` | Inventory / explicitly complete / explicitly remove unregistered operation artifacts |
 
@@ -114,7 +115,7 @@ uv run --project <env.repo> python <workdir>/<step>/script.py
 ## References
 
 - **@references/FORMAT-SPEC.md** — workdir-dag.yaml v4 (current) + step README; v3 retained as converter input
-- **@references/migration.md** — `workdir convert` guide (write-scope rule; `migrate` removed)
+- **@references/migration.md** — legacy `convert` (ownership-only, resume conflicts, write scope) and explicit physical `axis relocate` (limits, path remapping, caller updates, rollback)
 - **@references/stale-formats.md** — stale artifacts from retired designs (incl. legacy v3 roots) and how to handle them
 - **@references/step-README-template.md** — README template
 - **@references/step-lint.md** — lint checklist

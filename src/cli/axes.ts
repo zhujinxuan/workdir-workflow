@@ -10,6 +10,7 @@ import {
   axisProposal,
   createAxis,
   readDagV4OrThrow,
+  relocateAxisV4,
   resolveAxisRef,
   v4StepSummary,
 } from '../core/v4.ts';
@@ -22,7 +23,7 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
     .command('axis')
     .description('create and inspect ordinary purpose-specific axes')
     .action(() => {
-      throw new UsageRefusedError('usage: workdir axis new <id> --purpose <text> | axis list | axis show <id>');
+      throw new UsageRefusedError('usage: workdir axis new <id> --purpose <text> | axis relocate <id> --path <directory> | axis list | axis show <id>');
     });
 
   withTarget(axis
@@ -70,6 +71,35 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
           ...(res.continues_from !== undefined ? [`continues from: ${res.continues_from}`] : []),
           ...(res.intakes !== undefined ? [`intakes: ${res.intakes.join('; ')}`] : []),
           `operation: ${res.operation}`,
+        ], json);
+      } catch (e) {
+        failV4(e, json);
+      }
+    });
+
+  withArchiveOverride(withTarget(axis
+    .command('relocate <id>')
+    .description('physically relocate a converted root-backed axis and explicit companion directories')
+    .requiredOption('--path <directory>', 'canonical root-level destination: axis-N-<id> (must not exist)')
+    .option('--include <paths>', 'semicolon-separated unregistered companion directories to move unchanged')))
+    .action(async (id: string, opts: Opts) => {
+      const json = opts.json === true;
+      try {
+        const workdirDir = resolveWorkdir(opts);
+        guardArchiveRootV4(cfg, opts, workdirDir);
+        const res = relocateAxisV4(workdirDir, id, {
+          path: typeof opts.path === 'string' ? opts.path : '',
+          include: splitList(opts.include),
+        });
+        emitV4({
+          ok: true,
+          committed: res.changed,
+          workdir: basename(workdirDir),
+          ...res,
+        }, [
+          `axis ${res.changed ? 'relocated' : 'already relocated'}: ${res.axis_id}`,
+          `path: ${res.old_path} -> ${res.new_path}`,
+          ...res.moved.map((move) => `moved: ${move.old_path} -> ${move.new_path}`),
         ], json);
       } catch (e) {
         failV4(e, json);

@@ -8,7 +8,7 @@ import { UsageRefusedError } from './contract.ts';
 import { parseDag } from './parse.ts';
 import { parseDagV4, peekIsV4 } from './parse-v4.ts';
 import { serializeDagV4 } from './serialize-v4.ts';
-import { DAG_FILENAME, type DagFileV4, type DagFormat } from './schema.ts';
+import { AxisIdSchema, DAG_FILENAME, type DagFileV4, type DagFormat } from './schema.ts';
 
 /** Conversion journal (spec §7): persisted evidence at the workdir root, retained
  *  forever — never auto-deleted, never a runtime compatibility file. */
@@ -21,10 +21,11 @@ export type ConvertAction = 'converted' | 'finalized' | 'already-converted';
 
 export interface ConversionReport {
   source_format: DagFormat;
-  steps_on_main: number;
+  axis: string;
+  steps_on_axis: number;
   step_map: { id: string; path: string; axis: string }[];
   invariants: {
-    every_step_once_on_main: boolean;
+    every_step_once_on_axis: boolean;
     verbatim_fields: string[];
     invented_none: string[];
   };
@@ -32,6 +33,19 @@ export interface ConversionReport {
   findings: string[];
   /** parse notes (e.g. legacy status inference), verbatim */
   notes: string[];
+}
+
+/** Retained journals written before named-axis conversion remain valid evidence. */
+interface LegacyConversionReport extends Omit<ConversionReport, 'axis' | 'steps_on_axis' | 'invariants'> {
+  steps_on_main: number;
+  invariants: Omit<ConversionReport['invariants'], 'every_step_once_on_axis'> & {
+    every_step_once_on_main: boolean;
+  };
+}
+
+export interface ConvertOptions {
+  axis?: string;
+  axisPurpose?: string;
 }
 
 export interface JournalManifest {
@@ -43,14 +57,14 @@ export interface JournalManifest {
   finalized_after_interruption?: boolean;
   source: { file: 'workdir-dag.yaml'; sha256: string; format: DagFormat };
   candidate: { file: 'candidate-v4.yaml'; sha256: string };
-  report: ConversionReport;
+  report: ConversionReport | LegacyConversionReport;
 }
 
 export interface ConvertOutcome {
   ok: true;
   action: ConvertAction;
   workdir: string;
-  axis: 'main';
+  axis: string;
   source_sha256: string;
   output_sha256: string;
   steps: number;
@@ -103,6 +117,128 @@ const VERBATIM_FIELDS = [
 /** Structures conversion refuses to invent (invariant report). */
 const INVENTED_NONE = ['branches', 'imports', 'publications', 'verification', 'freshness', 'delivery_targets'] as const;
 
+function validateOptions(options: ConvertOptions): void {
+  if (options.axis === undefined && options.axisPurpose !== undefined) {
+    throw new ConvertRefusedError('convert --axis-purpose requires --axis <id>');
+  }
+  if (options.axis !== undefined && !AxisIdSchema.safeParse(options.axis).success) {
+    throw new ConvertRefusedError(
+      `invalid axis id: '${options.axis}' — use lowercase ASCII slugs (a-z, 0-9, hyphens; starts with a letter or digit)`,
+    );
+  }
+  if ((options.axis !== undefined && options.axis !== 'main') || options.axisPurpose !== undefined) {
+    if (typeof options.axisPurpose !== 'string' || !options.axisPurpose.trim()) {
+      throw new ConvertRefusedError('convert to a named axis requires --axis-purpose <text> (a nonblank purpose)');
+    }
+  }
+}
+
+function readManifest(manifestPath: string): JournalManifest {
+  try {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as JournalManifest;
+    if (manifest.operation !== 'convert'
+      || (manifest.state !== 'candidate' && manifest.state !== 'committed')
+      || typeof manifest.operation_uuid !== 'string'
+      || typeof manifest.source?.sha256 !== 'string'
+      || typeof manifest.candidate?.sha256 !== 'string'
+      || !isPlainObject(manifest.report)) {
+      throw new Error('invalid manifest');
+    }
+    return manifest;
+  } catch {
+    throw new ConvertRefusedError('convert refused: conversion journal is unreadable — resolve workdir-convert-journal by hand');
+  }
+}
+
+/** Normalize old main-only reports for output, never rewriting their saved evidence. */
+function reportForCandidate(
+  manifest: JournalManifest,
+  candidateText: string,
+  options: ConvertOptions,
+): ConversionReport {
+  const saved = manifest.report;
+  const report: ConversionReport = 'axis' in saved ? saved : {
+    source_format: saved.source_format,
+    axis: 'main',
+    steps_on_axis: saved.steps_on_main,
+    step_map: saved.step_map,
+    invariants: {
+      every_step_once_on_axis: saved.invariants.every_step_once_on_main,
+      verbatim_fields: saved.invariants.verbatim_fields,
+      invented_none: saved.invariants.invented_none,
+    },
+    findings: saved.findings,
+    notes: saved.notes,
+  };
+  const parsed = parseDagV4(candidateText);
+  const owner = parsed.dag?.axes.find((axis) => axis.id === report.axis);
+  if (!owner || owner.steps.length !== report.steps_on_axis
+    || parsed.dag!.axes.some((axis) => axis.id !== report.axis && axis.steps.length > 0)
+    || !Array.isArray(report.step_map)
+    || report.step_map.length !== owner.steps.length
+    || owner.steps.some((step, i) => {
+      const mapped = report.step_map[i];
+      return !mapped || mapped.axis !== owner.id || mapped.id !== step.id || mapped.path !== step.path;
+    })) {
+    throw new ConvertRefusedError('convert refused: conversion journal ownership does not match its v4 candidate — journal retained');
+  }
+  if ((options.axis !== undefined && options.axis !== owner.id)
+    || (options.axisPurpose !== undefined && options.axisPurpose !== owner.purpose)) {
+    throw new ConvertRefusedError(
+      `convert refused: requested axis or purpose conflicts with the conversion journal target '${owner.id}' — journal retained`,
+    );
+  }
+  return report;
+}
+
+/** A pre-commit interruption resumes the exact saved operation, not a new conversion. */
+function resumeLegacyJournal(
+  workdirDir: string,
+  dirName: string,
+  dagPath: string,
+  manifestPath: string,
+  sourceHash: string,
+  options: ConvertOptions,
+): ConvertOutcome {
+  return withWorkdirLock(workdirDir, 'convert', () => {
+    const manifest = readManifest(manifestPath);
+    const currentHash = sha256(readFileSync(dagPath, 'utf8'));
+    if (currentHash !== sourceHash || currentHash !== manifest.source.sha256) {
+      throw new SourceDriftError('convert aborted: legacy root differs from the interrupted conversion source — journal retained');
+    }
+    if (manifest.state !== 'candidate') {
+      throw new ConvertRefusedError('convert refused: committed conversion journal accompanies a legacy root — journal retained');
+    }
+    const journalDir = join(workdirDir, JOURNAL_DIRNAME);
+    const snapshotText = readFileSync(join(journalDir, SOURCE_SNAPSHOT_FILE), 'utf8');
+    const candidateText = readFileSync(join(journalDir, CANDIDATE_FILE), 'utf8');
+    if (sha256(snapshotText) !== manifest.source.sha256 || sha256(candidateText) !== manifest.candidate.sha256) {
+      throw new ConvertRefusedError('convert refused: interrupted conversion evidence hashes do not match — journal retained');
+    }
+    const report = reportForCandidate(manifest, candidateText, options);
+    crashPoint('before-commit');
+    atomicWrite(dagPath, candidateText);
+    crashPoint('after-commit');
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...manifest, state: 'committed', committed_at: new Date().toISOString() }, null, 2),
+      'utf8',
+    );
+    return {
+      ok: true,
+      action: 'converted',
+      workdir: dirName,
+      axis: report.axis,
+      source_sha256: manifest.source.sha256,
+      output_sha256: manifest.candidate.sha256,
+      steps: report.steps_on_axis,
+      journal: JOURNAL_DIRNAME,
+      report,
+      operation: manifest.operation_uuid,
+    };
+  });
+}
+
 /**
  * One-time journaled conversion of a legacy/v1/v2/v3 root to deterministic v4
  * (spec §7). Candidate generation happens outside the lock; the locked commit
@@ -110,7 +246,10 @@ const INVENTED_NONE = ['branches', 'imports', 'publications', 'verification', 'f
  * the authoritative root. A v4 root never reconverts — an interrupted conversion
  * may only validate/finalize its journal.
  */
-export function convertWorkdir(workdirDir: string): ConvertOutcome {
+export function convertWorkdir(workdirDir: string, options: ConvertOptions = {}): ConvertOutcome {
+  validateOptions(options);
+  const axis = options.axis ?? 'main';
+  const purpose = options.axisPurpose ?? '';
   const dirName = workdirDir.split(/[\\/]/).pop()!;
   const dagPath = join(workdirDir, DAG_FILENAME);
   const journalDir = join(workdirDir, JOURNAL_DIRNAME);
@@ -120,7 +259,13 @@ export function convertWorkdir(workdirDir: string): ConvertOutcome {
   const sourceText = readFileSync(dagPath, 'utf8');
   const sourceHash = sha256(sourceText);
 
-  if (peekIsV4(sourceText)) return finalizeOrRejectV4(workdirDir, dirName, dagPath, manifestPath);
+  if (peekIsV4(sourceText)) return finalizeOrRejectV4(workdirDir, dirName, dagPath, manifestPath, options);
+  if (existsSync(manifestPath)) {
+    return resumeLegacyJournal(workdirDir, dirName, dagPath, manifestPath, sourceHash, options);
+  }
+  if (existsSync(journalDir)) {
+    throw new ConvertRefusedError('convert refused: conversion journal has no manifest — journal retained; resolve it by hand');
+  }
 
   // --- Candidate generation (outside the lock; the legacy root stays authoritative) ---
 
@@ -152,7 +297,7 @@ export function convertWorkdir(workdirDir: string): ConvertOutcome {
     }
     seenIds.add(step.id);
   }
-  // Every recorded step lands exactly once on main, verbatim; path = the legacy
+  // Every recorded step lands exactly once on the selected axis, verbatim; path = the legacy
   // id (the existing directory name). Bare, absolute, `(copied)`, cross-workdir
   // and `*` glob strings are never normalized.
   const steps = parsed.dag.steps.map((s) => ({ ...s, path: s.id }));
@@ -197,7 +342,12 @@ export function convertWorkdir(workdirDir: string): ConvertOutcome {
     tags,
     ...(created !== undefined ? { created } : {}),
     ...(archived !== undefined ? { archived } : {}),
-    axes: [{ id: 'main', purpose: '', path: '.', steps }],
+    axes: axis === 'main'
+      ? [{ id: 'main', purpose, path: '.', steps }]
+      : [
+        { id: 'main', purpose: '', path: '.', steps: [] },
+        { id: axis, purpose, path: '.', steps },
+      ],
   };
   const candidateText = serializeDagV4(candidate);
   // The committed root must parse as v4 (spec §7) — validate the candidate
@@ -217,10 +367,11 @@ export function convertWorkdir(workdirDir: string): ConvertOutcome {
 
   const report: ConversionReport = {
     source_format: parsed.format,
-    steps_on_main: steps.length,
-    step_map: steps.map((s) => ({ id: s.id, path: s.path, axis: 'main' })),
+    axis,
+    steps_on_axis: steps.length,
+    step_map: steps.map((s) => ({ id: s.id, path: s.path, axis })),
     invariants: {
-      every_step_once_on_main: true,
+      every_step_once_on_axis: true,
       verbatim_fields: [...VERBATIM_FIELDS],
       invented_none: [...INVENTED_NONE],
     },
@@ -247,9 +398,12 @@ export function convertWorkdir(workdirDir: string): ConvertOutcome {
         `convert aborted: workdir-dag.yaml changed while converting ${dirName} — legacy root untouched; rerun workdir convert`,
       );
     }
-    // Journal evidence is written inside the lock, before the replacement: a
-    // crash after this point leaves a resumable record; before it, the legacy
-    // root is untouched and the next run rewrites the journal from scratch.
+    // Another converter may have saved evidence while this invocation waited.
+    // Never replace an existing operation's journal with a newly generated one.
+    if (existsSync(journalDir)) {
+      throw new SourceDriftError('convert aborted: a conversion journal appeared while waiting — rerun workdir convert to resume it');
+    }
+    // Journal evidence is written inside the lock before the root replacement.
     mkdirSync(journalDir, { recursive: true });
     writeFileSync(join(journalDir, SOURCE_SNAPSHOT_FILE), sourceText, 'utf8');
     writeFileSync(join(journalDir, CANDIDATE_FILE), candidateText, 'utf8');
@@ -268,7 +422,7 @@ export function convertWorkdir(workdirDir: string): ConvertOutcome {
     ok: true,
     action: 'converted',
     workdir: dirName,
-    axis: 'main',
+    axis,
     source_sha256: sourceHash,
     output_sha256: outputHash,
     steps: steps.length,
@@ -285,6 +439,7 @@ function finalizeOrRejectV4(
   dirName: string,
   dagPath: string,
   manifestPath: string,
+  options: ConvertOptions,
 ): ConvertOutcome {
   if (!existsSync(manifestPath)) {
     throw new ConvertRefusedError(
@@ -295,12 +450,7 @@ function finalizeOrRejectV4(
   return withWorkdirLock(workdirDir, 'convert', () => {
     // Re-read the manifest under the lock: a concurrent invocation may have
     // finalized it between our existence check and acquisition.
-    let manifest: JournalManifest;
-    try {
-      manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as JournalManifest;
-    } catch {
-      throw new ConvertRefusedError('convert refused: conversion journal is unreadable — resolve workdir-convert-journal by hand');
-    }
+    const manifest = readManifest(manifestPath);
     const currentHash = sha256(readFileSync(dagPath, 'utf8'));
     if (manifest.state === 'committed') {
       if (currentHash !== manifest.candidate.sha256) {
@@ -308,16 +458,17 @@ function finalizeOrRejectV4(
           'v4 root differs from the committed conversion journal — journal retained as historical evidence; nothing to do',
         );
       }
+      const report = reportForCandidate(manifest, readFileSync(dagPath, 'utf8'), options);
       return {
         ok: true,
         action: 'already-converted',
         workdir: dirName,
-        axis: 'main',
+        axis: report.axis,
         source_sha256: manifest.source.sha256,
         output_sha256: manifest.candidate.sha256,
-        steps: manifest.report.steps_on_main,
+        steps: report.steps_on_axis,
         journal: JOURNAL_DIRNAME,
-        report: manifest.report,
+        report,
         operation: manifest.operation_uuid,
       };
     }
@@ -328,6 +479,7 @@ function finalizeOrRejectV4(
         'interrupted conversion journal does not match the current v4 root — journal retained; nothing to do',
       );
     }
+    const report = reportForCandidate(manifest, readFileSync(dagPath, 'utf8'), options);
     writeFileSync(
       manifestPath,
       JSON.stringify(
@@ -341,12 +493,12 @@ function finalizeOrRejectV4(
       ok: true,
       action: 'finalized',
       workdir: dirName,
-      axis: 'main',
+      axis: report.axis,
       source_sha256: manifest.source.sha256,
       output_sha256: manifest.candidate.sha256,
-      steps: manifest.report.steps_on_main,
+      steps: report.steps_on_axis,
       journal: JOURNAL_DIRNAME,
-      report: manifest.report,
+      report,
       operation: manifest.operation_uuid,
     };
   });

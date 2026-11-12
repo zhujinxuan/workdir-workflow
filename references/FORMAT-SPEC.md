@@ -14,11 +14,11 @@ title: ""             # optional human alias
 tags: [skill:greedy-turbine-select, ppu]      # skill:* CLI-owned; rest human-owned
 created: 2026-08-12
 archived: false       # the ONLY explicit workdir-level flag (absent = false)
-axes:                 # purpose containers; the converted primary axis is `main` (ADR-0006)
+axes:                 # purpose containers (ADR-0006)
   - id: main
     title: PPU report             # optional display title
     purpose: main delivery story  # REQUIRED consumer-facing purpose
-    path: .                       # workdir-root-relative; converted main maps onto the root
+    path: .                       # workdir-root-relative axis location
     branch_origin: {axis: raw, anchor: step-03-extract}  # optional, branch axes only — anchor INCLUSIVE
     continues_from: prep          # optional, continuation axes only — acyclic lineage, no inherited contract
     steps:                        # numbering restarts per axis; append-only
@@ -101,9 +101,9 @@ deliveries:           # immutable audit records — NEVER a readiness stamp
 ### Rules
 
 1. Exactly one authoritative root DAG at `version: 4`; the filesystem is the source of truth. Workdir, axis and step ids are immutable identity; titles and paths are not.
-2. **Axes are purpose containers (ADR-0006).** `main` is the delivery-story container, NOT a topology judgment; side axes are first-class. Axis ids are lowercase slugs; new axes live in physical `axis-N-<id>` folders; the converted `main` references root-level steps through their registered `path`s. Branch origins and continuation lineage are recorded relationships — never rewiring, rerouting or inherited contracts.
+2. **Axes are purpose containers (ADR-0006).** `main` is the delivery-story container, NOT a topology judgment; side axes are first-class. Axis ids are lowercase slugs; new axes live in physical `axis-N-<id>` folders. Legacy conversion selects initial ownership without moving files; explicit `axis relocate` can later move a root-backed axis and update live paths (limits and caller updates: `@references/migration.md`). Branch origins and continuation lineage are recorded relationships — never rewiring, rerouting or inherited contracts.
 3. Steps stay append-only with explicit supersession; numbering restarts within each axis (a split/continuation is *proposed*, never forced, at twelve non-raw steps). Every registered step carries one explicit root-relative `path`; scope inference resolves through registered paths and refuses ambiguous/unregistered selections.
-4. Same-axis handoffs use declared outputs + typed inputs with consumer-captured fingerprints; cross-axis consumption uses named intakes (follow `current_revision`, or pin the exact revision with a mandatory reason). Legacy string inputs/outputs on converted steps are preserved verbatim, never reinterpreted.
+4. Same-axis handoffs use declared outputs + typed inputs with consumer-captured fingerprints; cross-axis consumption uses named intakes (follow `current_revision`, or pin the exact revision with a mandatory reason). Conversion preserves legacy string inputs/outputs verbatim; only explicit physical relocation applies the narrow root-prefix remapping documented in `@references/migration.md`, without rewriting immutable evidence.
 5. Revision ids are `r<index>:sha256:<hash>`; indices begin at one per result and visible indices are never reused; identical hashes under different indices remain distinct revision events. `current_revision` is explicit — never "newest directory or timestamp".
 6. Publication bytes are immutable ordinary-copy revision directories under `publications/<axis>/<result>/revisions/<revision>/`, installed completely before registry-last registration; verification records bind to the exact revision — missing evidence is unknown, failed checks are blockers, and doctor never executes verifiers.
 7. Readiness is derived, never stored: `unintegrated` (no exact integration) and `stale` (followed input moved) gate managed delivery alongside integrity, verification and required reviews. Delivery targets and records are the what-shipped evidence — **superseding the old "no mainline, no curated deliverables list" rule on v4 roots (ADR-0006)** — and a delivery record is audit evidence, not a readiness stamp.
