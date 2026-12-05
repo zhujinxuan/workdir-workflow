@@ -25,6 +25,7 @@ import {
   type GlobalFlags,
   type WpkgContext,
 } from "./context.ts";
+import { buildBlobRoutes } from "./routes/blob.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
 
 interface CaseNewFlags extends GlobalFlags {
@@ -227,14 +228,19 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
   },
   async func(this: WpkgContext, flags: PkgIngestFlags, slug: string) {
     await runWpkgCommand(this, "pkg ingest", () => {
-      loadWpkgConfig(this.configPath, this.env);
+      const { config } = loadWpkgConfig(this.configPath, this.env);
       const result = ingestSourcePackage({
         slug,
         fromPath: flags.from,
         cwd: this.cwd,
+        config,
+        env: this.env,
         ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
         ...(flags.title !== undefined ? { title: flags.title } : {}),
       });
+      if (result.advisories !== undefined && result.advisories.length > 0) {
+        this.advisories.push(...result.advisories);
+      }
       const verb = result.status === "reused" ? "Reused existing Source package" : "Ingested Source package";
       return {
         data: result,
@@ -255,14 +261,9 @@ const pkgRoutes = buildRouteMap({
   docs: { brief: "Package ingestion, Draft lifecycle, Seal, diff, and lineage commands" },
 });
 
-const blobRoutes = buildRouteMap({
-  routes: {
-    push: makeStubCommand("blob push", "Push locally cached Source blobs missing on online mirrors"),
-    pull: makeStubCommand("blob pull", "Rehydrate Dehydrated Source packages from online mirrors"),
-    prune: makeStubCommand("blob prune", "LRU-evict mirror-verified Source blobs over budget"),
-    status: makeStubCommand("blob status", "Report Source Blob Cache usage, mirrors, and dehydration status"),
-  },
-  docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
+const blobRoutes = buildBlobRoutes({
+  sharedGlobalFlags: SHARED_GLOBAL_FLAGS,
+  runWpkgCommand,
 });
 
 const rootRoutes = buildRouteMap({
