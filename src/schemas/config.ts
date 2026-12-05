@@ -24,6 +24,7 @@ export type RemovableHddMirror = z.infer<typeof RemovableHddMirrorSchema>;
 export const MirrorConfigSchema = z
   .object({
     rustfsRoot: z.string().min(1).optional(),
+    rustfsKeepPath: z.string().min(1).optional(),
     removableHdds: z.array(RemovableHddMirrorSchema).optional(),
   })
   .strict();
