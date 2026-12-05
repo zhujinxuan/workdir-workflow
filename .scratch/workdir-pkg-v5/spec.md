@@ -237,10 +237,10 @@ dispatches:
 - **Two ADRs (`docs/adr/`):**
   - `ADR-0009`: **Permanent Freeze Invariant** (supersedes `ADR-0008`), prohibiting `migrate`, `convert`, and backward-compatible writes forever.
   - `ADR-0010`: **v5 Immutable Store, Source Blob CAS, & Ephemeral Read-Only Viewer** (evolves `ADR-0005`), codifying single-writer CLI + zero-daemon/zero-write HTTP Viewer + CAS dehydration.
-- **Single-run implementation ticket order (freeze first, code & test middle, full rewrite cutover last):**
-  1. **Opening governance ticket:** Snapshot/tag `v4-frozen`, land `ADR-0009` + `ADR-0010`, and add `## Format Governance (Permanent Freeze Invariant)` to `workdir-workflow/AGENTS.md`.
-  2. **Core & Viewer implementation tickets:** Build `wpkg` (`project`/`case`/`pkg`/`blob`), thin CLI Runner, `Source Blob Cache`, `doctor`/`repair-links`, and HTTP `Viewer`, passing all tests.
-  3. **Closing cutover ticket:** Remove retired v4 commands/tests and execute atomic full v5 rewrites of `workdirs/AGENTS.md` (clearing stale `12721` URL), `workdir-workflow/SKILL.md` (retaining `workdir` as skill trigger keyword + adding lightweight self-review output guidance), `commands/`, and `CONTEXT.md` (merging Effort Glossary and moving v4 terms to `references/v4-frozen-glossary.md`).
+- **Single-run implementation ticket order (clean-slate first, code & test middle, full docs cutover last):**
+  1. **Opening governance & clean-slate ticket:** Tag `v4-frozen`, land `ADR-0009` + `ADR-0010` + `workdir-workflow/AGENTS.md` freeze rule, remove retired v4 source code and v4 tests immediately for fast strict-TS v5 TDD, and scaffold the `@stricli/core` + `zod` `wpkg` CLI (`case new` + frozen v1–v4 Exit-2 refusal).
+  2. **Core & Viewer implementation tickets:** Build `wpkg` (`project`/`case`/`pkg`/`blob`), thin CLI Runner, `Source Blob Cache`, `doctor`/`repair-links`, HTTP `Viewer`, and end-to-end PPU smoke + Windows conformance suites with brand-new v5 tests.
+  3. **Closing docs cutover ticket:** Execute atomic full v5 rewrites of `workdirs/AGENTS.md` (clearing stale `12721` URL), `workdir-workflow/SKILL.md` (retaining `workdir` as skill trigger keyword + lightweight self-review output guidance), `commands/`, and `CONTEXT.md` (merging Effort Glossary and moving v4 terms to `references/v4-frozen-glossary.md`).
 
 ## Testing Decisions
 
