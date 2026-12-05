@@ -12,6 +12,7 @@ import { createCase } from "../core/case.ts";
 import { loadWpkgConfig } from "../core/config.ts";
 import { WpkgError, writeErrorOutput, writeSuccessOutput, type OutputStreams } from "../core/exit.ts";
 import { assertNotFrozenLegacy } from "../core/freeze.ts";
+import { ingestSourcePackage } from "../core/store.ts";
 import {
   EXIT_IO_OR_CORRUPT,
   EXIT_PRECONDITION,
@@ -33,6 +34,12 @@ interface GlobalFlags {
 interface CaseNewFlags extends GlobalFlags {
   readonly project: string;
   readonly root?: string | undefined;
+  readonly title?: string | undefined;
+}
+
+interface PkgIngestFlags extends GlobalFlags {
+  readonly from: string;
+  readonly case?: string | undefined;
   readonly title?: string | undefined;
 }
 
@@ -209,9 +216,63 @@ const pkgDraftRoutes = buildRouteMap({
   docs: { brief: "Manage temporary single-shot Draft workspaces" },
 });
 
+const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContext>({
+  docs: {
+    brief: "Non-destructively ingest raw inputs into a content-addressed Source Package",
+  },
+  parameters: {
+    flags: {
+      ...SHARED_GLOBAL_FLAGS,
+      from: {
+        kind: "parsed",
+        parse: (val: string) => val,
+        brief: "Source file or directory path to copy-ingest (original files remain untouched)",
+      },
+      case: {
+        kind: "parsed",
+        parse: (val: string) => val,
+        brief: "Target Case directory (defaults to searching upward from cwd)",
+        optional: true,
+      },
+      title: {
+        kind: "parsed",
+        parse: (val: string) => val,
+        brief: "Optional human-readable README.md H1 title (does not affect pkg_id)",
+        optional: true,
+      },
+    },
+    positional: {
+      kind: "tuple",
+      parameters: [
+        {
+          brief: "Source package slug (ASCII [a-z0-9][a-z0-9-]*, <= 24 chars)",
+          parse: (val: string) => val,
+        },
+      ],
+    },
+  },
+  async func(this: WpkgContext, flags: PkgIngestFlags, slug: string) {
+    await runWpkgCommand(this, "pkg ingest", () => {
+      loadWpkgConfig(this.configPath, this.env);
+      const result = ingestSourcePackage({
+        slug,
+        fromPath: flags.from,
+        cwd: this.cwd,
+        ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
+        ...(flags.title !== undefined ? { title: flags.title } : {}),
+      });
+      const verb = result.status === "reused" ? "Reused existing Source package" : "Ingested Source package";
+      return {
+        data: result,
+        humanText: `${verb} ${result.dirName} (${result.pkgId}) at ${result.storeDir} [${result.blobCount} file(s), ${result.newBlobCount} new blob(s)]`,
+      };
+    });
+  },
+});
+
 const pkgRoutes = buildRouteMap({
   routes: {
-    ingest: makeStubCommand("pkg ingest", "Non-destructively ingest raw inputs into a Source Package"),
+    ingest: pkgIngestCommand,
     draft: pkgDraftRoutes,
     seal: makeStubCommand("pkg seal", "Validate and atomically seal a Draft into store/"),
     diff: makeStubCommand("pkg diff", "3-way compare two Store Packages via manifest.json"),
