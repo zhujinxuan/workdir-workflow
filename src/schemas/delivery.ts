@@ -1,0 +1,218 @@
+import { z } from "zod";
+import { Sha256PrefixedSchema } from "./package.ts";
+
+export const MAX_DELIVERY_FOLDER_LENGTH = 40;
+export const SLOT_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]*$/;
+export const MAX_SLOT_SLUG_LENGTH = 48;
+
+export const LinkKindSchema = z.enum(["symlink", "junction"]);
+export type LinkKind = z.infer<typeof LinkKindSchema>;
+
+export const SlotSlugSchema = z
+  .string()
+  .min(1)
+  .max(MAX_SLOT_SLUG_LENGTH)
+  .regex(
+    SLOT_SLUG_REGEX,
+    `Expected ASCII slot slug matching ${SLOT_SLUG_REGEX.source} (<= ${MAX_SLOT_SLUG_LENGTH} chars)`,
+  );
+export type SlotSlug = z.infer<typeof SlotSlugSchema>;
+
+export const DeliveryBuildSchema = z
+  .object({
+    pkg_id: Sha256PrefixedSchema,
+    relpath: z.string().min(1),
+  })
+  .strict();
+export type DeliveryBuild = z.infer<typeof DeliveryBuildSchema>;
+
+export const DeliveryVerificationSchema = z
+  .object({
+    name: z.string().min(1),
+    pkg_id: Sha256PrefixedSchema,
+    relpath: z.string().min(1),
+    attached_at: z.string().datetime({ offset: true }),
+  })
+  .strict();
+export type DeliveryVerification = z.infer<typeof DeliveryVerificationSchema>;
+
+export const DeliveryDispatchSchema = z
+  .object({
+    id: z.string().regex(/^d\d{2,}$/, "Expected dispatch id like d01, d02"),
+    sent_at: z.string().datetime({ offset: true }),
+    channel: z.string().min(1),
+    recipient: z.string().min(1),
+    operator: z.string().min(1),
+    note: z.string().optional(),
+    bundle_file: z.string().min(1).optional(),
+    bundle_sha256: Sha256PrefixedSchema.optional(),
+    included_verify: z.boolean().optional(),
+  })
+  .strict();
+export type DeliveryDispatch = z.infer<typeof DeliveryDispatchSchema>;
+
+export const DeliveryYamlSchema = z
+  .object({
+    schema: z.literal("workdir-delivery/v5"),
+    title: z.string().min(1).optional(),
+    created_at: z.string().datetime({ offset: true }),
+    build: DeliveryBuildSchema,
+    verifications: z.array(DeliveryVerificationSchema),
+    dispatches: z.array(DeliveryDispatchSchema),
+  })
+  .strict();
+export type DeliveryYaml = z.infer<typeof DeliveryYamlSchema>;
+
+export const SlotYamlSchema = z
+  .object({
+    schema: z.literal("workdir-current-slot/v5"),
+    slot: SlotSlugSchema,
+    pkg_id: Sha256PrefixedSchema,
+    pkg_relpath: z.string().min(1),
+    note: z.string().min(1),
+    updated_at: z.string().datetime({ offset: true }),
+    previous_pkg_id: Sha256PrefixedSchema.optional(),
+  })
+  .strict();
+export type SlotYaml = z.infer<typeof SlotYamlSchema>;
+
+export const TimelineEntrySchema = z
+  .object({
+    headingDate: z.string().regex(/^(?:\d{4}-\d{2}-\d{2}|\d{4}-\d{2})$/),
+    title: z.string().min(1),
+    bodyMarkdown: z.string(),
+    deliveryRefs: z.array(z.string().min(1)),
+    lineNumber: z.number().int().positive(),
+  })
+  .strict();
+export type TimelineEntry = z.infer<typeof TimelineEntrySchema>;
+
+export const DeliverResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    folderName: z.string().min(1).max(MAX_DELIVERY_FOLDER_LENGTH),
+    deliveryDir: z.string().min(1),
+    deliveryYamlPath: z.string().min(1),
+    deliverableLink: z.string().min(1),
+    linkKind: LinkKindSchema,
+    usedFallback: z.boolean(),
+    delivery: DeliveryYamlSchema,
+  })
+  .strict();
+export type DeliverResult = z.infer<typeof DeliverResultSchema>;
+
+export const AttachVerifyResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    folderName: z.string().min(1),
+    deliveryDir: z.string().min(1),
+    verificationName: z.string().min(1),
+    verificationLink: z.string().min(1),
+    linkKind: LinkKindSchema,
+    usedFallback: z.boolean(),
+    delivery: DeliveryYamlSchema,
+  })
+  .strict();
+export type AttachVerifyResult = z.infer<typeof AttachVerifyResultSchema>;
+
+export const DispatchResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    folderName: z.string().min(1),
+    deliveryDir: z.string().min(1),
+    dispatch: DeliveryDispatchSchema,
+    delivery: DeliveryYamlSchema,
+  })
+  .strict();
+export type DispatchResult = z.infer<typeof DispatchResultSchema>;
+
+export const PackFormatSchema = z.enum(["zip", "7z"]);
+export type PackFormat = z.infer<typeof PackFormatSchema>;
+
+export const PackDeliveryResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    folderName: z.string().min(1),
+    deliveryDir: z.string().min(1),
+    format: PackFormatSchema,
+    bundleFile: z.string().min(1),
+    bundleAbsPath: z.string().min(1),
+    bundleSha256: Sha256PrefixedSchema,
+    includedVerify: z.boolean(),
+    fileCount: z.number().int().nonnegative(),
+    dispatchId: z.string().min(1).optional(),
+    delivery: DeliveryYamlSchema,
+  })
+  .strict();
+export type PackDeliveryResult = z.infer<typeof PackDeliveryResultSchema>;
+
+export const SlotSetResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    slot: SlotSlugSchema,
+    slotDir: z.string().min(1),
+    slotYamlPath: z.string().min(1),
+    outLink: z.string().min(1),
+    linkKind: LinkKindSchema,
+    usedFallback: z.boolean(),
+    slotData: SlotYamlSchema,
+  })
+  .strict();
+export type SlotSetResult = z.infer<typeof SlotSetResultSchema>;
+
+export const SlotListItemSchema = z
+  .object({
+    slot: SlotSlugSchema,
+    slotDir: z.string().min(1),
+    outLink: z.string().min(1),
+    linkHealthy: z.boolean(),
+    slotData: SlotYamlSchema,
+  })
+  .strict();
+export type SlotListItem = z.infer<typeof SlotListItemSchema>;
+
+export const SlotListResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    slots: z.array(SlotListItemSchema),
+  })
+  .strict();
+export type SlotListResult = z.infer<typeof SlotListResultSchema>;
+
+export const RetitleResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    targetKind: z.enum(["delivery", "package"]),
+    title: z.string().min(1),
+    pkgId: Sha256PrefixedSchema,
+    deliveryFolder: z.string().min(1).optional(),
+    updatedPaths: z.array(z.string().min(1)),
+  })
+  .strict();
+export type RetitleResult = z.infer<typeof RetitleResultSchema>;
+
+export const RepairLinkItemSchema = z
+  .object({
+    sourceType: z.enum(["delivery-build", "delivery-verify", "current-slot"]),
+    sourceFile: z.string().min(1),
+    linkPath: z.string().min(1),
+    targetOutDir: z.string().min(1),
+    pkgId: Sha256PrefixedSchema,
+    action: z.enum(["unchanged", "created", "repaired"]),
+    linkKind: LinkKindSchema.optional(),
+    usedFallback: z.boolean().optional(),
+  })
+  .strict();
+export type RepairLinkItem = z.infer<typeof RepairLinkItemSchema>;
+
+export const RepairLinksResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    checkedCount: z.number().int().nonnegative(),
+    createdCount: z.number().int().nonnegative(),
+    repairedCount: z.number().int().nonnegative(),
+    unchangedCount: z.number().int().nonnegative(),
+    items: z.array(RepairLinkItemSchema),
+  })
+  .strict();
+export type RepairLinksResult = z.infer<typeof RepairLinksResultSchema>;

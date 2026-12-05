@@ -27,19 +27,25 @@ import {
 } from "./hash.ts";
 import {
   assertValidSlug,
+  findAllProjectPkgMatches,
   isCaseDirectory,
+  listProjectCases,
   readStoreManifest,
   resolveCaseDir,
   resolvePkgRef,
+  resolveProjectPkgRef,
   type ResolvedPackageRef,
 } from "./store-ref.ts";
 
 export {
   assertValidSlug,
+  findAllProjectPkgMatches,
   isCaseDirectory,
+  listProjectCases,
   readStoreManifest,
   resolveCaseDir,
   resolvePkgRef,
+  resolveProjectPkgRef,
   type ResolvedPackageRef,
 };
 
