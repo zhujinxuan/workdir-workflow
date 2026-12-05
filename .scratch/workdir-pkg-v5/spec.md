@@ -212,7 +212,8 @@ dispatches:
 
 ### 6. Unified `wpkg` CLI & Frozen v1–v4 Coexistence
 
-- **Single binary & 4 command groups:** `wpkg` (`project`, `case`, `pkg`, `blob`) implemented with Commander, supporting `--json` and exit codes `0` (ok), `1` (doctor/self-check blocker), `2` (usage/validation/v1–v4 freeze refusal), `3` (dirty-repo/precondition/mirror-offline), `4` (IO/corrupt-state).
+- **Single strictly typed binary & 4 command groups:** `wpkg` (`project`, `case`, `pkg`, `blob`) implemented with **`@stricli/core` + `zod`** (declarative `buildRouteMap` with statically inferred flags/positionals and Zod-backed flag parsers, zero `any`), supporting `--json` and exit codes `0` (ok), `1` (doctor/self-check blocker), `2` (usage/validation/v1–v4 freeze refusal), `3` (dirty-repo/precondition/mirror-offline), `4` (IO/corrupt-state).
+- **End-to-end strict TypeScript & Zod boundary validation:** Compiler flags enforce `strict: true`, `noUncheckedIndexedAccess: true`, and `exactOptionalPropertyTypes: true` (banning `any` and unsafe `as` casts in production code). Every persisted input/config file (`spec.yaml`, `manifest.json`, `.draft.json`, `.run-witness.json`, `V5_CONTEXT`, `delivery.yaml`, `slot.yaml`, `wpkg.config.json`, `.wpkg-mirror.json`) and every `--json` CLI envelope or HTTP Viewer JSON payload is validated by `zod` `.strict()` schemas, sharing inferred TypeScript types end-to-end.
 - **Commands by group:**
   - `wpkg project`: `deliver`, `deliver attach-verify`, `deliver pack`, `dispatch`, `slot set|list`, `retitle` (project-wide `README.md` H1 sync across all copies of `pkg_id`, or `delivery.yaml` `title:`), `repair-links`, `doctor`, `view`.
   - `wpkg case`: `new`, `copy` (`Closure Copy`), `doctor`.
@@ -223,7 +224,7 @@ dispatches:
 
 ### 7. Ephemeral Read-Only Local HTTP `Viewer`
 
-- **Runtime & zero-write boundary:** Foreground Bun HTTP server (`wpkg project view [project]`) on `127.0.0.1` serving static ES-module UI, derived Project Timeline + Star-Map JSON (ignoring v1–v4 directories), HTTP `206` `Range` file streams, read-only `.gpkg` GeoJSON slice endpoints, and project-confined OS handoff endpoints (`POST /api/open-explorer`, `POST /api/open-file`). Zero daemon, zero SQLite, zero disk writes.
+- **Runtime & UI stack (100% offline, zero CDN):** Foreground `Bun.serve()` HTTP server (`wpkg project view [project]`) on `127.0.0.1` serving static assets bundled natively via `Bun.build()` (zero Vite/Webpack, zero external CDN), derived Project Timeline + Star-Map JSON (ignoring v1–v4 directories), HTTP `206` `Range` file streams, read-only `.gpkg` GeoJSON slice endpoints, and project-confined OS handoff endpoints (`POST /api/open-explorer`, `POST /api/open-file`). Frontend uses **Preact + strict TypeScript (`.tsx`) + native CSS variables + hand-crafted typed SVG Star-Map**, sharing Zod schemas and inferred types directly with the server and using Preact Error Boundaries for per-preview fault isolation. Tier 2 preview dependencies (`hyparquet` + `hyparquet-compressors`, `PapaParse`, `Leaflet`, `@tmcw/togeojson`) bundle locally; server-side `.gpkg` slicing uses built-in `bun:sqlite` (`mode=ro&immutable=1`) + `proj4` (CGCS2000 → WGS84). Zero daemon, zero SQLite event store, zero disk writes.
 - **Layout A & cross-Case title resolution:** Collapsible left Timeline rail + Star-Map + Inspector Drawer, high-contrast daylight theme, 1-delivery default, 2-line cards + interactive clickable `dispatches[]` hover popover, muted `timeline.md` dividers, single `#2563eb` accent + role shapes + convergence rings, horizontal port-routed edges with stroke halos, `+N` folding, `D5+` depth indicator, and deterministic cross-Case `README.md` H1 fallback (`origin_case` → focused Delivery's Case → latest `mtime` → `slug`).
 - **3-tier non-blocking preview & cancellation:**
   - **Tier 1:** `HTML` (`<iframe sandbox="allow-scripts">`, `<= 15 MB`), `PDF` (native read-only inline, `<= 30 MB`), images, text/configs (BOM stripped, `Range <= 512 KB`).
@@ -243,7 +244,7 @@ dispatches:
 
 ## Testing Decisions
 
-Tests must assert **external behavior and persisted filesystem invariants only** (never internal module wiring, mock call counts, or private helper shapes), following the existing repo CLI, smoke, and primitive-conformance prior art. Use three high-level behavioral seams:
+Tests must assert **external behavior and persisted filesystem invariants only** (never internal module wiring, mock call counts, or private helper shapes), following the existing repo CLI, smoke, and primitive-conformance prior art. **No implementation task or test ever modifies `workdirs/kangping/` or any real project directory under `workdirs/`** (all tests run against isolated temporary roots plus the opt-in scratch prefix under `~/rustfs-mounted/experiments/`). Use three high-level behavioral seams:
 
 1. **Primary Seam — `wpkg` CLI over isolated temporary roots:**
    - Invoke the compiled/Bun `wpkg` CLI as a subprocess with `--json` against temporary `<workdirs-root>` trees, temporary local git checkouts (clean vs. dirty), simulated `rustfs` mount dirs (toggling `.keep`), simulated Volume-UUID removable HDD dirs (`.wpkg-mirror.json`), and frozen v1–v4 `workdir-dag.yaml` fixtures.
