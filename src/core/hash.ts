@@ -87,7 +87,7 @@ function comparePosixPaths(a: string, b: string): number {
   return 0;
 }
 
-function shouldIgnoreScriptEntry(name: string, isDir: boolean): boolean {
+export function shouldIgnoreScriptEntry(name: string, isDir: boolean): boolean {
   if (isDir) {
     return name === "__pycache__" || name === ".venv";
   }

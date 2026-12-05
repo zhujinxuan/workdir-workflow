@@ -1,0 +1,1230 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
+import type { WpkgConfig } from "../schemas/config.ts";
+import {
+  DraftCreateResultSchema,
+  DraftDiscardResultSchema,
+  DraftListResultSchema,
+  DraftMetaSchema,
+  DraftModeSchema,
+  DraftRoleSchema,
+  DraftRunResultSchema,
+  SealResultSchema,
+  V5ContextSchema,
+  type DraftCreateResult,
+  type DraftDiscardResult,
+  type DraftListItem,
+  type DraftListResult,
+  type DraftMeta,
+  type DraftMode,
+  type DraftRole,
+  type DraftRunResult,
+  type SealResult,
+  type V5ContextInput,
+} from "../schemas/draft.ts";
+import {
+  PackageManifestSchema,
+  parseSpecYaml,
+  type ExternalPurity,
+  type Hermeticity,
+  type JsonValue,
+  type PackageIdentity,
+  type PackageManifest,
+  type ResolvedImpl,
+  type ResolvedRuntime,
+  type SpecRuntime,
+  type SpecYaml,
+} from "../schemas/package.ts";
+import { loadWpkgConfig } from "./config.ts";
+import { WpkgError } from "./exit.ts";
+import { assertNotFrozenLegacy } from "./freeze.ts";
+import {
+  allocateShortStoreDirName,
+  computePackageHashesAndId,
+  hashDirectoryTree,
+  hashFileBytes,
+  shouldIgnoreScriptEntry,
+} from "./hash.ts";
+import {
+  assertValidSlug,
+  readStoreManifest,
+  removeTreeForce,
+  resolveCaseDir,
+  resolvePkgRef,
+} from "./store.ts";
+
+export interface CreateDraftInput {
+  readonly slug: string;
+  readonly role?: string;
+  readonly mode?: string;
+  readonly caseOption?: string;
+  readonly title?: string;
+  readonly cwd: string;
+}
+
+export interface ListDraftsInput {
+  readonly caseOption?: string;
+  readonly cwd: string;
+}
+
+export interface DiscardDraftInput {
+  readonly draftRef: string;
+  readonly caseOption?: string;
+  readonly cwd: string;
+}
+
+export interface RunDraftInput {
+  readonly draftRef: string;
+  readonly caseOption?: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly configPath?: string;
+}
+
+export interface SealDraftInput {
+  readonly draftRef: string;
+  readonly caseOption?: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly configPath?: string;
+}
+
+export interface ResolvedDraft {
+  readonly draftDir: string;
+  readonly dirName: string;
+  readonly meta: DraftMeta;
+}
+
+interface RuntimeResolution {
+  readonly resolvedRuntime: ResolvedRuntime;
+  readonly repoPath?: string;
+  readonly gitBranch?: string;
+  readonly isDirty: boolean;
+}
+
+interface PreflightContext {
+  readonly caseDir: string;
+  readonly storeDir: string;
+  readonly workdirsRoot: string;
+  readonly resolvedDraft: ResolvedDraft;
+  readonly spec: SpecYaml;
+  readonly role: DraftRole;
+  readonly resolvedInputs: Record<string, V5ContextInput>;
+  readonly runtime: RuntimeResolution;
+  readonly hermeticity: Hermeticity;
+  readonly configDir: string;
+  readonly scriptsDir: string;
+  readonly outDir: string;
+  readonly workDir: string;
+}
+
+const ALLOWED_DRAFT_DIRS = new Set(["config", "scripts", "out", "work"]);
+const ALLOWED_DRAFT_FILES = new Set(["spec.yaml", ".draft.json", ".run-witness.json", "README.md", "check.py"]);
+
+export function readDraftMeta(draftDir: string): DraftMeta {
+  const metaPath = path.join(draftDir, ".draft.json");
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(metaPath, "utf8");
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "DRAFT_META_READ_ERROR",
+      `Failed to read .draft.json at ${metaPath}: ${reason}`,
+      { metaPath },
+    );
+  }
+
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(rawText);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "DRAFT_META_CORRUPT_JSON",
+      `Invalid JSON in .draft.json at ${metaPath}: ${reason}`,
+      { metaPath },
+    );
+  }
+
+  const parsed = DraftMetaSchema.safeParse(rawJson);
+  if (!parsed.success) {
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "INVALID_DRAFT_META",
+      `Invalid .draft.json schema at ${metaPath}: ${parsed.error.issues
+        .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+        .join("; ")}`,
+      { metaPath, issues: parsed.error.issues },
+    );
+  }
+  return parsed.data;
+}
+
+function tryReadDraftRoleAndMode(
+  draftDir: string,
+): { readonly role?: DraftRole; readonly mode?: DraftMode } {
+  const specPath = path.join(draftDir, "spec.yaml");
+  if (!fs.existsSync(specPath)) {
+    return {};
+  }
+  try {
+    const spec = parseSpecYaml(fs.readFileSync(specPath, "utf8"));
+    const roleParsed = DraftRoleSchema.safeParse(spec.role);
+    const modeParsed = DraftModeSchema.safeParse(spec.impl.mode);
+    return {
+      ...(roleParsed.success ? { role: roleParsed.data } : {}),
+      ...(modeParsed.success ? { mode: modeParsed.data } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function resolveDraftDir(caseDir: string, draftRef: string): ResolvedDraft {
+  const resolvedCaseDir = path.resolve(caseDir);
+  assertNotFrozenLegacy([resolvedCaseDir], resolvedCaseDir);
+
+  if (draftRef.trim().length === 0 || draftRef.includes("/") || draftRef.includes("\\")) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_DRAFT_REF",
+      `Invalid draft reference "${draftRef}": expected <slug> or <slug>-<draft6>.`,
+      { draftRef },
+    );
+  }
+
+  const draftsRoot = path.join(resolvedCaseDir, "drafts");
+  if (!fs.existsSync(draftsRoot)) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "DRAFT_NOT_FOUND",
+      `Draft "${draftRef}" not found (drafts/ directory missing at ${draftsRoot}).`,
+      { draftRef, draftsRoot },
+    );
+  }
+
+  const exactDir = path.join(draftsRoot, draftRef);
+  if (fs.existsSync(exactDir) && fs.statSync(exactDir).isDirectory()) {
+    const meta = readDraftMeta(exactDir);
+    return {
+      draftDir: exactDir,
+      dirName: draftRef,
+      meta,
+    };
+  }
+
+  const entries = fs.readdirSync(draftsRoot, { withFileTypes: true });
+  const exactIdMatches: ResolvedDraft[] = [];
+  const slugMatches: ResolvedDraft[] = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const candidateDir = path.join(draftsRoot, entry.name);
+    if (!fs.existsSync(path.join(candidateDir, ".draft.json"))) {
+      continue;
+    }
+    const meta = readDraftMeta(candidateDir);
+    const resolved: ResolvedDraft = {
+      draftDir: candidateDir,
+      dirName: entry.name,
+      meta,
+    };
+    if (meta.draft_id === draftRef) {
+      exactIdMatches.push(resolved);
+    } else if (meta.slug === draftRef) {
+      slugMatches.push(resolved);
+    }
+  }
+
+  if (exactIdMatches.length === 1 && exactIdMatches[0] !== undefined) {
+    return exactIdMatches[0];
+  }
+
+  if (slugMatches.length === 0) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "DRAFT_NOT_FOUND",
+      `No active Draft matching "${draftRef}" found in ${draftsRoot}.`,
+      { draftRef, draftsRoot },
+    );
+  }
+
+  if (slugMatches.length > 1) {
+    const ids = slugMatches.map((m) => m.meta.draft_id).sort();
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "AMBIGUOUS_DRAFT_REF",
+      `Ambiguous draft reference "${draftRef}" matched ${ids.length} active Drafts: ${ids.join(", ")}. Specify <slug>-<draft6>.`,
+      { draftRef, matches: ids },
+    );
+  }
+
+  const single = slugMatches[0];
+  if (single === undefined) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "DRAFT_NOT_FOUND",
+      `No active Draft matching "${draftRef}" found in ${draftsRoot}.`,
+    );
+  }
+  return single;
+}
+
+function generateUniqueDraft6(draftsRoot: string, slug: string): string {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const draft6 = crypto.randomBytes(3).toString("hex");
+    const candidateDir = path.join(draftsRoot, `${slug}-${draft6}`);
+    if (!fs.existsSync(candidateDir)) {
+      return draft6;
+    }
+  }
+  throw new WpkgError(
+    EXIT_IO_OR_CORRUPT,
+    "DRAFT_ID_ALLOCATION_FAILED",
+    `Failed to allocate a unique 6-hex draft ID for "${slug}".`,
+    { slug, draftsRoot },
+  );
+}
+
+function buildStarterSpec(role: DraftRole, mode: DraftMode): SpecYaml {
+  if (mode === "hosted") {
+    return {
+      schema: "workdir-pkg-spec/v5",
+      role,
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: {
+          kind: "system",
+          name: "sh",
+          version: "unknown",
+        },
+        commands: [],
+      },
+    };
+  }
+  return {
+    schema: "workdir-pkg-spec/v5",
+    role,
+    inputs: {},
+    params: {},
+    impl: {
+      mode: "scripted",
+      runtime: {
+        kind: "system",
+        name: "python",
+        version: "unknown",
+      },
+      entrypoint: ["python", "scripts/run.py"],
+    },
+  };
+}
+
+export function createDraft(input: CreateDraftInput): DraftCreateResult {
+  const slug = assertValidSlug(input.slug);
+
+  const rawRole = input.role ?? "build";
+  const roleParsed = DraftRoleSchema.safeParse(rawRole);
+  if (!roleParsed.success) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_DRAFT_ROLE",
+      `Invalid Draft role "${rawRole}": expected "build" or "verify" ("source" uses wpkg pkg ingest).`,
+      { role: rawRole },
+    );
+  }
+  const role = roleParsed.data;
+
+  const rawMode = input.mode ?? "hosted";
+  const modeParsed = DraftModeSchema.safeParse(rawMode);
+  if (!modeParsed.success) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_DRAFT_MODE",
+      `Invalid Draft mode "${rawMode}": expected "hosted" or "scripted".`,
+      { mode: rawMode },
+    );
+  }
+  const mode = modeParsed.data;
+
+  const caseDir = resolveCaseDir(input.caseOption, input.cwd);
+  const draftsRoot = path.join(caseDir, "drafts");
+  const draft6 = generateUniqueDraft6(draftsRoot, slug);
+  const draftId = `${slug}-${draft6}`;
+  const draftDir = path.join(draftsRoot, draftId);
+  const createdAt = new Date().toISOString();
+
+  const meta = DraftMetaSchema.parse({
+    schema: "workdir-draft/v5",
+    slug,
+    draft_id: draftId,
+    draft6,
+    created_at: createdAt,
+  });
+
+  const starterSpec = buildStarterSpec(role, mode);
+  const yamlText = YAML.stringify(starterSpec);
+  parseSpecYaml(yamlText);
+
+  try {
+    fs.mkdirSync(path.join(draftDir, "out"), { recursive: true });
+    fs.mkdirSync(path.join(draftDir, "work"), { recursive: true });
+    fs.mkdirSync(path.join(draftDir, "config"), { recursive: true });
+    if (mode === "scripted") {
+      fs.mkdirSync(path.join(draftDir, "scripts"), { recursive: true });
+    }
+    fs.writeFileSync(
+      path.join(draftDir, ".draft.json"),
+      `${JSON.stringify(meta, null, 2)}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(path.join(draftDir, "spec.yaml"), yamlText, "utf8");
+    if (input.title !== undefined && input.title.trim().length > 0) {
+      fs.writeFileSync(path.join(draftDir, "README.md"), `# ${input.title.trim()}\n`, "utf8");
+    }
+  } catch (err) {
+    removeTreeForce(draftDir);
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "DRAFT_CREATE_FAILED",
+      `Failed to create Draft "${draftId}": ${reason}`,
+      { draftDir },
+    );
+  }
+
+  return DraftCreateResultSchema.parse({
+    slug,
+    draftId,
+    draft6,
+    role,
+    mode,
+    caseDir,
+    draftDir,
+    createdAt,
+  });
+}
+
+export function listDrafts(input: ListDraftsInput): DraftListResult {
+  const caseDir = resolveCaseDir(input.caseOption, input.cwd);
+  const draftsRoot = path.join(caseDir, "drafts");
+  const drafts: DraftListItem[] = [];
+
+  if (fs.existsSync(draftsRoot)) {
+    const entries = fs.readdirSync(draftsRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const draftDir = path.join(draftsRoot, entry.name);
+      if (!fs.existsSync(path.join(draftDir, ".draft.json"))) {
+        continue;
+      }
+      const meta = readDraftMeta(draftDir);
+      const { role, mode } = tryReadDraftRoleAndMode(draftDir);
+      drafts.push({
+        slug: meta.slug,
+        draft_id: meta.draft_id,
+        draft6: meta.draft6,
+        draftDir,
+        ...(role !== undefined ? { role } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(meta.revised_from !== undefined ? { revised_from: meta.revised_from } : {}),
+        created_at: meta.created_at,
+      });
+    }
+  }
+
+  drafts.sort((a, b) => {
+    if (a.created_at < b.created_at) {
+      return -1;
+    }
+    if (a.created_at > b.created_at) {
+      return 1;
+    }
+    return a.draft_id.localeCompare(b.draft_id);
+  });
+
+  return DraftListResultSchema.parse({
+    caseDir,
+    drafts,
+  });
+}
+
+export function discardDraft(input: DiscardDraftInput): DraftDiscardResult {
+  const caseDir = resolveCaseDir(input.caseOption, input.cwd);
+  const resolved = resolveDraftDir(caseDir, input.draftRef);
+  removeTreeForce(resolved.draftDir);
+  return DraftDiscardResultSchema.parse({
+    discarded: true,
+    slug: resolved.meta.slug,
+    draftId: resolved.meta.draft_id,
+    draftDir: resolved.draftDir,
+    caseDir,
+  });
+}
+
+function readDraftSpec(draftDir: string): { readonly spec: SpecYaml; readonly role: DraftRole } {
+  const specPath = path.join(draftDir, "spec.yaml");
+  if (!fs.existsSync(specPath)) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "MISSING_SPEC_YAML",
+      `Missing spec.yaml in Draft directory ${draftDir}.`,
+      { draftDir, specPath },
+    );
+  }
+  const yamlText = fs.readFileSync(specPath, "utf8");
+  const spec = parseSpecYaml(yamlText);
+  const roleParsed = DraftRoleSchema.safeParse(spec.role);
+  if (!roleParsed.success) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_DRAFT_ROLE",
+      `Draft spec.yaml has role "${spec.role}"; only "build" or "verify" are allowed in Drafts ("source" uses wpkg pkg ingest).`,
+      { draftDir, role: spec.role },
+    );
+  }
+  return { spec, role: roleParsed.data };
+}
+
+function assertClosedDraftRoot(draftDir: string, mode: DraftMode): void {
+  const entries = fs.readdirSync(draftDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(draftDir, entry.name);
+    if (entry.name === "scripts" && mode !== "scripted") {
+      throw new WpkgError(
+        EXIT_USAGE_OR_FREEZE,
+        "STRAY_PACKAGE_ENTRY",
+        `Refused: "scripts/" directory is only allowed in scripted mode (Draft ${draftDir} is in hosted mode).`,
+        { draftDir, entry: entry.name },
+      );
+    }
+
+    if (ALLOWED_DRAFT_DIRS.has(entry.name)) {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isDirectory()) {
+        throw new WpkgError(
+          EXIT_USAGE_OR_FREEZE,
+          "STRAY_PACKAGE_ENTRY",
+          `Refused: reserved directory "${entry.name}" at Draft root ${draftDir} is not a directory.`,
+          { draftDir, entry: entry.name },
+        );
+      }
+      continue;
+    }
+
+    if (ALLOWED_DRAFT_FILES.has(entry.name)) {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) {
+        throw new WpkgError(
+          EXIT_USAGE_OR_FREEZE,
+          "STRAY_PACKAGE_ENTRY",
+          `Refused: reserved file "${entry.name}" at Draft root ${draftDir} is not a regular file.`,
+          { draftDir, entry: entry.name },
+        );
+      }
+      continue;
+    }
+
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "STRAY_PACKAGE_ENTRY",
+      `Refused: unrecognized stray entry "${entry.name}" at Draft root ${draftDir}. Move scratch files to work/ or remove them.`,
+      { draftDir, entry: entry.name },
+    );
+  }
+}
+
+function resolveDraftInputs(
+  caseDir: string,
+  spec: SpecYaml,
+): Record<string, V5ContextInput> {
+  const resolved: Record<string, V5ContextInput> = {};
+  for (const [slotName, slot] of Object.entries(spec.inputs)) {
+    const upstream = resolvePkgRef(caseDir, slot.pkg);
+    const recomputed = computePackageHashesAndId(upstream.manifest.identity);
+    if (recomputed.pkg_id !== upstream.manifest.pkg_id) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_MANIFEST",
+        `Upstream package "${slot.pkg}" (slot "${slotName}") at ${upstream.pkgDir} failed manifest identity integrity check.`,
+        { slotName, pkgId: slot.pkg, pkgDir: upstream.pkgDir },
+      );
+    }
+
+    if (upstream.manifest.identity.role === "verify") {
+      throw new WpkgError(
+        EXIT_USAGE_OR_FREEZE,
+        "VERIFY_TERMINAL_LEAF_VIOLATION",
+        `Refused: Verify packages are strict terminal leaves. Slot "${slotName}" references Verify package ${upstream.pkgId} (${upstream.dirName}).`,
+        { slotName, pkgId: upstream.pkgId, dirName: upstream.dirName },
+      );
+    }
+
+    const outDir = path.join(upstream.pkgDir, "out");
+    if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "MISSING_INPUT_OUT",
+        `Upstream package ${upstream.pkgId} (slot "${slotName}") is missing out/ at ${outDir}.`,
+        { slotName, pkgId: upstream.pkgId, outDir },
+      );
+    }
+
+    let resolvedPath = outDir;
+    if (slot.path !== undefined) {
+      const candidate = path.resolve(outDir, slot.path);
+      const rel = path.relative(outDir, candidate);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        throw new WpkgError(
+          EXIT_USAGE_OR_FREEZE,
+          "INVALID_INPUT_PATH",
+          `Input slot "${slotName}" path "${slot.path}" escapes upstream out/ directory.`,
+          { slotName, path: slot.path },
+        );
+      }
+      if (!fs.existsSync(candidate)) {
+        throw new WpkgError(
+          EXIT_PRECONDITION,
+          "INPUT_PATH_NOT_FOUND",
+          `Input slot "${slotName}" subpath "${slot.path}" does not exist in ${outDir}.`,
+          { slotName, pkgId: upstream.pkgId, path: slot.path, candidate },
+        );
+      }
+      resolvedPath = candidate;
+    }
+
+    resolved[slotName] = {
+      pkg_id: upstream.pkgId,
+      store_dir: upstream.pkgDir,
+      out_dir: outDir,
+      resolved_path: resolvedPath,
+    };
+  }
+  return resolved;
+}
+
+function assertEnvRequired(
+  envRequired: readonly string[] | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  if (envRequired === undefined || envRequired.length === 0) {
+    return;
+  }
+  const missing: string[] = [];
+  for (const varName of envRequired) {
+    const val = env[varName];
+    if (val === undefined || val.trim().length === 0) {
+      missing.push(varName);
+    }
+  }
+  if (missing.length > 0) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "MISSING_REQUIRED_ENV",
+      `Missing or empty required environment variable(s): ${missing.join(", ")}.`,
+      { missing },
+    );
+  }
+}
+
+function runGit(repoPath: string, args: readonly string[]): string {
+  const proc = Bun.spawnSync(["git", "-C", repoPath, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) {
+    const stderr = proc.stderr.toString("utf8").trim();
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "GIT_COMMAND_FAILED",
+      `git -C "${repoPath}" ${args.join(" ")} failed (exit ${proc.exitCode}): ${stderr}`,
+      { repoPath, args, exitCode: proc.exitCode },
+    );
+  }
+  return proc.stdout.toString("utf8").trim();
+}
+
+function resolveRuntime(
+  runtime: SpecRuntime,
+  config: WpkgConfig,
+  requireCleanRepo: boolean,
+): RuntimeResolution {
+  if (runtime.kind === "system") {
+    return {
+      resolvedRuntime: {
+        kind: "system",
+        name: runtime.name,
+        version: runtime.version ?? "unknown",
+      },
+      isDirty: false,
+    };
+  }
+
+  const repoPathRaw = config.repos?.[runtime.repo_id];
+  if (repoPathRaw === undefined) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "REPO_NOT_FOUND",
+      `Runtime repo_id "${runtime.repo_id}" is not configured in wpkg.config.json repos.`,
+      { repoId: runtime.repo_id },
+    );
+  }
+  const repoPath = path.resolve(repoPathRaw);
+  if (!fs.existsSync(repoPath) || !fs.statSync(repoPath).isDirectory()) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "REPO_NOT_FOUND",
+      `Configured repo "${runtime.repo_id}" directory does not exist at ${repoPath}.`,
+      { repoId: runtime.repo_id, repoPath },
+    );
+  }
+
+  const gitCommit = runGit(repoPath, ["rev-parse", "HEAD"]);
+  if (
+    runtime.commit !== undefined &&
+    gitCommit !== runtime.commit &&
+    !gitCommit.startsWith(runtime.commit)
+  ) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "REPO_COMMIT_MISMATCH",
+      `Repo "${runtime.repo_id}" HEAD (${gitCommit}) does not match pinned commit "${runtime.commit}".`,
+      { repoId: runtime.repo_id, expectedCommit: runtime.commit, actualCommit: gitCommit },
+    );
+  }
+
+  const statusOutput = runGit(repoPath, ["status", "--porcelain"]);
+  const isDirty = statusOutput.trim().length > 0;
+  if (requireCleanRepo && isDirty) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "DIRTY_EXTERNAL_REPO",
+      `Refused: external ${runtime.kind} repo "${runtime.repo_id}" at ${repoPath} has uncommitted changes. Commit or stash changes before sealing (no --allow-dirty).`,
+      { repoId: runtime.repo_id, repoPath },
+    );
+  }
+
+  const gitBranch = runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+
+  if (runtime.kind === "uv") {
+    const uvLockPath = path.join(repoPath, "uv.lock");
+    if (!fs.existsSync(uvLockPath) || !fs.statSync(uvLockPath).isFile()) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "MISSING_UV_LOCK",
+        `Missing uv.lock in uv repo "${runtime.repo_id}" at ${uvLockPath}.`,
+        { repoId: runtime.repo_id, uvLockPath },
+      );
+    }
+    const uvLockSha256 = hashFileBytes(uvLockPath).sha256;
+    return {
+      resolvedRuntime: {
+        kind: "uv",
+        repo_id: runtime.repo_id,
+        git_commit: gitCommit,
+        uv_lock_sha256: uvLockSha256,
+      },
+      repoPath,
+      ...(gitBranch.length > 0 ? { gitBranch } : {}),
+      isDirty,
+    };
+  }
+
+  return {
+    resolvedRuntime: {
+      kind: "repo",
+      repo_id: runtime.repo_id,
+      git_commit: gitCommit,
+      ...(runtime.binary_sha256 !== undefined ? { binary_sha256: runtime.binary_sha256 } : {}),
+    },
+    repoPath,
+    ...(gitBranch.length > 0 ? { gitBranch } : {}),
+    isDirty,
+  };
+}
+
+function deriveHermeticity(
+  runtimeKind: SpecRuntime["kind"],
+  externals: readonly ExternalPurity[] | undefined,
+): Hermeticity {
+  if (externals !== undefined && externals.some((ext) => ext.assumed === "impure")) {
+    return "impure";
+  }
+  if (runtimeKind === "system") {
+    return externals !== undefined && externals.length > 0 ? "assumed-pure" : "impure";
+  }
+  return externals !== undefined && externals.length > 0 ? "assumed-pure" : "pure";
+}
+
+function runPreflight(
+  input: {
+    readonly draftRef: string;
+    readonly caseOption?: string;
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly configPath?: string;
+  },
+  requireCleanRepo: boolean,
+): PreflightContext {
+  const { config } = loadWpkgConfig(input.configPath, input.env);
+  const caseDir = resolveCaseDir(input.caseOption, input.cwd);
+  const storeDir = path.join(caseDir, "store");
+  const workdirsRoot = path.resolve(caseDir, "..", "..");
+  const resolvedDraft = resolveDraftDir(caseDir, input.draftRef);
+  const { spec, role } = readDraftSpec(resolvedDraft.draftDir);
+
+  assertClosedDraftRoot(resolvedDraft.draftDir, spec.impl.mode);
+  const resolvedInputs = resolveDraftInputs(caseDir, spec);
+  assertEnvRequired(spec.impl.env_required, input.env);
+  const runtime = resolveRuntime(spec.impl.runtime, config, requireCleanRepo);
+  const hermeticity = deriveHermeticity(spec.impl.runtime.kind, spec.impl.externals);
+
+  return {
+    caseDir,
+    storeDir,
+    workdirsRoot,
+    resolvedDraft,
+    spec,
+    role,
+    resolvedInputs,
+    runtime,
+    hermeticity,
+    configDir: path.join(resolvedDraft.draftDir, "config"),
+    scriptsDir: path.join(resolvedDraft.draftDir, "scripts"),
+    outDir: path.join(resolvedDraft.draftDir, "out"),
+    workDir: path.join(resolvedDraft.draftDir, "work"),
+  };
+}
+
+function sanitizeEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function substituteHostedToken(
+  token: string,
+  resolvedInputs: Readonly<Record<string, V5ContextInput>>,
+  configDir: string,
+  outDir: string,
+  params: Readonly<Record<string, JsonValue>>,
+): string {
+  return token.replace(/\{([^}]+)\}/g, (_match, exprRaw: string) => {
+    const expr = exprRaw.trim();
+    if (expr === "config") {
+      return configDir;
+    }
+    if (expr === "out") {
+      return outDir;
+    }
+    if (expr.startsWith("inputs.")) {
+      const slot = expr.slice("inputs.".length);
+      const found = resolvedInputs[slot];
+      if (found === undefined) {
+        throw new WpkgError(
+          EXIT_USAGE_OR_FREEZE,
+          "UNKNOWN_PLACEHOLDER",
+          `Unknown input placeholder "{${expr}}" in Hosted command.`,
+          { placeholder: expr },
+        );
+      }
+      return found.resolved_path;
+    }
+    if (expr.startsWith("params.")) {
+      const key = expr.slice("params.".length);
+      if (!Object.prototype.hasOwnProperty.call(params, key)) {
+        throw new WpkgError(
+          EXIT_USAGE_OR_FREEZE,
+          "UNKNOWN_PLACEHOLDER",
+          `Unknown param placeholder "{${expr}}" in Hosted command.`,
+          { placeholder: expr },
+        );
+      }
+      const val = params[key];
+      if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+        return String(val);
+      }
+      throw new WpkgError(
+        EXIT_USAGE_OR_FREEZE,
+        "INVALID_PARAM_PLACEHOLDER",
+        `Placeholder "{${expr}}" must reference a scalar param (string, number, or boolean).`,
+        { placeholder: expr },
+      );
+    }
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "UNKNOWN_PLACEHOLDER",
+      `Unknown placeholder "{${expr}}" in Hosted command.`,
+      { placeholder: expr },
+    );
+  });
+}
+
+function execRecipeCommand(
+  argv: readonly string[],
+  cwd: string,
+  env: Readonly<Record<string, string>>,
+): void {
+  const cmdName = argv[0];
+  if (cmdName === undefined || cmdName.length === 0) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_COMMAND",
+      "Recipe command argv cannot be empty.",
+    );
+  }
+  let proc: ReturnType<typeof Bun.spawnSync>;
+  try {
+    proc = Bun.spawnSync([...argv], {
+      cwd,
+      env: { ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "RECIPE_EXECUTION_FAILED",
+      `Failed to spawn recipe command "${cmdName}": ${reason}`,
+      { argv },
+    );
+  }
+
+  if (proc.exitCode !== 0) {
+    const stderrTail = (proc.stderr ? proc.stderr.toString("utf8") : "").slice(-2000).trim();
+    const stdoutTail = (proc.stdout ? proc.stdout.toString("utf8") : "").slice(-2000).trim();
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "RECIPE_EXECUTION_FAILED",
+      `Recipe command "${argv.join(" ")}" failed with exit code ${proc.exitCode}${
+        stderrTail.length > 0 ? `: ${stderrTail}` : ""
+      }`,
+      {
+        argv,
+        exitCode: proc.exitCode,
+        stdoutTail,
+        stderrTail,
+      },
+    );
+  }
+}
+
+function resolveScriptedArgv(entrypoint: string | readonly string[]): string[] {
+  if (Array.isArray(entrypoint)) {
+    return [...entrypoint];
+  }
+  if (typeof entrypoint === "string") {
+    if (entrypoint.endsWith(".py")) {
+      return ["python", entrypoint];
+    }
+    if (entrypoint.endsWith(".ts") || entrypoint.endsWith(".js")) {
+      return ["bun", entrypoint];
+    }
+    return [entrypoint];
+  }
+  throw new WpkgError(
+    EXIT_USAGE_OR_FREEZE,
+    "INVALID_ENTRYPOINT",
+    "Scripted impl.entrypoint must be a non-empty string or string array.",
+  );
+}
+
+function executeRecipe(
+  pf: PreflightContext,
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  const draftDir = pf.resolvedDraft.draftDir;
+  removeTreeForce(pf.outDir);
+  fs.mkdirSync(pf.outDir, { recursive: true });
+  const baseEnv = sanitizeEnv(env);
+
+  if (pf.spec.impl.mode === "hosted") {
+    const commands = pf.spec.impl.commands ?? [];
+    for (const rawArgv of commands) {
+      const substituted = rawArgv.map((tok) =>
+        substituteHostedToken(tok, pf.resolvedInputs, pf.configDir, pf.outDir, pf.spec.params),
+      );
+      execRecipeCommand(substituted, draftDir, baseEnv);
+    }
+    return;
+  }
+
+  fs.mkdirSync(pf.workDir, { recursive: true });
+  const v5Context = V5ContextSchema.parse({
+    schema: "workdir-v5-context/v5",
+    slug: pf.resolvedDraft.meta.slug,
+    role: pf.role,
+    draft_dir: draftDir,
+    inputs: pf.resolvedInputs,
+    params: pf.spec.params,
+    config_dir: pf.configDir,
+    out_dir: pf.outDir,
+    work_dir: pf.workDir,
+    runtime: pf.runtime.resolvedRuntime,
+  });
+  const contextPath = path.join(pf.workDir, ".v5-context.json");
+  fs.writeFileSync(contextPath, `${JSON.stringify(v5Context, null, 2)}\n`, "utf8");
+
+  const argv = resolveScriptedArgv(pf.spec.impl.entrypoint);
+  const childEnv: Record<string, string> = {
+    ...baseEnv,
+    V5_CONTEXT: contextPath,
+    ...(pf.runtime.repoPath !== undefined ? { WPKG_REPO_PATH: pf.runtime.repoPath } : {}),
+  };
+  execRecipeCommand(argv, draftDir, childEnv);
+}
+
+export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
+  const pf = runPreflight(input, false);
+  // Compute trees for parity validation prior to running
+  hashDirectoryTree(pf.configDir);
+  if (pf.spec.impl.mode === "scripted") {
+    hashDirectoryTree(pf.scriptsDir, { ignoreScriptsJunk: true });
+  }
+
+  executeRecipe(pf, input.env);
+  const outputs = hashDirectoryTree(pf.outDir);
+
+  return DraftRunResultSchema.parse({
+    slug: pf.resolvedDraft.meta.slug,
+    draftId: pf.resolvedDraft.meta.draft_id,
+    role: pf.role,
+    mode: pf.spec.impl.mode,
+    caseDir: pf.caseDir,
+    draftDir: pf.resolvedDraft.draftDir,
+    outDir: pf.outDir,
+    repoDirty: pf.runtime.isDirty,
+    outputs,
+  });
+}
+
+function copyDirectoryTree(
+  srcDir: string,
+  destDir: string,
+  options: { readonly ignoreScriptsJunk?: boolean } = {},
+): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  const ignoreScripts = options.ignoreScriptsJunk === true;
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      const stat = fs.statSync(srcPath);
+      isDir = stat.isDirectory();
+      isFile = stat.isFile();
+    }
+    if (ignoreScripts && shouldIgnoreScriptEntry(entry.name, isDir)) {
+      continue;
+    }
+    if (isDir) {
+      copyDirectoryTree(srcPath, destPath, options);
+    } else if (isFile) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function buildResolvedImpl(pf: PreflightContext): ResolvedImpl {
+  if (pf.spec.impl.mode === "hosted") {
+    return {
+      mode: "hosted",
+      runtime: pf.runtime.resolvedRuntime,
+      ...(pf.spec.impl.commands !== undefined ? { commands: pf.spec.impl.commands } : {}),
+      ...(pf.spec.impl.env_required !== undefined
+        ? { env_required: pf.spec.impl.env_required }
+        : {}),
+      ...(pf.spec.impl.externals !== undefined ? { externals: pf.spec.impl.externals } : {}),
+    };
+  }
+
+  const scriptsTree = hashDirectoryTree(pf.scriptsDir, { ignoreScriptsJunk: true });
+  return {
+    mode: "scripted",
+    runtime: pf.runtime.resolvedRuntime,
+    entrypoint: pf.spec.impl.entrypoint,
+    scripts_tree: scriptsTree,
+    ...(pf.spec.impl.env_required !== undefined
+      ? { env_required: pf.spec.impl.env_required }
+      : {}),
+    ...(pf.spec.impl.externals !== undefined ? { externals: pf.spec.impl.externals } : {}),
+  };
+}
+
+export function sealDraft(input: SealDraftInput): SealResult {
+  // Step 1: Pre-flight
+  const pf = runPreflight(input, true);
+  const configTree = hashDirectoryTree(pf.configDir);
+  const resolvedImpl = buildResolvedImpl(pf);
+
+  if (pf.hermeticity !== "impure") {
+    const preIdentity: PackageIdentity = {
+      schema: "workdir-pkg-spec/v5",
+      role: pf.role,
+      inputs: pf.spec.inputs,
+      params: pf.spec.params,
+      config_tree: configTree,
+      impl: resolvedImpl,
+    };
+    const { pkg_id } = computePackageHashesAndId(preIdentity);
+    const alloc = allocateShortStoreDirName(pf.storeDir, pf.resolvedDraft.meta.slug, pkg_id);
+    if (alloc.existingMatchPath !== undefined) {
+      const existingManifest = readStoreManifest(alloc.existingMatchPath);
+      removeTreeForce(pf.resolvedDraft.draftDir);
+      return SealResultSchema.parse({
+        status: "reused",
+        pkgId: pkg_id,
+        dirName: alloc.dirName,
+        storeDir: alloc.existingMatchPath,
+        caseDir: pf.caseDir,
+        draftId: pf.resolvedDraft.meta.draft_id,
+        manifest: existingManifest,
+      });
+    }
+  }
+
+  // Step 2: Clean run
+  executeRecipe(pf, input.env);
+  const outTree = hashDirectoryTree(pf.outDir);
+  if (outTree.length === 0) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "EMPTY_OUTPUT",
+      `Refused to seal Draft "${pf.resolvedDraft.meta.draft_id}": out/ contains 0 files. Both Build and Verify packages must emit at least one artifact into out/.`,
+      { draftId: pf.resolvedDraft.meta.draft_id, outDir: pf.outDir },
+    );
+  }
+
+  const identity: PackageIdentity = {
+    schema: "workdir-pkg-spec/v5",
+    role: pf.role,
+    inputs: pf.spec.inputs,
+    params: pf.spec.params,
+    config_tree: configTree,
+    ...(pf.hermeticity === "impure" ? { out_tree: outTree } : {}),
+    impl: resolvedImpl,
+  };
+  const { pkg_id, hashes } = computePackageHashesAndId(identity);
+  const alloc = allocateShortStoreDirName(pf.storeDir, pf.resolvedDraft.meta.slug, pkg_id);
+
+  if (alloc.existingMatchPath !== undefined) {
+    const existingManifest = readStoreManifest(alloc.existingMatchPath);
+    removeTreeForce(pf.resolvedDraft.draftDir);
+    return SealResultSchema.parse({
+      status: "reused",
+      pkgId: pkg_id,
+      dirName: alloc.dirName,
+      storeDir: alloc.existingMatchPath,
+      caseDir: pf.caseDir,
+      draftId: pf.resolvedDraft.meta.draft_id,
+      manifest: existingManifest,
+    });
+  }
+
+  // Step 3: Staging assembly + atomic rename
+  const stagingDir = path.join(pf.storeDir, `.staging-${pf.resolvedDraft.meta.slug}-${process.pid}`);
+  removeTreeForce(stagingDir);
+
+  const finalStoreDir = path.join(pf.storeDir, alloc.dirName);
+  let manifest: PackageManifest;
+  try {
+    fs.mkdirSync(stagingDir, { recursive: true });
+    fs.copyFileSync(
+      path.join(pf.resolvedDraft.draftDir, "spec.yaml"),
+      path.join(stagingDir, "spec.yaml"),
+    );
+
+    if (fs.existsSync(pf.configDir)) {
+      copyDirectoryTree(pf.configDir, path.join(stagingDir, "config"));
+    }
+    if (pf.spec.impl.mode === "scripted" && fs.existsSync(pf.scriptsDir)) {
+      copyDirectoryTree(pf.scriptsDir, path.join(stagingDir, "scripts"), {
+        ignoreScriptsJunk: true,
+      });
+    }
+    copyDirectoryTree(pf.outDir, path.join(stagingDir, "out"));
+
+    const readmeSrc = path.join(pf.resolvedDraft.draftDir, "README.md");
+    if (fs.existsSync(readmeSrc)) {
+      fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
+    }
+    const checkSrc = path.join(pf.resolvedDraft.draftDir, "check.py");
+    if (fs.existsSync(checkSrc)) {
+      fs.copyFileSync(checkSrc, path.join(stagingDir, "check.py"));
+    }
+
+    const rawManifest: PackageManifest = {
+      schema: "workdir-pkg-manifest/v5",
+      pkg_id,
+      identity,
+      hashes,
+      meta: {
+        slug: pf.resolvedDraft.meta.slug,
+        created_at: new Date().toISOString(),
+        created_host: os.hostname().toLowerCase(),
+        origin_workdirs_root: pf.workdirsRoot,
+        origin_case: path.basename(pf.caseDir),
+        ...(pf.resolvedDraft.meta.revised_from !== undefined
+          ? { revised_from: pf.resolvedDraft.meta.revised_from }
+          : {}),
+        ...(pf.runtime.gitBranch !== undefined ? { git_branch: pf.runtime.gitBranch } : {}),
+        hermeticity: pf.hermeticity,
+      },
+      outputs: outTree,
+    };
+    manifest = PackageManifestSchema.parse(rawManifest);
+    fs.writeFileSync(
+      path.join(stagingDir, "manifest.json"),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      "utf8",
+    );
+
+    fs.renameSync(stagingDir, finalStoreDir);
+  } catch (err) {
+    removeTreeForce(stagingDir);
+    if (err instanceof WpkgError) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "SEAL_FAILED",
+      `Failed to seal Draft "${pf.resolvedDraft.meta.draft_id}" into ${finalStoreDir}: ${reason}`,
+      { draftId: pf.resolvedDraft.meta.draft_id, finalStoreDir },
+    );
+  }
+
+  // Step 4: Retire Draft strictly after rename succeeds
+  removeTreeForce(pf.resolvedDraft.draftDir);
+
+  return SealResultSchema.parse({
+    status: "sealed",
+    pkgId: pkg_id,
+    dirName: alloc.dirName,
+    storeDir: finalStoreDir,
+    caseDir: pf.caseDir,
+    draftId: pf.resolvedDraft.meta.draft_id,
+    manifest,
+  });
+}
