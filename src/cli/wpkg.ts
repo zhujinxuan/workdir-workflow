@@ -19,17 +19,13 @@ import {
   EXIT_USAGE_OR_FREEZE,
   type WpkgExitCode,
 } from "../schemas/cli.ts";
-import type { WpkgContext } from "./context.ts";
-
-interface CommandSuccess {
-  readonly data: unknown;
-  readonly humanText: string;
-}
-
-interface GlobalFlags {
-  readonly json: boolean;
-  readonly config?: string | undefined;
-}
+import {
+  SHARED_GLOBAL_FLAGS,
+  type CommandSuccess,
+  type GlobalFlags,
+  type WpkgContext,
+} from "./context.ts";
+import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
 
 interface CaseNewFlags extends GlobalFlags {
   readonly project: string;
@@ -42,20 +38,6 @@ interface PkgIngestFlags extends GlobalFlags {
   readonly case?: string | undefined;
   readonly title?: string | undefined;
 }
-
-const SHARED_GLOBAL_FLAGS = {
-  json: {
-    kind: "boolean",
-    brief: "Emit a single structured JSON document to stdout",
-    default: false,
-  },
-  config: {
-    kind: "parsed",
-    parse: (val: string) => val,
-    brief: "Path to wpkg.config.json (overrides WPKG_CONFIG and default repo config)",
-    optional: true,
-  },
-} as const;
 
 async function runWpkgCommand(
   ctx: WpkgContext,
@@ -206,15 +188,7 @@ const caseRoutes = buildRouteMap({
   docs: { brief: "Case-scoped creation, closure copy, and health commands" },
 });
 
-const pkgDraftRoutes = buildRouteMap({
-  routes: {
-    new: makeStubCommand("pkg draft new", "Initialize a new Draft workspace"),
-    run: makeStubCommand("pkg draft run", "Execute a Draft recipe and record a Run Witness"),
-    list: makeStubCommand("pkg draft list", "List active Drafts in a Case"),
-    discard: makeStubCommand("pkg draft discard", "Discard an unsealed Draft"),
-  },
-  docs: { brief: "Manage temporary single-shot Draft workspaces" },
-});
+const pkgDraftRoutes = buildPkgDraftRoutes({ runCommand: runWpkgCommand });
 
 const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContext>({
   docs: {
@@ -274,7 +248,7 @@ const pkgRoutes = buildRouteMap({
   routes: {
     ingest: pkgIngestCommand,
     draft: pkgDraftRoutes,
-    seal: makeStubCommand("pkg seal", "Validate and atomically seal a Draft into store/"),
+    seal: buildPkgSealCommand({ runCommand: runWpkgCommand }),
     diff: makeStubCommand("pkg diff", "3-way compare two Store Packages via manifest.json"),
     trace: makeStubCommand("pkg trace", "Walk reverse lineage upstream from a Package"),
   },
