@@ -1,0 +1,792 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { DraftRunResultSchema, RunWitnessSchema, SealResultSchema } from "../src/schemas/draft.ts";
+import { PackageManifestSchema } from "../src/schemas/package.ts";
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli", "wpkg.ts");
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "wpkg-t05-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeTempConfig(dir: string, payload: unknown, filename = "wpkg.config.json"): string {
+  const configPath = path.join(dir, filename);
+  fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), "utf8");
+  return configPath;
+}
+
+function runWpkg(
+  args: readonly string[],
+  options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+) {
+  const proc = Bun.spawnSync(["bun", CLI_ENTRY, ...args], {
+    cwd: options.cwd ?? REPO_ROOT,
+    env: { ...process.env, TZ: "UTC", ...options.env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    exitCode: proc.exitCode,
+    stdout: proc.stdout.toString("utf8"),
+    stderr: proc.stderr.toString("utf8"),
+  };
+}
+
+function parseEnvelope(stdout: string) {
+  return CliEnvelopeSchema.parse(JSON.parse(stdout));
+}
+
+function setupCase(rootDir: string, project: string, slug: string, configPath: string): string {
+  const res = runWpkg(
+    ["case", "new", slug, "--project", project, "--json", "--config", configPath],
+    { cwd: rootDir },
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
+  }
+  const env = parseEnvelope(res.stdout);
+  const data = env.data as { caseDir: string };
+  return data.caseDir;
+}
+
+function createDraft(caseDir: string, slug: string, configPath: string, cwd: string, mode: "hosted" | "scripted" = "scripted") {
+  const res = runWpkg(
+    ["pkg", "draft", "new", slug, "--mode", mode, "--case", caseDir, "--json", "--config", configPath],
+    { cwd },
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(`draft new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
+  }
+  return parseEnvelope(res.stdout).data as { draftId: string; draftDir: string; slug: string };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
+  test("draft run writes .run-witness.json and clean seal fast-seals without re-invoking recipe", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    fs.mkdirSync(workdirsRoot, { recursive: true });
+    const configPath = writeTempConfig(tmp, { defaultRoot: workdirsRoot });
+    const caseDir = setupCase(tmp, "kangping", "witness-case", configPath);
+
+    const draft = createDraft(caseDir, "fast-seal", configPath, tmp, "scripted");
+    const counterFile = path.join(tmp, "run-count.txt");
+
+    fs.writeFileSync(
+      path.join(draft.draftDir, "scripts", "run.ts"),
+      [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+        `const counterPath = ${JSON.stringify(counterFile)};`,
+        'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+        'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+        'fs.writeFileSync(path.join(ctx.work_dir, "run.marker"), String(prev + 1), "utf8");',
+        'fs.writeFileSync(path.join(ctx.out_dir, "result.txt"), `value=${ctx.params.val}`, "utf8");',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const spec = {
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: { val: 42 },
+      impl: {
+        mode: "scripted",
+        runtime: { kind: "system", name: "bun", version: "1.3" },
+        externals: [{ name: "bun", assumed: "pure", version: "1.3" }],
+        entrypoint: ["bun", "scripts/run.ts"],
+      },
+    };
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify(spec), "utf8");
+
+    // Run once via CLI
+    const runRes = runWpkg(
+      ["pkg", "draft", "run", draft.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(runRes.exitCode).toBe(0);
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+
+    const witnessPath = path.join(draft.draftDir, ".run-witness.json");
+    expect(fs.existsSync(witnessPath)).toBe(true);
+    const witness = RunWitnessSchema.parse(JSON.parse(fs.readFileSync(witnessPath, "utf8")));
+    expect(witness.schema).toBe("workdir-run-witness/v5");
+    expect(witness.draft_id).toBe(draft.draftId);
+    expect(witness.identity_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(witness.repo_dirty).toBe(false);
+    expect(witness.outputs.map((o) => o.path)).toEqual(["result.txt"]);
+
+    // Seal immediately: must fast-seal via Run Witness without re-running scripts/run.ts
+    const sealRes = runWpkg(
+      ["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(sealRes.exitCode).toBe(0);
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+
+    const sealData = SealResultSchema.parse(parseEnvelope(sealRes.stdout).data);
+    expect(sealData.status).toBe("sealed");
+    expect(sealData.witnessUsed).toBe(true);
+    expect(sealData.cacheHit).toBe(false);
+    expect(fs.existsSync(path.join(sealData.storeDir, ".run-witness.json"))).toBe(false);
+    const manifest = PackageManifestSchema.parse(
+      JSON.parse(fs.readFileSync(path.join(sealData.storeDir, "manifest.json"), "utf8")),
+    );
+    expect(manifest.pkg_id).toBe(sealData.pkgId);
+    expect(manifest.meta.hermeticity).toBe("assumed-pure");
+  });
+
+  test("manual out/ edits, extra out/ files, and spec/config edits invalidate Run Witness; --trust-out is rejected", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    fs.mkdirSync(workdirsRoot, { recursive: true });
+    const configPath = writeTempConfig(tmp, { defaultRoot: workdirsRoot });
+    const caseDir = setupCase(tmp, "kangping", "invalidate-case", configPath);
+
+    // 1. Tampering with out/ after draft run invalidates witness and wipes extra/edited files
+    const draftA = createDraft(caseDir, "tamper-out", configPath, tmp, "scripted");
+    const counterA = path.join(tmp, "count-a.txt");
+    fs.writeFileSync(
+      path.join(draftA.draftDir, "scripts", "run.ts"),
+      [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+        `const counterPath = ${JSON.stringify(counterA)};`,
+        'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+        'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+        'fs.writeFileSync(path.join(ctx.out_dir, "clean.txt"), "clean-output", "utf8");',
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(draftA.draftDir, "spec.yaml"),
+      YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "build",
+        inputs: {},
+        params: {},
+        impl: {
+          mode: "scripted",
+          runtime: { kind: "system", name: "bun", version: "1.3" },
+          externals: [{ name: "bun", assumed: "pure" }],
+          entrypoint: ["bun", "scripts/run.ts"],
+        },
+      }),
+      "utf8",
+    );
+
+    expect(
+      runWpkg(["pkg", "draft", "run", draftA.draftId, "--case", caseDir, "--json", "--config", configPath], {
+        cwd: tmp,
+      }).exitCode,
+    ).toBe(0);
+    expect(fs.readFileSync(counterA, "utf8")).toBe("1");
+
+    // --trust-out does not exist and must fail with exit 2
+    const trustOutRes = runWpkg(
+      ["pkg", "seal", draftA.draftId, "--trust-out", "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(trustOutRes.exitCode).toBe(2);
+
+    // Manually tamper with out/ and add an extra file
+    fs.writeFileSync(path.join(draftA.draftDir, "out", "clean.txt"), "TAMPERED", "utf8");
+    fs.writeFileSync(path.join(draftA.draftDir, "out", "injected.txt"), "SNEAKY", "utf8");
+
+    const sealA = runWpkg(
+      ["pkg", "seal", draftA.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(sealA.exitCode).toBe(0);
+    expect(fs.readFileSync(counterA, "utf8")).toBe("2");
+    const sealAData = SealResultSchema.parse(parseEnvelope(sealA.stdout).data);
+    expect(sealAData.witnessUsed).toBe(false);
+    expect(fs.readFileSync(path.join(sealAData.storeDir, "out", "clean.txt"), "utf8")).toBe("clean-output");
+    expect(fs.existsSync(path.join(sealAData.storeDir, "out", "injected.txt"))).toBe(false);
+
+    // 2. Editing config/ after draft run invalidates witness
+    const draftB = createDraft(caseDir, "edit-config", configPath, tmp, "scripted");
+    const counterB = path.join(tmp, "count-b.txt");
+    fs.writeFileSync(path.join(draftB.draftDir, "config", "k.txt"), "1", "utf8");
+    fs.writeFileSync(
+      path.join(draftB.draftDir, "scripts", "run.ts"),
+      [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+        `const counterPath = ${JSON.stringify(counterB)};`,
+        'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+        'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+        'const cfg = fs.readFileSync(path.join(ctx.config_dir, "k.txt"), "utf8");',
+        'fs.writeFileSync(path.join(ctx.out_dir, "out.txt"), `cfg=${cfg}`, "utf8");',
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(draftB.draftDir, "spec.yaml"),
+      YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "build",
+        inputs: {},
+        params: {},
+        impl: {
+          mode: "scripted",
+          runtime: { kind: "system", name: "bun", version: "1.3" },
+          externals: [{ name: "bun", assumed: "pure" }],
+          entrypoint: ["bun", "scripts/run.ts"],
+        },
+      }),
+      "utf8",
+    );
+    expect(
+      runWpkg(["pkg", "draft", "run", draftB.draftId, "--case", caseDir, "--json", "--config", configPath], {
+        cwd: tmp,
+      }).exitCode,
+    ).toBe(0);
+    expect(fs.readFileSync(counterB, "utf8")).toBe("1");
+
+    fs.writeFileSync(path.join(draftB.draftDir, "config", "k.txt"), "2", "utf8");
+    const sealB = runWpkg(
+      ["pkg", "seal", draftB.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(sealB.exitCode).toBe(0);
+    expect(fs.readFileSync(counterB, "utf8")).toBe("2");
+    const sealBData = SealResultSchema.parse(parseEnvelope(sealB.stdout).data);
+    expect(sealBData.witnessUsed).toBe(false);
+    expect(fs.readFileSync(path.join(sealBData.storeDir, "out", "out.txt"), "utf8")).toBe("cfg=2");
+  });
+
+  test("dirty external repo during draft run marks repo_dirty: true, refuses seal (exit 3), and forces clean re-exec once clean", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    const repoDir = path.join(tmp, "ext-tool-repo");
+    fs.mkdirSync(workdirsRoot, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const git = (args: readonly string[]) => {
+      const proc = Bun.spawnSync(["git", "-C", repoDir, ...args], { stdout: "pipe", stderr: "pipe" });
+      if (proc.exitCode !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
+      }
+      return proc.stdout.toString("utf8").trim();
+    };
+    git(["init", "-b", "main"]);
+    git(["config", "user.name", "Test"]);
+    git(["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(repoDir, "uv.lock"), "version = 1\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "tool.txt"), "v1\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+
+    const configPath = writeTempConfig(tmp, {
+      defaultRoot: workdirsRoot,
+      repos: { "ext-tool": repoDir },
+    });
+    const caseDir = setupCase(tmp, "kangping", "dirty-witness-case", configPath);
+
+    const draft = createDraft(caseDir, "dirty-repo-pkg", configPath, tmp, "scripted");
+    const counterFile = path.join(tmp, "dirty-count.txt");
+    fs.writeFileSync(
+      path.join(draft.draftDir, "scripts", "run.ts"),
+      [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+        `const counterPath = ${JSON.stringify(counterFile)};`,
+        'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+        'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+        'const toolVal = fs.readFileSync(path.join(process.env.WPKG_REPO_PATH!, "tool.txt"), "utf8").trim();',
+        'fs.writeFileSync(path.join(ctx.out_dir, "tool.out"), `${toolVal}#${prev + 1}`, "utf8");',
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(draft.draftDir, "spec.yaml"),
+      YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "build",
+        inputs: {},
+        params: {},
+        impl: {
+          mode: "scripted",
+          runtime: { kind: "uv", repo_id: "ext-tool" },
+          entrypoint: ["bun", "scripts/run.ts"],
+        },
+      }),
+      "utf8",
+    );
+
+    // Dirty the repo (modifying tool.txt without committing) and run draft run
+    fs.writeFileSync(path.join(repoDir, "tool.txt"), "dirty-wip\n", "utf8");
+    const runRes = runWpkg(
+      ["pkg", "draft", "run", draft.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(runRes.exitCode).toBe(0);
+    const runData = DraftRunResultSchema.parse(parseEnvelope(runRes.stdout).data);
+    expect(runData.repoDirty).toBe(true);
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+
+    const witness = RunWitnessSchema.parse(
+      JSON.parse(fs.readFileSync(path.join(draft.draftDir, ".run-witness.json"), "utf8")),
+    );
+    expect(witness.repo_dirty).toBe(true);
+
+    // seal while repo still dirty -> Exit 3 DIRTY_EXTERNAL_REPO
+    const dirtySeal = runWpkg(
+      ["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(dirtySeal.exitCode).toBe(3);
+    expect(parseEnvelope(dirtySeal.stdout).error?.code).toBe("DIRTY_EXTERNAL_REPO");
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+
+    // Commit v2 so repo is clean again; witness has repo_dirty: true AND stale commit -> forces clean re-exec
+    fs.writeFileSync(path.join(repoDir, "tool.txt"), "v2\n", "utf8");
+    git(["add", "tool.txt"]);
+    git(["commit", "-m", "v2"]);
+
+    const cleanSeal = runWpkg(
+      ["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(cleanSeal.exitCode).toBe(0);
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("2");
+    const sealData = SealResultSchema.parse(parseEnvelope(cleanSeal.stdout).data);
+    expect(sealData.witnessUsed).toBe(false);
+    expect(fs.readFileSync(path.join(sealData.storeDir, "out", "tool.out"), "utf8")).toBe("v2#2");
+    expect(sealData.manifest.meta.hermeticity).toBe("pure");
+
+    // Also verify: if repo is reverted to same HEAD (identity_hash unchanged), repo_dirty: true in witness alone forces re-exec
+    const draft2 = createDraft(caseDir, "dirty-revert-pkg", configPath, tmp, "scripted");
+    const counter2 = path.join(tmp, "dirty-count-2.txt");
+    fs.writeFileSync(
+      path.join(draft2.draftDir, "scripts", "run.ts"),
+      [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+        `const counterPath = ${JSON.stringify(counter2)};`,
+        'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+        'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+        'fs.writeFileSync(path.join(ctx.out_dir, "unique.out"), `run#${prev + 1}`, "utf8");',
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(draft2.draftDir, "spec.yaml"),
+      YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "build",
+        inputs: {},
+        params: { note: "revert-test" },
+        impl: {
+          mode: "scripted",
+          runtime: { kind: "uv", repo_id: "ext-tool" },
+          entrypoint: ["bun", "scripts/run.ts"],
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repoDir, "untracked.tmp"), "dirty", "utf8");
+    expect(
+      runWpkg(["pkg", "draft", "run", draft2.draftId, "--case", caseDir, "--json", "--config", configPath], {
+        cwd: tmp,
+      }).exitCode,
+    ).toBe(0);
+    expect(fs.readFileSync(counter2, "utf8")).toBe("1");
+    fs.rmSync(path.join(repoDir, "untracked.tmp"));
+
+    const seal2 = runWpkg(
+      ["pkg", "seal", draft2.draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(seal2.exitCode).toBe(0);
+    expect(fs.readFileSync(counter2, "utf8")).toBe("2");
+    expect(SealResultSchema.parse(parseEnvelope(seal2.stdout).data).witnessUsed).toBe(false);
+  });
+
+  test("unhashed check.py: draft run --check and seal abort Exit 1 preserving witness, editing check.py does not re-run compute, and pkg_id matches without check.py", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    fs.mkdirSync(workdirsRoot, { recursive: true });
+    const configPath = writeTempConfig(tmp, { defaultRoot: workdirsRoot });
+    const caseDir1 = setupCase(tmp, "kangping", "check-case-1", configPath);
+    const caseDir2 = setupCase(tmp, "kangping", "check-case-2", configPath);
+
+    const counterFile = path.join(tmp, "check-compute-count.txt");
+    const runScript = [
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+      `const counterPath = ${JSON.stringify(counterFile)};`,
+      'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+      'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+      'fs.writeFileSync(path.join(ctx.out_dir, "answer.json"), JSON.stringify({ ok: true, n: 7 }), "utf8");',
+    ].join("\n");
+
+    const spec = {
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: { seed: 7 },
+      impl: {
+        mode: "scripted",
+        runtime: { kind: "system", name: "bun", version: "1.3" },
+        externals: [{ name: "bun", assumed: "pure" }],
+        entrypoint: ["bun", "scripts/run.ts"],
+      },
+    };
+
+    // Baseline package without check.py in caseDir2
+    const baselineDraft = createDraft(caseDir2, "checked-pkg", configPath, tmp, "scripted");
+    fs.writeFileSync(path.join(baselineDraft.draftDir, "scripts", "run.ts"), runScript, "utf8");
+    fs.writeFileSync(path.join(baselineDraft.draftDir, "spec.yaml"), YAML.stringify(spec), "utf8");
+    const baseSeal = runWpkg(
+      ["pkg", "seal", baselineDraft.draftId, "--case", caseDir2, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(baseSeal.exitCode).toBe(0);
+    const baseSealData = SealResultSchema.parse(parseEnvelope(baseSeal.stdout).data);
+    expect(baseSealData.manifest.self_check).toBeUndefined();
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+
+    // Reset counter for Draft 1 with check.py
+    fs.writeFileSync(counterFile, "0", "utf8");
+    const draft = createDraft(caseDir1, "checked-pkg", configPath, tmp, "scripted");
+    fs.writeFileSync(path.join(draft.draftDir, "scripts", "run.ts"), runScript, "utf8");
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify(spec), "utf8");
+
+    // Write failing check.py first
+    const checkPyPath = path.join(draft.draftDir, "check.py");
+    fs.writeFileSync(
+      checkPyPath,
+      [
+        "import os, sys",
+        "print('checking out dir:', os.environ.get('WPKG_OUT_DIR'))",
+        "print('assertion failed!', file=sys.stderr)",
+        "sys.exit(2)",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 1. draft run --check runs compute, writes .run-witness.json, then fails Exit 1 SELF_CHECK_FAILED
+    const runCheckFail = runWpkg(
+      ["pkg", "draft", "run", draft.draftId, "--check", "--case", caseDir1, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(runCheckFail.exitCode).toBe(1);
+    expect(parseEnvelope(runCheckFail.stdout).error?.code).toBe("SELF_CHECK_FAILED");
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+    expect(fs.existsSync(path.join(draft.draftDir, ".run-witness.json"))).toBe(true);
+    expect(fs.existsSync(path.join(draft.draftDir, "out", "answer.json"))).toBe(true);
+
+    // 2. Edit check.py (still failing) and run seal -> must NOT re-run compute, aborts Exit 1 keeping Draft + witness intact
+    fs.writeFileSync(
+      checkPyPath,
+      [
+        "import json, os, sys",
+        "data = json.load(open(os.path.join(os.environ['WPKG_OUT_DIR'], 'answer.json')))",
+        "assert data['n'] == 999, 'wrong n'",
+      ].join("\n"),
+      "utf8",
+    );
+    const sealFail = runWpkg(
+      ["pkg", "seal", draft.draftId, "--case", caseDir1, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(sealFail.exitCode).toBe(1);
+    expect(parseEnvelope(sealFail.stdout).error?.code).toBe("SELF_CHECK_FAILED");
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+    expect(fs.existsSync(draft.draftDir)).toBe(true);
+    expect(fs.existsSync(path.join(draft.draftDir, ".run-witness.json"))).toBe(true);
+
+    // 3. Fix check.py (emit > 5000 bytes to stdout & stderr to verify 4 KB tail truncation) and seal
+    const passingCheckPy = [
+      "import json, os, sys",
+      "ctx = json.load(open(os.environ['V5_CONTEXT']))",
+      "data = json.load(open(os.path.join(ctx['out_dir'], 'answer.json')))",
+      "assert data['n'] == 7",
+      "sys.stdout.write('A' * 5000 + 'STDOUT_END')",
+      "sys.stderr.write('B' * 5000 + 'STDERR_END')",
+    ].join("\n");
+    fs.writeFileSync(checkPyPath, passingCheckPy, "utf8");
+
+    const sealOk = runWpkg(
+      ["pkg", "seal", draft.draftId, "--case", caseDir1, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(sealOk.exitCode).toBe(0);
+    // Compute was STILL only executed once!
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
+
+    const sealOkData = SealResultSchema.parse(parseEnvelope(sealOk.stdout).data);
+    expect(sealOkData.status).toBe("sealed");
+    expect(sealOkData.witnessUsed).toBe(true);
+    // pkg_id MUST be identical to sealing without check.py!
+    expect(sealOkData.pkgId).toBe(baseSealData.pkgId);
+    expect(sealOkData.selfCheck).toBeDefined();
+    expect(sealOkData.selfCheck?.exit_code).toBe(0);
+    expect(Buffer.byteLength(sealOkData.selfCheck?.stdout_tail ?? "", "utf8")).toBeLessThanOrEqual(4096);
+    expect(Buffer.byteLength(sealOkData.selfCheck?.stderr_tail ?? "", "utf8")).toBeLessThanOrEqual(4096);
+    expect(sealOkData.selfCheck?.stdout_tail.endsWith("STDOUT_END")).toBe(true);
+    expect(sealOkData.selfCheck?.stderr_tail.endsWith("STDERR_END")).toBe(true);
+
+    const manifest = PackageManifestSchema.parse(
+      JSON.parse(fs.readFileSync(path.join(sealOkData.storeDir, "manifest.json"), "utf8")),
+    );
+    expect(manifest.self_check).toEqual(sealOkData.selfCheck);
+    expect(fs.readFileSync(path.join(sealOkData.storeDir, "check.py"), "utf8")).toBe(passingCheckPy);
+
+    // 4. Hosted mode check.py + draft run --check passing returns selfCheck
+    const hostedDraft = createDraft(caseDir1, "hosted-check", configPath, tmp, "hosted");
+    fs.writeFileSync(
+      path.join(hostedDraft.draftDir, "spec.yaml"),
+      YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "verify",
+        inputs: {},
+        params: { msg: "ok" },
+        impl: {
+          mode: "hosted",
+          runtime: { kind: "system", name: "bun", version: "1.3" },
+          externals: [{ name: "bun", assumed: "pure" }],
+          commands: [
+            [
+              "bun",
+              "-e",
+              "require('fs').writeFileSync(require('path').join(process.argv[1],'report.txt'), process.argv[2])",
+              "{out}",
+              "{params.msg}",
+            ],
+          ],
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(hostedDraft.draftDir, "check.py"),
+      [
+        "import os",
+        "out_dir = os.environ['WPKG_OUT_DIR']",
+        "cfg_dir = os.environ['WPKG_CONFIG_DIR']",
+        "draft_dir = os.environ['WPKG_DRAFT_DIR']",
+        "assert os.path.isdir(cfg_dir) and os.path.isdir(draft_dir)",
+        "assert open(os.path.join(out_dir, 'report.txt')).read() == 'ok'",
+        "print('hosted check ok')",
+      ].join("\n"),
+      "utf8",
+    );
+    const hostedRunCheck = runWpkg(
+      ["pkg", "draft", "run", hostedDraft.draftId, "--check", "--case", caseDir1, "--json", "--config", configPath],
+      { cwd: tmp },
+    );
+    expect(hostedRunCheck.exitCode).toBe(0);
+    const hostedRunData = DraftRunResultSchema.parse(parseEnvelope(hostedRunCheck.stdout).data);
+    expect(hostedRunData.selfCheck?.exit_code).toBe(0);
+    expect(hostedRunData.selfCheck?.stdout_tail.trim()).toBe("hosted check ok");
+  });
+
+  test("hermeticity derivation (pure, assumed-pure, impure) and impure witness fast-seal + out_tree pkg_id folding", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    const repoDir = path.join(tmp, "pure-repo");
+    fs.mkdirSync(workdirsRoot, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const git = (args: readonly string[]) => {
+      const proc = Bun.spawnSync(["git", "-C", repoDir, ...args], { stdout: "pipe", stderr: "pipe" });
+      if (proc.exitCode !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
+      }
+    };
+    git(["init", "-b", "main"]);
+    git(["config", "user.name", "Test"]);
+    git(["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(repoDir, "uv.lock"), "version = 1\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+
+    const configPath = writeTempConfig(tmp, {
+      defaultRoot: workdirsRoot,
+      repos: { "pure-tool": repoDir },
+    });
+    const caseDir = setupCase(tmp, "kangping", "purity-case", configPath);
+
+    // 1. uv without externals -> "pure" + Tier 1 cacheHit reuse
+    const pureSpec = {
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: { x: 1 },
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "uv", repo_id: "pure-tool" },
+        commands: [
+          [
+            "bun",
+            "-e",
+            "require('fs').writeFileSync(require('path').join(process.argv[1],'p.txt'),'pure')",
+            "{out}",
+          ],
+        ],
+      },
+    };
+    const pureD1 = createDraft(caseDir, "pure-pkg", configPath, tmp, "hosted");
+    fs.writeFileSync(path.join(pureD1.draftDir, "spec.yaml"), YAML.stringify(pureSpec), "utf8");
+    const pureSeal1 = SealResultSchema.parse(
+      parseEnvelope(
+        runWpkg(["pkg", "seal", pureD1.draftId, "--case", caseDir, "--json", "--config", configPath], {
+          cwd: tmp,
+        }).stdout,
+      ).data,
+    );
+    expect(pureSeal1.manifest.meta.hermeticity).toBe("pure");
+    expect(pureSeal1.manifest.identity.out_tree).toBeUndefined();
+
+    const pureD2 = createDraft(caseDir, "pure-pkg", configPath, tmp, "hosted");
+    fs.writeFileSync(path.join(pureD2.draftDir, "spec.yaml"), YAML.stringify(pureSpec), "utf8");
+    const pureSeal2 = SealResultSchema.parse(
+      parseEnvelope(
+        runWpkg(["pkg", "seal", pureD2.draftId, "--case", caseDir, "--json", "--config", configPath], {
+          cwd: tmp,
+        }).stdout,
+      ).data,
+    );
+    expect(pureSeal2.status).toBe("reused");
+    expect(pureSeal2.cacheHit).toBe(true);
+    expect(pureSeal2.pkgId).toBe(pureSeal1.pkgId);
+
+    // 2. uv with assumed-pure external (including optional version + binary_sha256) -> "assumed-pure"
+    const binHash = `sha256:${"a".repeat(64)}`;
+    const assumedD = createDraft(caseDir, "assumed-pkg", configPath, tmp, "hosted");
+    fs.writeFileSync(
+      path.join(assumedD.draftDir, "spec.yaml"),
+      YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "build",
+        inputs: {},
+        params: {},
+        impl: {
+          mode: "hosted",
+          runtime: { kind: "uv", repo_id: "pure-tool" },
+          externals: [
+            { name: "hydrosim-bin", assumed: "pure", version: "2.4.1", binary_sha256: binHash },
+          ],
+          commands: [
+            [
+              "bun",
+              "-e",
+              "require('fs').writeFileSync(require('path').join(process.argv[1],'a.txt'),'ap')",
+              "{out}",
+            ],
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const assumedSeal = SealResultSchema.parse(
+      parseEnvelope(
+        runWpkg(["pkg", "seal", assumedD.draftId, "--case", caseDir, "--json", "--config", configPath], {
+          cwd: tmp,
+        }).stdout,
+      ).data,
+    );
+    expect(assumedSeal.manifest.meta.hermeticity).toBe("assumed-pure");
+    expect(assumedSeal.manifest.identity.out_tree).toBeUndefined();
+
+    // 3. uv with an impure external -> "impure": disables Tier 1 cache-hit, folds out_tree into pkg_id,
+    //    honors same-Draft Run Witness fast-seal, and different outputs yield distinct pkg_ids
+    const impureCounter = path.join(tmp, "impure-count.txt");
+    const impureRunScript = [
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));',
+      `const counterPath = ${JSON.stringify(impureCounter)};`,
+      'const prev = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) : 0;',
+      'fs.writeFileSync(counterPath, String(prev + 1), "utf8");',
+      'fs.writeFileSync(path.join(ctx.out_dir, "val.txt"), process.env.IMPURE_VAL ?? "x", "utf8");',
+    ].join("\n");
+    const impureSpec = {
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "scripted",
+        runtime: { kind: "uv", repo_id: "pure-tool" },
+        externals: [
+          { name: "local-helper", assumed: "pure" },
+          { name: "live-weather-api", assumed: "impure" },
+        ],
+        entrypoint: ["bun", "scripts/run.ts"],
+      },
+    };
+
+    const impD1 = createDraft(caseDir, "impure-ext", configPath, tmp, "scripted");
+    fs.writeFileSync(path.join(impD1.draftDir, "scripts", "run.ts"), impureRunScript, "utf8");
+    fs.writeFileSync(path.join(impD1.draftDir, "spec.yaml"), YAML.stringify(impureSpec), "utf8");
+
+    // draft run + seal on Draft 1 MUST execute only once (Run Witness honored for impure!)
+    expect(
+      runWpkg(["pkg", "draft", "run", impD1.draftId, "--case", caseDir, "--json", "--config", configPath], {
+        cwd: tmp,
+        env: { IMPURE_VAL: "run-one" },
+      }).exitCode,
+    ).toBe(0);
+    expect(fs.readFileSync(impureCounter, "utf8")).toBe("1");
+
+    const impSeal1 = SealResultSchema.parse(
+      parseEnvelope(
+        runWpkg(["pkg", "seal", impD1.draftId, "--case", caseDir, "--json", "--config", configPath], {
+          cwd: tmp,
+          env: { IMPURE_VAL: "run-two" },
+        }).stdout,
+      ).data,
+    );
+    expect(fs.readFileSync(impureCounter, "utf8")).toBe("1");
+    expect(impSeal1.witnessUsed).toBe(true);
+    expect(impSeal1.cacheHit).toBe(false);
+    expect(impSeal1.manifest.meta.hermeticity).toBe("impure");
+    expect(impSeal1.manifest.identity.out_tree).toBeDefined();
+    expect(fs.readFileSync(path.join(impSeal1.storeDir, "out", "val.txt"), "utf8")).toBe("run-one");
+
+    // Draft 2 with identical spec+scripts MUST NOT short-circuit via Tier 1; different output -> distinct pkg_id
+    const impD2 = createDraft(caseDir, "impure-ext", configPath, tmp, "scripted");
+    fs.writeFileSync(path.join(impD2.draftDir, "scripts", "run.ts"), impureRunScript, "utf8");
+    fs.writeFileSync(path.join(impD2.draftDir, "spec.yaml"), YAML.stringify(impureSpec), "utf8");
+    const impSeal2 = SealResultSchema.parse(
+      parseEnvelope(
+        runWpkg(["pkg", "seal", impD2.draftId, "--case", caseDir, "--json", "--config", configPath], {
+          cwd: tmp,
+          env: { IMPURE_VAL: "run-two" },
+        }).stdout,
+      ).data,
+    );
+    expect(fs.readFileSync(impureCounter, "utf8")).toBe("2");
+    expect(impSeal2.status).toBe("sealed");
+    expect(impSeal2.pkgId).not.toBe(impSeal1.pkgId);
+    expect(fs.readFileSync(path.join(impSeal2.storeDir, "out", "val.txt"), "utf8")).toBe("run-two");
+  });
+});

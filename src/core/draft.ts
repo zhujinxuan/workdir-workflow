@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
-import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
+import { EXIT_DOCTOR_OR_CHECK, EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import {
   DraftCreateResultSchema,
@@ -13,6 +13,7 @@ import {
   DraftModeSchema,
   DraftRoleSchema,
   DraftRunResultSchema,
+  RunWitnessSchema,
   SealResultSchema,
   V5ContextSchema,
   type DraftCreateResult,
@@ -23,11 +24,13 @@ import {
   type DraftMode,
   type DraftRole,
   type DraftRunResult,
+  type RunWitness,
   type SealResult,
   type V5ContextInput,
 } from "../schemas/draft.ts";
 import {
   PackageManifestSchema,
+  SelfCheckSchema,
   parseSpecYaml,
   type ExternalPurity,
   type Hermeticity,
@@ -36,8 +39,11 @@ import {
   type PackageManifest,
   type ResolvedImpl,
   type ResolvedRuntime,
+  type SelfCheck,
+  type Sha256Prefixed,
   type SpecRuntime,
   type SpecYaml,
+  type TreeEntry,
 } from "../schemas/package.ts";
 import { loadWpkgConfig } from "./config.ts";
 import { WpkgError } from "./exit.ts";
@@ -47,8 +53,10 @@ import {
   computePackageHashesAndId,
   hashDirectoryTree,
   hashFileBytes,
+  sha256Prefixed,
   shouldIgnoreScriptEntry,
 } from "./hash.ts";
+import { jcsStringify } from "./jcs.ts";
 import {
   assertValidSlug,
   readStoreManifest,
@@ -83,6 +91,7 @@ export interface RunDraftInput {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly configPath?: string;
+  readonly check?: boolean;
 }
 
 export interface SealDraftInput {
@@ -948,6 +957,25 @@ function resolveScriptedArgv(entrypoint: string | readonly string[]): string[] {
   );
 }
 
+function writeV5ContextFile(pf: PreflightContext): string {
+  fs.mkdirSync(pf.workDir, { recursive: true });
+  const v5Context = V5ContextSchema.parse({
+    schema: "workdir-v5-context/v5",
+    slug: pf.resolvedDraft.meta.slug,
+    role: pf.role,
+    draft_dir: pf.resolvedDraft.draftDir,
+    inputs: pf.resolvedInputs,
+    params: pf.spec.params,
+    config_dir: pf.configDir,
+    out_dir: pf.outDir,
+    work_dir: pf.workDir,
+    runtime: pf.runtime.resolvedRuntime,
+  });
+  const contextPath = path.join(pf.workDir, ".v5-context.json");
+  fs.writeFileSync(contextPath, `${JSON.stringify(v5Context, null, 2)}\n`, "utf8");
+  return contextPath;
+}
+
 function executeRecipe(
   pf: PreflightContext,
   env: Readonly<Record<string, string | undefined>>,
@@ -968,21 +996,7 @@ function executeRecipe(
     return;
   }
 
-  fs.mkdirSync(pf.workDir, { recursive: true });
-  const v5Context = V5ContextSchema.parse({
-    schema: "workdir-v5-context/v5",
-    slug: pf.resolvedDraft.meta.slug,
-    role: pf.role,
-    draft_dir: draftDir,
-    inputs: pf.resolvedInputs,
-    params: pf.spec.params,
-    config_dir: pf.configDir,
-    out_dir: pf.outDir,
-    work_dir: pf.workDir,
-    runtime: pf.runtime.resolvedRuntime,
-  });
-  const contextPath = path.join(pf.workDir, ".v5-context.json");
-  fs.writeFileSync(contextPath, `${JSON.stringify(v5Context, null, 2)}\n`, "utf8");
+  const contextPath = writeV5ContextFile(pf);
 
   const argv = resolveScriptedArgv(pf.spec.impl.entrypoint);
   const childEnv: Record<string, string> = {
@@ -993,16 +1007,233 @@ function executeRecipe(
   execRecipeCommand(argv, draftDir, childEnv);
 }
 
-export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
-  const pf = runPreflight(input, false);
-  // Compute trees for parity validation prior to running
-  hashDirectoryTree(pf.configDir);
-  if (pf.spec.impl.mode === "scripted") {
-    hashDirectoryTree(pf.scriptsDir, { ignoreScriptsJunk: true });
+const SELF_CHECK_TAIL_MAX_BYTES = 4096;
+
+function truncateUtf8Tail(raw: Uint8Array | undefined, maxBytes = SELF_CHECK_TAIL_MAX_BYTES): string {
+  if (raw === undefined || raw.byteLength === 0) {
+    return "";
+  }
+  const buf = Buffer.from(raw);
+  if (buf.byteLength <= maxBytes) {
+    return buf.toString("utf8");
+  }
+  let start = buf.byteLength - maxBytes;
+  while (start < buf.byteLength && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString("utf8");
+}
+
+function runSelfCheckIfPresent(
+  pf: PreflightContext,
+  env: Readonly<Record<string, string | undefined>>,
+): SelfCheck | undefined {
+  const checkPyPath = path.join(pf.resolvedDraft.draftDir, "check.py");
+  if (!fs.existsSync(checkPyPath)) {
+    return undefined;
   }
 
+  const scriptSha256 = hashFileBytes(checkPyPath).sha256;
+  const baseEnv = sanitizeEnv(env);
+  const childEnv: Record<string, string> = {
+    ...baseEnv,
+    WPKG_DRAFT_DIR: pf.resolvedDraft.draftDir,
+    WPKG_CONFIG_DIR: pf.configDir,
+    WPKG_OUT_DIR: pf.outDir,
+    ...(pf.runtime.repoPath !== undefined ? { WPKG_REPO_PATH: pf.runtime.repoPath } : {}),
+    ...(pf.spec.impl.mode === "scripted" ? { V5_CONTEXT: writeV5ContextFile(pf) } : {}),
+  };
+
+  const startPerf = performance.now();
+  let proc: ReturnType<typeof Bun.spawnSync>;
+  try {
+    proc = Bun.spawnSync(["python", checkPyPath], {
+      cwd: pf.resolvedDraft.draftDir,
+      env: childEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    const durationMs = Math.max(0, Math.round(performance.now() - startPerf));
+    const checkedAt = new Date().toISOString();
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_DOCTOR_OR_CHECK,
+      "SELF_CHECK_FAILED",
+      `Failed to run check.py: ${reason}`,
+      {
+        script_sha256: scriptSha256,
+        exit_code: 1,
+        duration_ms: durationMs,
+        stdout_tail: "",
+        stderr_tail: reason,
+        checked_at: checkedAt,
+      },
+    );
+  }
+
+  const durationMs = Math.max(0, Math.round(performance.now() - startPerf));
+  const checkedAt = new Date().toISOString();
+  const stdoutTail = truncateUtf8Tail(proc.stdout);
+  const stderrTail = truncateUtf8Tail(proc.stderr);
+  const exitCode = proc.exitCode >= 0 ? proc.exitCode : 1;
+
+  if (exitCode !== 0) {
+    throw new WpkgError(
+      EXIT_DOCTOR_OR_CHECK,
+      "SELF_CHECK_FAILED",
+      `Self-check script check.py failed with exit code ${exitCode}${
+        stderrTail.trim().length > 0 ? `: ${stderrTail.trim().slice(-500)}` : ""
+      }`,
+      {
+        script_sha256: scriptSha256,
+        exit_code: exitCode,
+        duration_ms: durationMs,
+        stdout_tail: stdoutTail,
+        stderr_tail: stderrTail,
+        checked_at: checkedAt,
+      },
+    );
+  }
+
+  return SelfCheckSchema.parse({
+    script_sha256: scriptSha256,
+    exit_code: 0,
+    duration_ms: durationMs,
+    stdout_tail: stdoutTail,
+    stderr_tail: stderrTail,
+    checked_at: checkedAt,
+  });
+}
+
+const WITNESS_FILENAME = ".run-witness.json";
+
+function buildPreIdentity(
+  pf: PreflightContext,
+  configTree: readonly TreeEntry[],
+  resolvedImpl: ResolvedImpl,
+): PackageIdentity {
+  return {
+    schema: "workdir-pkg-spec/v5",
+    role: pf.role,
+    inputs: pf.spec.inputs,
+    params: pf.spec.params,
+    config_tree: [...configTree],
+    impl: resolvedImpl,
+  };
+}
+
+function computeIdentityHash(preIdentity: PackageIdentity): Sha256Prefixed {
+  return sha256Prefixed(jcsStringify(preIdentity));
+}
+
+function removeRunWitness(draftDir: string): void {
+  const witnessPath = path.join(draftDir, WITNESS_FILENAME);
+  if (fs.existsSync(witnessPath)) {
+    fs.rmSync(witnessPath, { force: true });
+  }
+}
+
+function writeRunWitness(
+  draftDir: string,
+  draftId: string,
+  identityHash: Sha256Prefixed,
+  repoDirty: boolean,
+  outputs: readonly TreeEntry[],
+): RunWitness {
+  const witness = RunWitnessSchema.parse({
+    schema: "workdir-run-witness/v5",
+    draft_id: draftId,
+    identity_hash: identityHash,
+    repo_dirty: repoDirty,
+    outputs: [...outputs],
+    recorded_at: new Date().toISOString(),
+  });
+  fs.writeFileSync(
+    path.join(draftDir, WITNESS_FILENAME),
+    `${JSON.stringify(witness, null, 2)}\n`,
+    "utf8",
+  );
+  return witness;
+}
+
+function treesEqual(a: readonly TreeEntry[], b: readonly TreeEntry[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (left === undefined || right === undefined) {
+      return false;
+    }
+    if (left.path !== right.path || left.size !== right.size || left.sha256 !== right.sha256) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasValidCleanWitness(
+  draftDir: string,
+  draftId: string,
+  expectedIdentityHash: Sha256Prefixed,
+  currentOutTree: readonly TreeEntry[],
+): boolean {
+  if (currentOutTree.length === 0) {
+    return false;
+  }
+  const witnessPath = path.join(draftDir, WITNESS_FILENAME);
+  if (!fs.existsSync(witnessPath)) {
+    return false;
+  }
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(fs.readFileSync(witnessPath, "utf8"));
+  } catch {
+    return false;
+  }
+  const parsed = RunWitnessSchema.safeParse(rawJson);
+  if (!parsed.success) {
+    return false;
+  }
+  const witness = parsed.data;
+  if (witness.draft_id !== draftId) {
+    return false;
+  }
+  if (witness.repo_dirty) {
+    return false;
+  }
+  if (witness.identity_hash !== expectedIdentityHash) {
+    return false;
+  }
+  if (witness.outputs.length === 0) {
+    return false;
+  }
+  return treesEqual(witness.outputs, currentOutTree);
+}
+
+export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
+  const pf = runPreflight(input, false);
+  const configTree = hashDirectoryTree(pf.configDir);
+  const resolvedImpl = buildResolvedImpl(pf);
+  const preIdentity = buildPreIdentity(pf, configTree, resolvedImpl);
+  const identityHash = computeIdentityHash(preIdentity);
+
+  removeRunWitness(pf.resolvedDraft.draftDir);
   executeRecipe(pf, input.env);
   const outputs = hashDirectoryTree(pf.outDir);
+  if (outputs.length > 0) {
+    writeRunWitness(
+      pf.resolvedDraft.draftDir,
+      pf.resolvedDraft.meta.draft_id,
+      identityHash,
+      pf.runtime.isDirty,
+      outputs,
+    );
+  }
+
+  const selfCheck = input.check === true ? runSelfCheckIfPresent(pf, input.env) : undefined;
 
   return DraftRunResultSchema.parse({
     slug: pf.resolvedDraft.meta.slug,
@@ -1014,6 +1245,7 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
     outDir: pf.outDir,
     repoDirty: pf.runtime.isDirty,
     outputs,
+    ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
 }
 
@@ -1077,20 +1309,25 @@ export function sealDraft(input: SealDraftInput): SealResult {
   const pf = runPreflight(input, true);
   const configTree = hashDirectoryTree(pf.configDir);
   const resolvedImpl = buildResolvedImpl(pf);
+  const preIdentity = buildPreIdentity(pf, configTree, resolvedImpl);
+  const preIdentityHash = computeIdentityHash(preIdentity);
 
+  // Tier 1: pure / assumed-pure Store cache-hit short-circuit
   if (pf.hermeticity !== "impure") {
-    const preIdentity: PackageIdentity = {
-      schema: "workdir-pkg-spec/v5",
-      role: pf.role,
-      inputs: pf.spec.inputs,
-      params: pf.spec.params,
-      config_tree: configTree,
-      impl: resolvedImpl,
-    };
     const { pkg_id } = computePackageHashesAndId(preIdentity);
     const alloc = allocateShortStoreDirName(pf.storeDir, pf.resolvedDraft.meta.slug, pkg_id);
     if (alloc.existingMatchPath !== undefined) {
       const existingManifest = readStoreManifest(alloc.existingMatchPath);
+      const recomputedExisting = computePackageHashesAndId(existingManifest.identity).pkg_id;
+      const existingOutDir = path.join(alloc.existingMatchPath, "out");
+      if (recomputedExisting !== pkg_id || !fs.existsSync(existingOutDir)) {
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT,
+          "CORRUPT_MANIFEST",
+          `Existing Store package ${alloc.dirName} (${pkg_id}) at ${alloc.existingMatchPath} failed integrity check.`,
+          { pkgId: pkg_id, storeDir: alloc.existingMatchPath },
+        );
+      }
       removeTreeForce(pf.resolvedDraft.draftDir);
       return SealResultSchema.parse({
         status: "reused",
@@ -1100,21 +1337,46 @@ export function sealDraft(input: SealDraftInput): SealResult {
         caseDir: pf.caseDir,
         draftId: pf.resolvedDraft.meta.draft_id,
         manifest: existingManifest,
+        witnessUsed: false,
+        cacheHit: true,
       });
     }
   }
 
-  // Step 2: Clean run
-  executeRecipe(pf, input.env);
-  const outTree = hashDirectoryTree(pf.outDir);
-  if (outTree.length === 0) {
-    throw new WpkgError(
-      EXIT_PRECONDITION,
-      "EMPTY_OUTPUT",
-      `Refused to seal Draft "${pf.resolvedDraft.meta.draft_id}": out/ contains 0 files. Both Build and Verify packages must emit at least one artifact into out/.`,
-      { draftId: pf.resolvedDraft.meta.draft_id, outDir: pf.outDir },
+  // Step 2: Tier 2 clean-witness fast-seal vs. Tier 3 clean re-execution fallback
+  const existingOutTree = hashDirectoryTree(pf.outDir);
+  const witnessUsed = hasValidCleanWitness(
+    pf.resolvedDraft.draftDir,
+    pf.resolvedDraft.meta.draft_id,
+    preIdentityHash,
+    existingOutTree,
+  );
+
+  let outTree: TreeEntry[];
+  if (witnessUsed) {
+    outTree = existingOutTree;
+  } else {
+    removeRunWitness(pf.resolvedDraft.draftDir);
+    executeRecipe(pf, input.env);
+    outTree = hashDirectoryTree(pf.outDir);
+    if (outTree.length === 0) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "EMPTY_OUTPUT",
+        `Refused to seal Draft "${pf.resolvedDraft.meta.draft_id}": out/ contains 0 files. Both Build and Verify packages must emit at least one artifact into out/.`,
+        { draftId: pf.resolvedDraft.meta.draft_id, outDir: pf.outDir },
+      );
+    }
+    writeRunWitness(
+      pf.resolvedDraft.draftDir,
+      pf.resolvedDraft.meta.draft_id,
+      preIdentityHash,
+      pf.runtime.isDirty,
+      outTree,
     );
   }
+
+  const selfCheck = runSelfCheckIfPresent(pf, input.env);
 
   const identity: PackageIdentity = {
     schema: "workdir-pkg-spec/v5",
@@ -1139,6 +1401,9 @@ export function sealDraft(input: SealDraftInput): SealResult {
       caseDir: pf.caseDir,
       draftId: pf.resolvedDraft.meta.draft_id,
       manifest: existingManifest,
+      witnessUsed,
+      cacheHit: false,
+      ...(selfCheck !== undefined ? { selfCheck } : {}),
     });
   }
 
@@ -1192,6 +1457,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
         hermeticity: pf.hermeticity,
       },
       outputs: outTree,
+      ...(selfCheck !== undefined ? { self_check: selfCheck } : {}),
     };
     manifest = PackageManifestSchema.parse(rawManifest);
     fs.writeFileSync(
@@ -1226,5 +1492,8 @@ export function sealDraft(input: SealDraftInput): SealResult {
     caseDir: pf.caseDir,
     draftId: pf.resolvedDraft.meta.draft_id,
     manifest,
+    witnessUsed,
+    cacheHit: false,
+    ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
 }

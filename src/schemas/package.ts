@@ -87,6 +87,8 @@ export const ExternalPuritySchema = z
   .object({
     name: z.string().min(1),
     assumed: z.enum(["pure", "impure"]),
+    version: z.string().min(1).optional(),
+    binary_sha256: Sha256PrefixedSchema.optional(),
   })
   .strict();
 export type ExternalPurity = z.infer<typeof ExternalPuritySchema>;
@@ -275,17 +277,19 @@ export const PackageMetaSchema = z
   .strict();
 export type PackageMeta = z.infer<typeof PackageMetaSchema>;
 
-export const SelfCheckReceiptSchema = z
+export const SelfCheckSchema = z
   .object({
     script_sha256: Sha256PrefixedSchema,
-    exit_code: z.number().int(),
+    exit_code: z.number().int().nonnegative(),
     duration_ms: z.number().int().nonnegative(),
     stdout_tail: z.string(),
     stderr_tail: z.string(),
-    checked_at: z.string().min(1),
+    checked_at: z.string().datetime({ offset: true }),
   })
   .strict();
-export type SelfCheckReceipt = z.infer<typeof SelfCheckReceiptSchema>;
+export type SelfCheck = z.infer<typeof SelfCheckSchema>;
+export const SelfCheckReceiptSchema = SelfCheckSchema;
+export type SelfCheckReceipt = SelfCheck;
 
 export const PackageExtensionSchema = z
   .object({
@@ -303,7 +307,7 @@ export const PackageManifestSchema = z
     hashes: PackageHashesSchema,
     meta: PackageMetaSchema,
     outputs: z.array(TreeEntrySchema),
-    self_check: SelfCheckReceiptSchema.optional(),
+    self_check: SelfCheckSchema.optional(),
     extensions: z.record(z.string().min(1), PackageExtensionSchema).optional(),
   })
   .strict();

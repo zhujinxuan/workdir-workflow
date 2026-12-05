@@ -4,6 +4,7 @@ import {
   PackageManifestSchema,
   PackageSlugSchema,
   ResolvedRuntimeSchema,
+  SelfCheckSchema,
   Sha256PrefixedSchema,
   TreeEntrySchema,
 } from "./package.ts";
@@ -115,6 +116,18 @@ export const DraftDiscardResultSchema = z
   .strict();
 export type DraftDiscardResult = z.infer<typeof DraftDiscardResultSchema>;
 
+export const RunWitnessSchema = z
+  .object({
+    schema: z.literal("workdir-run-witness/v5"),
+    draft_id: z.string().min(1),
+    identity_hash: Sha256PrefixedSchema,
+    repo_dirty: z.boolean(),
+    outputs: z.array(TreeEntrySchema),
+    recorded_at: z.string().datetime({ offset: true }),
+  })
+  .strict();
+export type RunWitness = z.infer<typeof RunWitnessSchema>;
+
 export const DraftRunResultSchema = z
   .object({
     slug: PackageSlugSchema,
@@ -126,6 +139,7 @@ export const DraftRunResultSchema = z
     outDir: z.string().min(1),
     repoDirty: z.boolean(),
     outputs: z.array(TreeEntrySchema),
+    selfCheck: SelfCheckSchema.optional(),
   })
   .strict();
 export type DraftRunResult = z.infer<typeof DraftRunResultSchema>;
@@ -139,6 +153,9 @@ export const SealResultSchema = z
     caseDir: z.string().min(1),
     draftId: z.string().min(1),
     manifest: PackageManifestSchema,
+    witnessUsed: z.boolean().optional(),
+    cacheHit: z.boolean().optional(),
+    selfCheck: SelfCheckSchema.optional(),
   })
   .strict();
 export type SealResult = z.infer<typeof SealResultSchema>;
