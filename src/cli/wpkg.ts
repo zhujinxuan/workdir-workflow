@@ -26,6 +26,7 @@ import {
   type WpkgContext,
 } from "./context.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
+import { buildProjectRoutes } from "./routes/project.ts";
 
 interface CaseNewFlags extends GlobalFlags {
   readonly project: string;
@@ -148,35 +149,13 @@ const caseNewCommand = buildCommand<CaseNewFlags, [slug: string], WpkgContext>({
   },
 });
 
-const projectDeliverRoutes = buildRouteMap({
-  routes: {
-    create: makeStubCommand("project deliver", "Create a new Delivery bound to a Build package"),
-    "attach-verify": makeStubCommand("project deliver attach-verify", "Attach a Verify package to an existing Delivery"),
-    pack: makeStubCommand("project deliver pack", "Export a dereferenced outbound archive from a Delivery"),
-  },
-  defaultCommand: "create",
-  docs: { brief: "Create and manage project Deliveries" },
-});
-
-const projectSlotRoutes = buildRouteMap({
-  routes: {
-    set: makeStubCommand("project slot set", "Point a registry/current/<slot> link to a Store Package"),
-    list: makeStubCommand("project slot list", "List registry/current slots in a project"),
-  },
-  docs: { brief: "Manage authoritative Project Registry Current Slots" },
-});
-
-const projectRoutes = buildRouteMap({
-  routes: {
-    deliver: projectDeliverRoutes,
-    dispatch: makeStubCommand("project dispatch", "Append an external send event to delivery.yaml"),
-    slot: projectSlotRoutes,
-    retitle: makeStubCommand("project retitle", "Update display title in README.md H1 or delivery.yaml"),
-    "repair-links": makeStubCommand("project repair-links", "Repair missing or stale Delivery and Current Slot links"),
-    doctor: makeStubCommand("project doctor", "Read-only integrity check across all Cases, Deliveries, and Slots"),
-    view: makeStubCommand("project view", "Launch ephemeral read-only local HTTP Viewer"),
-  },
-  docs: { brief: "Project-scoped delivery, registry, health, and visualization commands" },
+const projectRoutes = buildProjectRoutes({
+  runCommand: runWpkgCommand,
+  doctorCommand: makeStubCommand(
+    "project doctor",
+    "Read-only integrity check across all Cases, Deliveries, and Slots",
+  ),
+  viewCommand: makeStubCommand("project view", "Launch ephemeral read-only local HTTP Viewer"),
 });
 
 const caseRoutes = buildRouteMap({
