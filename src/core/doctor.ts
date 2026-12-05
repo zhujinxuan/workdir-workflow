@@ -46,6 +46,7 @@ import {
 } from './intakes.ts';
 import { DAG_FILENAME, type DagFileV4, type ResultRevision } from './schema.ts';
 import { storageNamespaceOwnerV4 } from './storage.ts';
+import { resolveStepReference } from './step-reference.ts';
 
 // ---------------------------------------------------------------------------
 // Workflow-state reading for diagnosis (spec §8 exit codes)
@@ -151,14 +152,14 @@ function readManifestIfIntact(workdirDir: string, rev: ResultRevision): Publicat
 /**
  * Upstream dependency closure of the scope roots (pure graph walk; the only
  * I/O is reading intact publication manifests for revision→revision edges).
- * Edges: axis → its steps/results/intakes/reviews; step → same-axis typed
- * producers and named intakes; intake → its resolved revision (follow
- * resolves current, pin resolves its exact revision and prunes freshness
- * beyond the edge); result → its revisions; revision → producing step, bound
- * input revisions and consumed-fingerprint producer steps; review → its
- * source revision. Reviews bound to in-closure revisions are included after
- * the walk so review findings travel with their revision. First visit wins,
- * keeping the walk deterministic and cycle-safe under hand-edited graphs.
+ * Edges: axis → its steps/results/intakes/reviews; step → typed producers
+ * (which may cross a split) and named intakes; intake → its resolved revision
+ * (follow resolves current, pin resolves its exact revision and prunes
+ * freshness beyond the edge); result → its revisions; revision → producing
+ * step, bound input revisions and consumed-fingerprint producer steps;
+ * review → its source revision. Reviews bound to in-closure revisions are
+ * included after the walk so review findings travel with their revision.
+ * An unpruned path keeps freshness visible even if a pin reached the node first.
  */
 function dependencyClosure(dag: DagFileV4, workdirDir: string, roots: string[]): Closure {
   const nodes = new Set<string>();
@@ -219,7 +220,8 @@ function dependencyClosure(dag: DagFileV4, workdirDir: string, roots: string[]):
       if (!axis || !step) return [];
       const edges: Array<[string, boolean]> = [];
       for (const t of step.typed_inputs ?? []) {
-        if (axis.steps.some((s) => s.id === t.step)) edges.push([stepNode(axis.id, t.step), false]);
+        const producer = resolveStepReference(dag, axis.id, t.step);
+        if (producer) edges.push([stepNode(producer.axis.id, producer.step.id), false]);
       }
       for (const n of step.intake_inputs ?? []) {
         if (findIntakeOn(axis, n)) edges.push([intakeNode(axis.id, n), false]);
@@ -272,15 +274,18 @@ function dependencyClosure(dag: DagFileV4, workdirDir: string, roots: string[]):
           if (producer) edges.push([producer.node, false]);
         }
       }
-      // ticket-10: an exact integration bound to this revision extends the
-      // closure with the input revisions it was registered against. The edges
-      // prune freshness beyond them (like a pin): the integration binding is
-      // the exact expectation, and DELIVERY_INTEGRATION_STALE judges its drift.
+      // Exact integrations extend the closure with their bound inputs.
+      // Revision edges prune freshness like pins; handoffs still depend on
+      // working bytes, even when the step no longer declares the original input.
       for (const step of axis.steps) {
         for (const integ of step.integrations ?? []) {
           if (integ.output.result !== resultName || integ.output.revision !== revId) continue;
           for (const input of integ.inputs) {
-            if (input.kind !== 'intake') continue;
+            if (input.kind === 'handoff') {
+              const producer = resolveStepReference(dag, axis.id, input.step);
+              if (producer) edges.push([stepNode(producer.axis.id, producer.step.id), false]);
+              continue;
+            }
             const srcAxis = findAxisOf(dag, input.source.axis);
             const srcReg = srcAxis ? findRegistryOn(srcAxis, input.source.result) : undefined;
             if (srcReg?.revisions.some((r) => r.revision === input.revision)) {
@@ -299,9 +304,12 @@ function dependencyClosure(dag: DagFileV4, workdirDir: string, roots: string[]):
   };
 
   const visit = (node: string, prune: boolean): void => {
-    if (nodes.has(node)) return;
-    nodes.add(node);
-    if (prune) pruned.add(node);
+    if (nodes.has(node)) {
+      if (prune || !pruned.delete(node)) return;
+    } else {
+      nodes.add(node);
+      if (prune) pruned.add(node);
+    }
     for (const [dep, depPrune] of upstreamEdges(node)) visit(dep, prune || depPrune);
   };
 
@@ -323,6 +331,11 @@ function dependencyClosure(dag: DagFileV4, workdirDir: string, roots: string[]):
 // ---------------------------------------------------------------------------
 
 const REVISION_ID_PATTERN = 'r[1-9][0-9]*:sha256:[0-9a-f]{64}';
+
+function nodeOfStepDependency(dag: DagFileV4, dep: string): string | null {
+  const producer = resolveStepReference(dag, '', dep);
+  return producer ? stepNode(producer.axis.id, producer.step.id) : null;
+}
 
 /** Resolve one dependency-path element (`AXIS/STEP`, `AXIS/RESULT`,
  *  `AXIS/RESULT@REV`, `AXIS/*`) to its closure node, mirroring nodeOfFinding
@@ -358,6 +371,9 @@ function nodeOfDependency(dag: DagFileV4, dep: string): string | null {
  *  unknown nodes) — visible at root scope and at the owning axis when its
  *  path names one. */
 export function nodeOfFinding(dag: DagFileV4, f: DoctorFinding): string | null {
+  // Step findings must not attach to a result or intake with the same slug.
+  if (f.code.startsWith('STEP_')) return nodeOfStepDependency(dag, f.target);
+
   // A broken delivery target names its result through `name -> AXIS/RESULT` —
   // attach to the result (or axis) node when it exists; root-only otherwise.
   if (f.code === 'DELIVERY_TARGET_BROKEN_REFERENCE') {
@@ -539,7 +555,10 @@ export function scopedDiagnosisV4(dag: DagFileV4, workdirDir: string, scope: Dia
   }
   for (const f of findings) {
     if (!f.dependency_path || f.dependency_path.length < 2) continue;
-    const causeNode = nodeOfDependency(dag, f.dependency_path[0]);
+    const first = f.dependency_path[0];
+    const stepCause = f.code.startsWith('STEP_')
+      || (f.code === 'DELIVERY_INTEGRATION_STALE' && !first.includes('@'));
+    const causeNode = stepCause ? nodeOfStepDependency(dag, first) : nodeOfDependency(dag, first);
     const causes = causeNode ? byNode.get(causeNode) ?? [] : [];
     const refs: FindingCause[] = causes
       .filter((c) => c !== f)

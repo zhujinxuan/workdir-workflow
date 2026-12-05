@@ -7,6 +7,7 @@ import { parseDagV4 } from './parse-v4.ts';
 import { findAxisOrRefuse } from './refusals.ts';
 import { AxisIdSchema, DAG_FILENAME, type AxisSpec, type DagFileV4 } from './schema.ts';
 import { serializeDagV4 } from './serialize-v4.ts';
+import { stepReference } from './step-reference.ts';
 import { axisStorageNamespaceV4 } from './storage.ts';
 import { readDagV4OrThrow } from './v4.ts';
 
@@ -184,6 +185,10 @@ export function renameAxisV4(workdirDir: string, oldId: string, newId: string): 
       if (/[\s\\:]/.test(value) || value.split('/').some((part) => !part || part === '.' || part === '..')) return value;
       return remapPath(value);
     };
+    const remapStep = (axisId: string, value: string): string => {
+      const ref = stepReference(axisId, value);
+      return ref.axis === oldId ? `${newId}/${ref.step}` : value;
+    };
     for (const liveAxis of dag.axes) {
       if (liveAxis.branch_origin?.axis === oldId) liveAxis.branch_origin.axis = newId;
       if (liveAxis.continues_from === oldId) liveAxis.continues_from = newId;
@@ -194,6 +199,8 @@ export function renameAxisV4(workdirDir: string, oldId: string, newId: string): 
         step.inputs = step.inputs.map(remapLegacy);
         step.outputs = step.outputs.map(remapLegacy);
         step.adhoc_outputs = step.adhoc_outputs.map(remapLegacy);
+        for (const input of step.typed_inputs ?? []) input.step = remapStep(liveAxis.id, input.step);
+        if (step.superseded_by != null) step.superseded_by = remapStep(liveAxis.id, step.superseded_by);
       }
     }
     for (const target of dag.delivery_targets ?? []) {

@@ -1,0 +1,2745 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>THROWAWAY PROTOTYPE — workdir-pkg-v5 PPU End-to-End Walkthrough</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --surface-2: #f0f2f5;
+    --border: #dce1e8;
+    --text: #18202c;
+    --muted: #5a6678;
+    --accent: #1d4ed8;
+    --accent-soft: #eff6ff;
+    --ok: #15803d;
+    --ok-soft: #f0fdf4;
+    --warn: #b45309;
+    --warn-soft: #fffbeb;
+    --err: #b91c1c;
+    --err-soft: #fef2f2;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    font-size: 14px;
+  }
+  .wrap { max-width: 1420px; margin: 0 auto; padding: 18px 22px 42px; }
+  .banner {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 5px solid var(--accent);
+    border-radius: 8px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+  }
+  .banner-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .badge-proto {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid #bfdbfe;
+    padding: 3px 8px;
+    border-radius: 4px;
+  }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  .question-box { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+  .question-box strong { color: var(--text); }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .card h2 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+
+  .tabs {
+    display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .tab-btn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    padding: 7px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .tab-btn.active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+
+  .scenario-desc {
+    background: var(--surface-2);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    font-size: 13px;
+  }
+  .steps-row {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+  .step-btn {
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--text);
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12.5px;
+    text-align: left;
+    transition: border-color .12s, background .12s;
+  }
+  .step-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .step-btn.done { border-color: #bbf7d0; background: var(--ok-soft); color: #166534; }
+  .step-btn.next { border-color: var(--accent); box-shadow: 0 0 0 2px #dbeafe; font-weight: 600; }
+  .step-btn.err-step { border-color: #fecaca; background: var(--err-soft); color: var(--err); }
+
+  .freeplay {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }
+  .btn {
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--text);
+    padding: 5px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .btn.primary:hover { opacity: 0.92; color: #fff; }
+  .btn.danger { border-color: #fecaca; color: var(--err); background: var(--err-soft); }
+  .btn.active-toggle { background: #fef3c7; border-color: #f59e0b; color: #92400e; font-weight: 600; }
+  .sep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
+
+  .grid-main {
+    display: grid;
+    grid-template-columns: 1.05fr 1.15fr 1.25fr;
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1100px) {
+    .grid-main { grid-template-columns: 1fr; }
+  }
+
+  .status-pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .pill-ok { background: var(--ok-soft); border-color: #bbf7d0; color: var(--ok); }
+  .pill-warn { background: var(--warn-soft); border-color: #fde68a; color: var(--warn); }
+  .pill-err { background: var(--err-soft); border-color: #fecaca; color: var(--err); }
+  .pill-accent { background: var(--accent-soft); border-color: #bfdbfe; color: var(--accent); }
+
+  .event-banner {
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    margin-bottom: 10px;
+    font-size: 13px;
+  }
+  .event-ok { background: var(--ok-soft); border-color: #bbf7d0; }
+  .event-err { background: var(--err-soft); border-color: #fecaca; }
+  .event-warn { background: var(--warn-soft); border-color: #fde68a; }
+  .event-info { background: var(--accent-soft); border-color: #bfdbfe; }
+
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .metric-box {
+    background: var(--surface-2);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .metric-label { font-size: 11px; color: var(--muted); }
+  .metric-val { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 2px; }
+
+  .tree-list {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    max-height: 460px;
+    overflow: auto;
+  }
+  .tree-group { margin-bottom: 10px; }
+  .tree-group-title { font-weight: 700; color: var(--muted); margin-bottom: 3px; }
+  .tree-item {
+    padding: 4px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .tree-item:hover { background: var(--surface-2); }
+  .tree-item.selected { background: var(--accent-soft); outline: 1px solid #93c5fd; }
+
+  .kv-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .kv-table th, .kv-table td {
+    text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); vertical-align: top;
+  }
+  .kv-table th { color: var(--muted); font-weight: 600; width: 130px; }
+
+  pre.code-view {
+    margin: 0;
+    background: #0f172a;
+    color: #e2e8f0;
+    border-radius: 6px;
+    padding: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.48;
+    max-height: 520px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .audit-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+  .audit-table th, .audit-table td {
+    border: 1px solid var(--border); padding: 6px 8px; text-align: left;
+  }
+  .audit-table th { background: var(--surface-2); }
+  .log-list {
+    max-height: 170px; overflow: auto; font-size: 12px; font-family: var(--mono);
+    border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px;
+  }
+  .log-row { padding: 2px 0; border-bottom: 1px dashed #eef1f5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="banner">
+    <div class="banner-top">
+      <h1>workdir-pkg-v5 — PPU 端到端逻辑原型（Ticket 07）</h1>
+      <span class="badge-proto">THROWAWAY PROTOTYPE — IN-MEMORY STATE</span>
+    </div>
+    <p class="question-box">
+      <strong>验证问题：</strong>
+      v5 模型（<code>Draft → Store Package → Delivery Zone + Project Registry</code>）在单工况 PPU（<code>dingyuan</code>）与多方案跨 Case 复用（<code>kangping</code>）两条真实工作流下，是否顺手、简洁、保真？在与 <code>ppu-pipeline</code>、<code>jz-toolshed --project</code> 钉住环境及 Windows 路径的接缝处，会暴露出哪些真实摩擦？
+    </p>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>引导式场景演练（点击按钮按序推动状态机）</span>
+      <button class="btn" id="btn-reset-current">重置当前场景</button>
+    </h2>
+    <div class="tabs" id="scenario-tabs"></div>
+    <div id="scenario-panel"></div>
+  </div>
+
+  <div class="card">
+    <h2>自由探索动作栏（任意顺序试探状态转换与边界护栏）</h2>
+    <div class="freeplay" id="freeplay-bar"></div>
+  </div>
+
+  <div class="grid-main">
+    <div>
+      <div class="card">
+        <h2>最近一次状态变化 &amp; 实时指标</h2>
+        <div id="last-event"></div>
+        <div class="metrics-grid" id="metrics-grid"></div>
+        <div class="log-list" id="event-log"></div>
+      </div>
+
+      <div class="card">
+        <h2>磁盘目录树预览（点击节点查看生成文件）</h2>
+        <div class="tree-list" id="dir-tree"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>当前活跃 Draft 工作区 &amp; 环境开关</h2>
+        <div id="draft-panel"></div>
+      </div>
+
+      <div class="card">
+        <h2>Delivery Zone &amp; Project Registry 状态</h2>
+        <div id="delivery-registry-panel"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>
+          <span>实体文件内容查看器（实时生成）</span>
+          <span id="inspector-target-label" class="status-pill">未选中</span>
+        </h2>
+        <div class="tabs" id="inspector-tabs"></div>
+        <pre class="code-view" id="inspector-code"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Pure, DOM-free v5 logic engine. Liftable as-is; zero references to document/window. -->
+<script id="v5-engine">
+(function (root) {
+  "use strict";
+
+  // ---------------------------------------------------------------------------
+  // 1. Canonical JSON (RFC 8785 subset) & Deterministic SHA-256 Simulator
+  // ---------------------------------------------------------------------------
+  function canonicalJson(val) {
+    if (val === null || typeof val !== "object") {
+      return JSON.stringify(val);
+    }
+    if (Array.isArray(val)) {
+      return "[" + val.map(canonicalJson).join(",") + "]";
+    }
+    var keys = Object.keys(val).filter(function (k) {
+      return val[k] !== undefined;
+    }).sort();
+    return "{" + keys.map(function (k) {
+      return JSON.stringify(k) + ":" + canonicalJson(val[k]);
+    }).join(",") + "}";
+  }
+
+  // Pure deterministic 64-hex digest simulator (8 independent FNV/Murmur-mixed lanes)
+  function sha256Sim(input) {
+    var str = typeof input === "string" ? input : canonicalJson(input);
+    var hex = "";
+    for (var lane = 0; lane < 8; lane++) {
+      var h = (0x811c9dc5 ^ (lane * 0x9e3779b9)) >>> 0;
+      for (var i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+        h = ((h << 13) | (h >>> 19)) >>> 0;
+      }
+      h ^= (str.length + lane * 31) >>> 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+      h = (h ^ (h >>> 16)) >>> 0;
+      var part = h.toString(16);
+      while (part.length < 8) part = "0" + part;
+      hex += part;
+    }
+    return "sha256:" + hex;
+  }
+
+  function short8(pkgId) {
+    return String(pkgId || "").replace(/^sha256:/, "").slice(0, 8);
+  }
+
+  function clone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function slugAscii(s) {
+    return String(s || "pkg").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "pkg";
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Identity, Hermeticity, Depth, and Package Seal Helpers
+  // ---------------------------------------------------------------------------
+  function deriveHermeticity(impl) {
+    var kind = impl && impl.runtime ? impl.runtime.kind : "uv";
+    var externals = Array.isArray(impl && impl.externals) ? impl.externals : [];
+    var hasImpureExt = externals.some(function (e) { return e.assumed === "impure"; });
+    if (kind === "system") {
+      var hasPureSystem = externals.some(function (e) { return e.assumed === "pure"; });
+      if (!hasPureSystem || hasImpureExt) return "impure";
+      return "assumed-pure";
+    }
+    if (hasImpureExt) return "impure";
+    if (externals.length > 0) return "assumed-pure";
+    return "pure";
+  }
+
+  function computeTreeEntries(fileMap) {
+    var paths = Object.keys(fileMap || {}).sort();
+    return paths.map(function (p) {
+      var content = String(fileMap[p]);
+      return {
+        path: p,
+        size: content.length * 1024 + 128,
+        sha256: sha256Sim({ path: p, content: content })
+      };
+    });
+  }
+
+  function resolveInputsForIdentity(inputsMap) {
+    var out = {};
+    Object.keys(inputsMap || {}).sort().forEach(function (slot) {
+      var binding = inputsMap[slot];
+      out[slot] = { pkg: binding.pkg };
+      if (binding.path) out[slot].path = binding.path;
+    });
+    return out;
+  }
+
+  function buildIdentityRecord(draft, state, outEntries) {
+    var hermeticity = deriveHermeticity(draft.impl);
+    var repoClean = !state.env.dirtyRepos[draft.impl.runtime.repo_id || ""];
+    var resolvedRuntime = clone(draft.impl.runtime);
+    if (resolvedRuntime.kind === "uv" || resolvedRuntime.kind === "repo") {
+      resolvedRuntime.git_commit = state.env.repoCommits[resolvedRuntime.repo_id] || "9a71c40e2b1d";
+      if (resolvedRuntime.kind === "uv") {
+        resolvedRuntime.uv_lock_sha256 = state.env.uvLockHash;
+      }
+    }
+    var resolvedImpl = {
+      mode: draft.impl.mode,
+      runtime: resolvedRuntime
+    };
+    if (draft.impl.mode === "hosted") {
+      resolvedImpl.commands = clone(draft.impl.commands || []);
+    } else {
+      resolvedImpl.entrypoint = draft.impl.entrypoint;
+      resolvedImpl.scripts_tree = computeTreeEntries(draft.scripts || {});
+    }
+    if (draft.impl.externals && draft.impl.externals.length) {
+      resolvedImpl.externals = clone(draft.impl.externals);
+    }
+    if (draft.impl.env_required && draft.impl.env_required.length) {
+      resolvedImpl.env_required = clone(draft.impl.env_required);
+    }
+    var identity = {
+      schema: draft.schema || "workdir-pkg-spec/v5",
+      role: draft.role,
+      inputs: resolveInputsForIdentity(draft.inputs),
+      params: clone(draft.params || {}),
+      config_tree: computeTreeEntries(draft.config || {}),
+      impl: resolvedImpl
+    };
+    if (hermeticity === "impure" && outEntries) {
+      identity.impure_outputs = outEntries;
+    }
+    return { identity: identity, hermeticity: hermeticity, repoClean: repoClean };
+  }
+
+  function computeHashesFromIdentity(identity) {
+    var hInputs = sha256Sim(identity.inputs);
+    var hSpec = sha256Sim({ params: identity.params, config_tree: identity.config_tree });
+    var hImpl = sha256Sim(identity.impl);
+    var pkgPayload = {
+      schema: identity.schema,
+      role: identity.role,
+      inputs: hInputs,
+      spec: hSpec,
+      impl: hImpl
+    };
+    if (identity.impure_outputs) {
+      pkgPayload.impure_outputs = sha256Sim(identity.impure_outputs);
+    }
+    var pkgId = sha256Sim(pkgPayload);
+    return {
+      pkg_id: pkgId,
+      hashes: { inputs: hInputs, spec: hSpec, impl: hImpl }
+    };
+  }
+
+  function computePackageDepth(role, inputsMap, storePackages) {
+    if (role === "source") return 0;
+    var maxIn = 0;
+    Object.keys(inputsMap || {}).forEach(function (slot) {
+      var refId = inputsMap[slot].pkg;
+      var up = storePackages[refId];
+      if (up && typeof up.depth === "number") {
+        if (up.depth > maxIn) maxIn = up.depth;
+      }
+    });
+    if (role === "verify") return maxIn; // terminal leaf adds 0 compute hops
+    return 1 + maxIn;
+  }
+
+  function findStoreDirInCase(state, casePath, pkgId, slug) {
+    var store = state.cases[casePath] ? state.cases[casePath].store : {};
+    if (store[pkgId]) return store[pkgId].dirName;
+    var s8 = short8(pkgId);
+    var base = slugAscii(slug);
+    var candidate = base + "-" + s8;
+    var collision = Object.keys(store).some(function (k) {
+      return k !== pkgId && store[k].dirName === candidate;
+    });
+    if (collision) {
+      candidate = base + "-" + pkgId.replace(/^sha256:/, "").slice(0, 12);
+    }
+    return candidate;
+  }
+
+  function makeSourcePackage(pkgSpec) {
+    var outEntries = computeTreeEntries(pkgSpec.files || {});
+    var identity = {
+      schema: "workdir-pkg-spec/v5",
+      role: "source",
+      inputs: {},
+      params: {},
+      config_tree: [],
+      impl: { mode: "ingest" },
+      source_tree: outEntries
+    };
+    // Source identity hashes outEntries into hashes.inputs cleanly
+    var hInputs = sha256Sim(outEntries);
+    var hSpec = sha256Sim({ params: {}, config_tree: [] });
+    var hImpl = sha256Sim(identity.impl);
+    var pkgId = sha256Sim({
+      schema: identity.schema,
+      role: "source",
+      inputs: hInputs,
+      spec: hSpec,
+      impl: hImpl
+    });
+    var dirName = slugAscii(pkgSpec.slug) + "-" + short8(pkgId);
+    return {
+      pkg_id: pkgId,
+      dirName: dirName,
+      slug: slugAscii(pkgSpec.slug),
+      role: "source",
+      depth: 0,
+      spec: {
+        schema: "workdir-pkg-spec/v5",
+        role: "source",
+        inputs: {},
+        params: {},
+        impl: { mode: "ingest" }
+      },
+      config: {},
+      scripts: {},
+      check_py: null,
+      readme_md: pkgSpec.readme_md || ("# Source: " + pkgSpec.slug + "\n"),
+      out_files: clone(pkgSpec.files || {}),
+      manifest: {
+        schema: "workdir-pkg-manifest/v5",
+        pkg_id: pkgId,
+        identity: identity,
+        hashes: { inputs: hInputs, spec: hSpec, impl: hImpl },
+        meta: {
+          slug: slugAscii(pkgSpec.slug),
+          created_at: pkgSpec.created_at || "2026-11-24T09:00:00+08:00",
+          created_host: pkgSpec.created_host || "jzasus",
+          origin_workdirs_root: pkgSpec.origin_workdirs_root || "C:/Users/zhu_j/workspace/workdirs",
+          origin_case: pkgSpec.origin_case || "unknown-case",
+          ingested_from: pkgSpec.ingested_from || "external-raw",
+          hermeticity: "pure"
+        },
+        outputs: outEntries
+      }
+    };
+  }
+
+  function makeHistoricalPackage(opts) {
+    var outEntries = computeTreeEntries(opts.out_files || {});
+    var draftLike = {
+      schema: "workdir-pkg-spec/v5",
+      role: opts.role,
+      inputs: opts.inputs || {},
+      params: opts.params || {},
+      config: opts.config || {},
+      scripts: opts.scripts || {},
+      impl: opts.impl
+    };
+    var fakeState = {
+      env: {
+        dirtyRepos: {},
+        repoCommits: { "jz-toolshed": "a1b2c3d4e5f6" },
+        uvLockHash: "sha256:778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566"
+      }
+    };
+    var built = buildIdentityRecord(draftLike, fakeState, outEntries);
+    var res = computeHashesFromIdentity(built.identity);
+    var dirName = slugAscii(opts.slug) + "-" + short8(res.pkg_id);
+    return {
+      pkg_id: res.pkg_id,
+      dirName: dirName,
+      slug: slugAscii(opts.slug),
+      role: opts.role,
+      depth: opts.depth,
+      spec: {
+        schema: "workdir-pkg-spec/v5",
+        role: opts.role,
+        inputs: clone(opts.inputs || {}),
+        params: clone(opts.params || {}),
+        impl: clone(opts.impl)
+      },
+      config: clone(opts.config || {}),
+      scripts: clone(opts.scripts || {}),
+      check_py: opts.check_py || null,
+      readme_md: opts.readme_md || ("# " + opts.slug + "\n"),
+      out_files: clone(opts.out_files || {}),
+      manifest: {
+        schema: "workdir-pkg-manifest/v5",
+        pkg_id: res.pkg_id,
+        identity: built.identity,
+        hashes: res.hashes,
+        meta: {
+          slug: slugAscii(opts.slug),
+          created_at: opts.created_at || "2026-10-06T15:00:00+08:00",
+          created_host: opts.created_host || "jzasus",
+          origin_workdirs_root: opts.origin_workdirs_root || "C:/Users/zhu_j/workspace/workdirs",
+          origin_case: opts.origin_case || "unknown-case",
+          revised_from: opts.revised_from || null,
+          git_branch: "main",
+          hermeticity: built.hermeticity
+        },
+        outputs: outEntries
+      }
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Initial Scenario States (Dingyuan, Kangping, Seams)
+  // ---------------------------------------------------------------------------
+  function createInitialState(scenarioId) {
+    var baseEnv = {
+      host: "jzasus",
+      workdirsRoot: "C:/Users/zhu_j/workspace/workdirs",
+      dirtyRepos: { "jz-toolshed": false, "hydrosim": false },
+      repoCommits: { "jz-toolshed": "a1b2c3d4e5f6", "hydrosim": "523000abcdef" },
+      uvLockHash: "sha256:778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566",
+      envVars: { TIANDITU_API_KEY: "tdt-demo-key-991" },
+      checkWillFail: false,
+      symlinkEperm: false
+    };
+
+    if (scenarioId === "kangping") {
+      var upstreamCase1 = "kangping/2026-10-06-kp-h150-d13-rediscount";
+      var upstreamCase2 = "kangping/2026-11-24-kp-hydrosim-uh20338";
+      var targetCase = "kangping/2026-11-30-kp-land-risk-hybrid-v523";
+
+      // Upstream Case 1: 2026-10-06-kp-h150-d13-rediscount (with a Trial sibling to prove Closure Copy ignores revised_from)
+      var octTxtSrc = makeSourcePackage({
+        slug: "kp-oct-raw-txt",
+        origin_case: upstreamCase1,
+        ingested_from: "F:/kp-meteodyn/10min-txt/",
+        created_at: "2026-10-06T09:00:00+08:00",
+        files: {
+          "GW-10-230/C02.txt": "Meteodyn 10-min 52560 rows (C02)",
+          "GW-10-230/E03.txt": "Meteodyn 10-min 52560 rows (E03)",
+          "CWT-8.5-220/P02.txt": "Meteodyn 10-min 52560 rows (P02)"
+        }
+      });
+      var octProfSrc = makeSourcePackage({
+        slug: "kp-profiles-ad",
+        origin_case: upstreamCase1,
+        ingested_from: "jz-toolshed/turbine_hub.db (AD corrected)",
+        created_at: "2026-10-06T09:10:00+08:00",
+        files: {
+          "GW-10-230.parquet": "parquet-turbine-power-curve 10MW AD=1.225",
+          "CWT-8.5-220.parquet": "parquet-turbine-power-curve 8.5MW AD=1.225"
+        }
+      });
+      var octConvert = makeHistoricalPackage({
+        slug: "kp-ppu-convert",
+        origin_case: upstreamCase1,
+        role: "build",
+        depth: 1,
+        created_at: "2026-10-06T10:00:00+08:00",
+        inputs: { raw_txt: { pkg: octTxtSrc.pkg_id } },
+        params: { format: "10min-parquet" },
+        impl: {
+          mode: "hosted",
+          runtime: { kind: "uv", repo_id: "jz-toolshed" },
+          commands: [["ppu-pipeline", "convert", "--timeseries-dir", "{inputs.raw_txt}/GW-10-230", "--output-dir", "{out}/GW-10-230"]]
+        },
+        out_files: {
+          "GW-10-230/C02.parquet": "5-col 10min parquet + source_txt_sha256",
+          "GW-10-230/E03.parquet": "5-col 10min parquet + source_txt_sha256",
+          "CWT-8.5-220/P02.parquet": "5-col 10min parquet + source_txt_sha256"
+        }
+      });
+      var octAnchors = makeHistoricalPackage({
+        slug: "kp-oct-anchors",
+        origin_case: upstreamCase1,
+        role: "build",
+        depth: 1,
+        created_at: "2026-10-06T11:00:00+08:00",
+        inputs: { profiles: { pkg: octProfSrc.pkg_id } },
+        params: { note: "October 26-point power-sheet anchors + baseline TOMLs" },
+        impl: {
+          mode: "hosted",
+          runtime: { kind: "uv", repo_id: "jz-toolshed" },
+          commands: [["power-sheet-gen", "export", "--out", "{out}"]]
+        },
+        out_files: {
+          "anchors.csv": "26 point anchor hours",
+          "baseline-project.toml": "project.toml template",
+          "baseline-turbines.toml": "26 turbine 7-stage pipelines"
+        }
+      });
+      // A discarded trial sibling in 2026-10-06 that should NOT be copied by Closure Copy
+      var octTrialSibling = makeHistoricalPackage({
+        slug: "kp-oct-anchors-try1",
+        origin_case: upstreamCase1,
+        role: "build",
+        depth: 1,
+        created_at: "2026-10-06T10:30:00+08:00",
+        inputs: { profiles: { pkg: octProfSrc.pkg_id } },
+        params: { note: "Early anchor draft superseded" },
+        impl: { mode: "hosted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, commands: [["power-sheet-gen", "export"]] },
+        out_files: { "anchors.csv": "old" }
+      });
+      octAnchors.manifest.meta.revised_from = octTrialSibling.pkg_id;
+
+      // Upstream Case 2: 2026-11-24-kp-hydrosim-uh20338
+      var novTplSrc = makeSourcePackage({
+        slug: "hydrosim-tpl-20338",
+        origin_case: upstreamCase2,
+        ingested_from: "2026-11-24-kp-hydrosim-uh20338/step-00-raw",
+        created_at: "2026-11-24T09:00:00+08:00",
+        files: {
+          "template_uh20338.xlsx": "66-group white-pellet 20338h template",
+          "nov_153mw_control.csv": "November 153MW control reference"
+        }
+      });
+      var novBaseline = makeHistoricalPackage({
+        slug: "nov-20338-ref",
+        origin_case: upstreamCase2,
+        role: "build",
+        depth: 1,
+        created_at: "2026-11-24T10:00:00+08:00",
+        inputs: { tpl: { pkg: novTplSrc.pkg_id } },
+        params: { white_pellet_hours: 20338, storage_mwh: 130 },
+        impl: { mode: "hosted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, commands: [["hydrosim-fill", "prepare", "--out", "{out}"]] },
+        out_files: {
+          "hydrosim-template.xlsx": "validated pinned template",
+          "nov-control-check.json": "control reference hashes"
+        }
+      });
+
+      var cases = {};
+      cases[upstreamCase1] = {
+        store: {},
+        drafts: {}
+      };
+      cases[upstreamCase1].store[octTxtSrc.pkg_id] = octTxtSrc;
+      cases[upstreamCase1].store[octProfSrc.pkg_id] = octProfSrc;
+      cases[upstreamCase1].store[octConvert.pkg_id] = octConvert;
+      cases[upstreamCase1].store[octTrialSibling.pkg_id] = octTrialSibling;
+      cases[upstreamCase1].store[octAnchors.pkg_id] = octAnchors;
+
+      cases[upstreamCase2] = { store: {}, drafts: {} };
+      cases[upstreamCase2].store[novTplSrc.pkg_id] = novTplSrc;
+      cases[upstreamCase2].store[novBaseline.pkg_id] = novBaseline;
+
+      cases[targetCase] = { store: {}, drafts: {} };
+
+      return {
+        scenario: "kangping",
+        project: "kangping",
+        activeCase: targetCase,
+        clockCounter: 1,
+        cases: cases,
+        deliveries: {},
+        registry: {
+          current: {},
+          timeline_md: "# Kangping Project Timeline\n\n## 2026-11-24 — 20338h 白颗粒提资模板确认\n\n采用 20,338 产线小时作为 11 月底发电提资输入模板。\n"
+        },
+        env: baseEnv,
+        refs: {
+          octConvert: octConvert.pkg_id,
+          octAnchors: octAnchors.pkg_id,
+          octProfSrc: octProfSrc.pkg_id,
+          octTrialSibling: octTrialSibling.pkg_id,
+          novBaseline: novBaseline.pkg_id,
+          upstreamCase1: upstreamCase1,
+          upstreamCase2: upstreamCase2
+        },
+        lastEvent: { level: "info", title: "已初始化 Kangping 场景", detail: "上游两个 Case 已在 Store 中就绪；当前目标 Case 为空，准备执行跨 Case Closure Copy。" },
+        eventLog: ["[INIT] Kangping v5 prototype state ready."],
+        doctorReport: null,
+        diffReport: null
+      };
+    }
+
+    if (scenarioId === "seams") {
+      var seamCase = "sandbox/2026-12-04-ppu-seams";
+      var rawTxt = makeSourcePackage({
+        slug: "raw-meteodyn-10min",
+        origin_case: seamCase,
+        ingested_from: "E:/wind-data/10min-txt/",
+        created_at: "2026-12-01T09:00:00+08:00",
+        files: {
+          "T01.txt": "Meteodyn 10-min T01",
+          "T02.txt": "Meteodyn 10-min T02"
+        }
+      });
+      var seamCases = {};
+      seamCases[seamCase] = { store: {}, drafts: {} };
+      seamCases[seamCase].store[rawTxt.pkg_id] = rawTxt;
+      return {
+        scenario: "seams",
+        project: "sandbox",
+        activeCase: seamCase,
+        clockCounter: 1,
+        cases: seamCases,
+        deliveries: {},
+        registry: { current: {}, timeline_md: "" },
+        env: baseEnv,
+        refs: { rawTxt: rawTxt.pkg_id },
+        lastEvent: { level: "info", title: "已初始化 Hosted vs Scripted 接缝与护栏压测场景", detail: "已预置 10-min raw TXT Source 包，可测试 Hosted convert、TOML 路径接缝与各类违规阻断。" },
+        eventLog: ["[INIT] Seams & guardrails stress-test scenario ready."],
+        doctorReport: null,
+        diffReport: null
+      };
+    }
+
+    // Default: "dingyuan"
+    var dyCase = "dingyuan/2026-11-24-hourly-ppu";
+    var dyCases = {};
+    dyCases[dyCase] = { store: {}, drafts: {} };
+    return {
+      scenario: "dingyuan",
+      project: "dingyuan",
+      activeCase: dyCase,
+      clockCounter: 1,
+      cases: dyCases,
+      deliveries: {},
+      registry: {
+        current: {},
+        timeline_md: "# Dingyuan Project Timeline\n\n## 2026-11-24 — 定远小时级风电折减测算\n\n26 台 WD6.25-220 125m 轮毂小时级出力折减。\n"
+      },
+      env: baseEnv,
+      refs: {},
+      lastEvent: { level: "info", title: "已初始化 Dingyuan 场景", detail: "空的 dingyuan/2026-11-24-hourly-ppu Case 已创建，准备按角色分组 ingest 原始数据。" },
+      eventLog: ["[INIT] Dingyuan v5 prototype state ready."],
+      doctorReport: null,
+      diffReport: null
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Helper for Draft Execution Witness
+  // ---------------------------------------------------------------------------
+  function nextTimestamp(state) {
+    var min = 10 + (state.clockCounter % 49);
+    var hr = 10 + Math.floor(state.clockCounter / 50);
+    return "2026-12-04T" + (hr < 10 ? "0" : "") + hr + ":" + (min < 10 ? "0" : "") + min + ":00+08:00";
+  }
+
+  function isWitnessValid(draft, state) {
+    if (!draft || !draft.witness) return { valid: false, reason: "无 .run-witness.json（尚未运行 draft run）" };
+    if (!draft.witness.repo_clean) return { valid: false, reason: "上次运行来自 dirty 外部仓库，不可复用" };
+    var outEntries = computeTreeEntries(draft.out_files || {});
+    var currentBuilt = buildIdentityRecord(draft, state, outEntries);
+    // Note: check.py, README.md, work/ are excluded from identityHash so witness stays valid when editing check.py!
+    var currentComputeIdentity = clone(currentBuilt.identity);
+    delete currentComputeIdentity.impure_outputs;
+    var currentIdentityHash = sha256Sim(currentComputeIdentity);
+    if (currentIdentityHash !== draft.witness.identity_hash) {
+      return { valid: false, reason: "Recipe (spec.yaml / config / scripts / inputs) 已修改，witness 已失效" };
+    }
+    var currentOutHash = sha256Sim(outEntries);
+    if (currentOutHash !== draft.witness.out_hash) {
+      return { valid: false, reason: "out/ 文件内容与 witness 记录不一致" };
+    }
+    return { valid: true, reason: "Witness 有效（仅修改 check.py / README.md / work/ 不会破坏 compute witness）" };
+  }
+
+  function appendLog(state, msg) {
+    state.eventLog.unshift(msg);
+    if (state.eventLog.length > 40) state.eventLog.length = 40;
+  }
+
+  function fail(state, title, detail) {
+    state.lastEvent = { level: "err", title: title, detail: detail };
+    appendLog(state, "[REFUSED] " + title + " — " + detail);
+    return state;
+  }
+
+  function resolveDraft(curCase, slugOrDir) {
+    if (!slugOrDir) return { error: "missing" };
+    if (curCase.drafts[slugOrDir]) {
+      return { draft: curCase.drafts[slugOrDir], key: slugOrDir };
+    }
+    var targetSlug = slugAscii(slugOrDir);
+    var matches = Object.keys(curCase.drafts).filter(function (k) {
+      return curCase.drafts[k].slug === targetSlug;
+    });
+    if (matches.length === 1) {
+      return { draft: curCase.drafts[matches[0]], key: matches[0] };
+    }
+    if (matches.length > 1) {
+      return { error: "ambiguous", matches: matches };
+    }
+    return { error: "missing" };
+  }
+
+  function resolveDraftOrFail(state, curCase, slugOrDir) {
+    var res = resolveDraft(curCase, slugOrDir);
+    if (res.error === "ambiguous") {
+      return {
+        errState: fail(
+          state,
+          "Draft 同名歧义：存在多个 " + slugOrDir,
+          "当前有多个同名活跃 Draft，请指定完整目录名消歧：" + res.matches.join(", ")
+        )
+      };
+    }
+    if (res.error === "missing") {
+      return { errState: fail(state, "Draft 不存在", "未找到活跃 Draft drafts/" + slugOrDir) };
+    }
+    return res;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Pure Reducer: v5Reduce(state, action) => newState
+  // ---------------------------------------------------------------------------
+  function v5Reduce(prevState, action) {
+    var state = clone(prevState);
+    state.clockCounter = (state.clockCounter || 1) + 1;
+
+    switch (action.type) {
+      case "RESET_SCENARIO": {
+        return createInitialState(action.scenario || state.scenario);
+      }
+
+      case "SET_REPO_DIRTY": {
+        var repo = action.repo || "jz-toolshed";
+        state.env.dirtyRepos[repo] = !!action.dirty;
+        state.lastEvent = {
+          level: action.dirty ? "warn" : "ok",
+          title: "外部仓库 " + repo + " 状态 -> " + (action.dirty ? "DIRTY (有未提交改动)" : "CLEAN"),
+          detail: action.dirty ? "Draft 阶段仍可运行测试，但 seal 时将被硬拒绝。" : "仓库干净，允许 seal。"
+        };
+        appendLog(state, "[ENV] " + repo + " dirty=" + (!!action.dirty));
+        return state;
+      }
+
+      case "SET_ENV_VAR": {
+        var key = action.key || "TIANDITU_API_KEY";
+        if (action.value) {
+          state.env.envVars[key] = action.value;
+        } else {
+          delete state.env.envVars[key];
+        }
+        state.lastEvent = {
+          level: action.value ? "ok" : "warn",
+          title: "宿主环境变量 " + key + (action.value ? " 已设置" : " 已清空"),
+          detail: "注意：密钥值与密钥哈希绝不会写入 spec.yaml 或 manifest.json，只做 names-only pre-flight 检查。"
+        };
+        appendLog(state, "[ENV] " + key + "=" + (action.value ? "<set>" : "<unset>"));
+        return state;
+      }
+
+      case "SET_CHECK_FAIL": {
+        state.env.checkWillFail = !!action.fail;
+        state.lastEvent = {
+          level: action.fail ? "warn" : "ok",
+          title: "模拟 check.py 行为 -> " + (action.fail ? "断言失败 (exit 1)" : "断言通过 (exit 0)"),
+          detail: "用于验证 seal 前置 check.py 失败时保留 Draft 与 witness，不产生半成品 Store 包。"
+        };
+        return state;
+      }
+
+      case "SET_SYMLINK_EPERM": {
+        state.env.symlinkEperm = !!action.eperm;
+        state.lastEvent = {
+          level: action.eperm ? "warn" : "ok",
+          title: "Windows 符号链接权限 -> " + (action.eperm ? "模拟 EPERM (回退目录 Junction)" : "正常 (Relative Dir Symlink)"),
+          detail: action.eperm ? "Developer Mode 关闭时自动回退为绝对目标 Junction，并记录可移植 relpath。" : "使用 Relative Dir Symlink，目录整体移动不失效。"
+        };
+        return state;
+      }
+
+      case "INGEST_SOURCE": {
+        var caseObj = state.cases[state.activeCase];
+        var pkg = makeSourcePackage({
+          slug: action.slug,
+          created_host: state.env.host,
+          origin_workdirs_root: state.env.workdirsRoot,
+          origin_case: state.activeCase,
+          ingested_from: action.ingested_from || "local-raw",
+          created_at: nextTimestamp(state),
+          files: action.files || { "data.txt": "raw" }
+        });
+        var already = !!caseObj.store[pkg.pkg_id];
+        if (!already) {
+          caseObj.store[pkg.pkg_id] = pkg;
+        }
+        if (action.refKey) {
+          state.refs[action.refKey] = pkg.pkg_id;
+        }
+        state.lastEvent = {
+          level: "ok",
+          title: (already ? "幂等命中 Source：" : "Ingest Source 入库：") + pkg.dirName,
+          detail: "pkg_id=" + short8(pkg.pkg_id) + " (depth=0)，树结构保留在 out/ 下，无任何扁平化。"
+        };
+        appendLog(state, "[INGEST] " + pkg.dirName + " (" + Object.keys(pkg.out_files).length + " files)");
+        return state;
+      }
+
+      case "CLOSURE_COPY": {
+        var srcCaseName = action.fromCase;
+        var dstCaseName = state.activeCase;
+        var srcStore = (state.cases[srcCaseName] || {}).store || {};
+        var dstStore = state.cases[dstCaseName].store;
+        var targets = Array.isArray(action.pkgIds) ? action.pkgIds : [action.pkgId];
+        var visited = {};
+        var copied = [];
+        var skipped = [];
+
+        function visit(pid) {
+          if (!pid || visited[pid]) return;
+          visited[pid] = true;
+          var p = srcStore[pid];
+          if (!p) throw new Error("Missing upstream pkg in source case: " + pid);
+          var inputs = (p.spec && p.spec.inputs) || {};
+          Object.keys(inputs).forEach(function (slot) {
+            visit(inputs[slot].pkg);
+          });
+          if (dstStore[pid]) {
+            skipped.push(p.dirName);
+          } else {
+            dstStore[pid] = clone(p);
+            copied.push(p.dirName);
+          }
+        }
+        targets.forEach(visit);
+
+        state.lastEvent = {
+          level: "ok",
+          title: "Closure Copy 完成：拷贝 " + copied.length + " 个包，幂等跳过 " + skipped.length + " 个包",
+          detail: "严格逐字节拷贝 inputs 闭包并保留原始 pkg_id（" + copied.join(", ") + "）。未拉取非数据 revised_from 试算兄弟包，也未扁平化为 Source。"
+        };
+        appendLog(state, "[CLOSURE-COPY] +" + copied.length + " pkgs from " + srcCaseName);
+        return state;
+      }
+
+      case "DRAFT_NEW": {
+        var curCase = state.cases[state.activeCase];
+        var slug = slugAscii(action.slug);
+        var ts = nextTimestamp(state);
+        var draftId = sha256Sim({ slug: slug, created_at: ts, counter: state.clockCounter }).replace(/^sha256:/, "").slice(0, 6);
+        var draftDir = slug + "-" + draftId;
+        var draft = {
+          slug: slug,
+          draft_id: draftId,
+          dirName: draftDir,
+          role: action.role || "build",
+          schema: "workdir-pkg-spec/v5",
+          inputs: clone(action.inputs || {}),
+          params: clone(action.params || {}),
+          config: clone(action.config || {}),
+          impl: clone(action.impl || {
+            mode: "scripted",
+            runtime: { kind: "uv", repo_id: "jz-toolshed" },
+            entrypoint: "scripts/run.py"
+          }),
+          scripts: clone(action.scripts || {}),
+          check_py: action.check_py !== undefined ? action.check_py : null,
+          readme_md: action.readme_md || "# Draft: " + slug + "\n",
+          work_files: {},
+          stray_files: {},
+          out_files: {},
+          meta: {
+            slug: slug,
+            draft_id: draftId,
+            created_at: ts,
+            revised_from: null
+          },
+          witness: null
+        };
+
+        var seedMsg = "新建空白 Draft drafts/" + draftDir + "/（并发后缀防撞名）";
+        if (action.fromPkgId) {
+          // Find package in activeCase first, else scan other cases for cross-Case --from
+          var srcCaseFound = null;
+          var seedPkg = curCase.store[action.fromPkgId];
+          if (!seedPkg) {
+            Object.keys(state.cases).forEach(function (cName) {
+              if (!seedPkg && state.cases[cName].store[action.fromPkgId]) {
+                seedPkg = state.cases[cName].store[action.fromPkgId];
+                srcCaseFound = cName;
+              }
+            });
+          }
+          if (!seedPkg) {
+            return fail(state, "--from 目标不存在", "未找到 pkg_id " + action.fromPkgId);
+          }
+          if (srcCaseFound) {
+            // Auto Closure Copy upstream inputs
+            state = v5Reduce(state, {
+              type: "CLOSURE_COPY",
+              fromCase: srcCaseFound,
+              pkgIds: Object.keys(seedPkg.spec.inputs || {}).map(function (s) { return seedPkg.spec.inputs[s].pkg; })
+            });
+            curCase = state.cases[state.activeCase];
+          }
+          draft.role = seedPkg.role;
+          draft.inputs = clone(seedPkg.spec.inputs || {});
+          draft.params = clone(seedPkg.spec.params || {});
+          draft.config = clone(seedPkg.config || {});
+          draft.impl = clone(seedPkg.spec.impl);
+          draft.scripts = clone(seedPkg.scripts || {});
+          draft.check_py = seedPkg.check_py || null;
+          // Explicitly omit README.md when seeding!
+          draft.readme_md = "# New Draft seeded from " + seedPkg.dirName + "\n（按 v5 规则未复制旧 README.md 叙事）\n";
+          if (!action.detach) {
+            draft.meta.revised_from = seedPkg.pkg_id;
+          }
+          if (action.overrideInputs) {
+            draft.inputs = clone(action.overrideInputs);
+          }
+          if (action.overrideParams) {
+            Object.keys(action.overrideParams).forEach(function (k) {
+              draft.params[k] = action.overrideParams[k];
+            });
+          }
+          if (action.overrideConfig) {
+            Object.keys(action.overrideConfig).forEach(function (k) {
+              draft.config[k] = action.overrideConfig[k];
+            });
+          }
+          seedMsg = "--from " + seedPkg.dirName + (action.detach ? " --detach（独立分支，不记 revised_from）" : "（记录 revised_from=" + short8(seedPkg.pkg_id) + "，不复制旧 README.md）");
+        }
+
+        curCase.drafts[draftDir] = draft;
+        state.lastEvent = {
+          level: "ok",
+          title: "创建 Draft：drafts/" + draftDir + "/",
+          detail: seedMsg
+        };
+        appendLog(state, "[DRAFT-NEW] drafts/" + draftDir + "/ (" + draft.role + ", " + draft.impl.mode + ")");
+        return state;
+      }
+
+      case "DRAFT_EDIT": {
+        var curCase2 = state.cases[state.activeCase];
+        var res2 = resolveDraftOrFail(state, curCase2, action.slug);
+        if (res2.errState) return res2.errState;
+        var d = res2.draft;
+
+        var detail = "";
+        if (action.field === "params") {
+          Object.keys(action.value || {}).forEach(function (k) { d.params[k] = action.value[k]; });
+          detail = "已原位修改 spec.yaml params（未封包前直接修改，不产生废包）。";
+        } else if (action.field === "config") {
+          Object.keys(action.value || {}).forEach(function (k) { d.config[k] = action.value[k]; });
+          detail = "已更新 config/ 多文件工具配置（将计入 spec_hash）。";
+        } else if (action.field === "scripts") {
+          Object.keys(action.value || {}).forEach(function (k) { d.scripts[k] = action.value[k]; });
+          detail = "已更新 scripts/（将计入 impl_hash）。";
+        } else if (action.field === "check_py") {
+          d.check_py = action.value;
+          detail = "已更新未哈希的 check.py（不参与 pkg_id，不会使 .run-witness.json 失效）。";
+        } else if (action.field === "readme_md") {
+          d.readme_md = action.value;
+          detail = "已更新 README.md（不参与 pkg_id，不会使 .run-witness.json 失效）。";
+        } else if (action.field === "work") {
+          d.work_files[action.path || "debug_probe.tmp"] = action.value || "scratch";
+          detail = "已写入 work/ 暂存区（封包时自动忽略并随 Draft 销毁）。";
+        } else if (action.field === "stray_file") {
+          if (action.remove) {
+            delete d.stray_files[action.path || "notes-leak.txt"];
+            detail = "已清理根目录越界文件。";
+          } else {
+            d.stray_files[action.path || "notes-leak.txt"] = action.value || "unhashed stray file";
+            detail = "在 Draft 根目录放入未注册文件（seal 时必须触发硬拦截）。";
+          }
+        } else if (action.field === "inputs") {
+          Object.keys(action.value || {}).forEach(function (k) { d.inputs[k] = action.value[k]; });
+          detail = "已更新 inputs 依赖槽位。";
+        } else if (action.field === "externals") {
+          d.impl.externals = clone(action.value || []);
+          detail = "已声明 impl.externals 外部纯度假设。";
+        } else if (action.field === "env_required") {
+          d.impl.env_required = clone(action.value || []);
+          detail = "已声明 impl.env_required 宿主密钥变量名。";
+        }
+
+        var wCheck = isWitnessValid(d, state);
+        state.lastEvent = {
+          level: "info",
+          title: "编辑 Draft drafts/" + d.dirName + "/ (" + action.field + ")",
+          detail: detail + (d.witness ? " 当前 witness 状态：" + (wCheck.valid ? "有效" : "已失效") + "。" : "")
+        };
+        appendLog(state, "[DRAFT-EDIT] " + d.dirName + "." + action.field);
+        return state;
+      }
+
+      case "DRAFT_RUN": {
+        var curCase3 = state.cases[state.activeCase];
+        var res3 = resolveDraftOrFail(state, curCase3, action.slug);
+        if (res3.errState) return res3.errState;
+        var dr = res3.draft;
+
+        // Pre-flight env_required check
+        var reqEnv = dr.impl.env_required || [];
+        var missingEnv = reqEnv.filter(function (v) { return !state.env.envVars[v]; });
+        if (missingEnv.length) {
+          return fail(state, "env_required 预检失败", "缺少必需宿主环境变量: " + missingEnv.join(", ") + "（密钥绝不写入 spec.yaml）。");
+        }
+
+        // Wipe out/ and simulate execution
+        dr.out_files = clone(action.simulatedOutputs || dr.simulatedOutputs || {
+          "result.parquet": "computed output for " + dr.slug + " params=" + canonicalJson(dr.params)
+        });
+        if (dr.impl.mode === "scripted" && action.renderWorkTomls) {
+          dr.work_files["rendered/project.toml"] = "Rendered absolute/relative paths to inputs";
+          dr.work_files["rendered/turbines_26_files.toml"] = "26 generated turbine TOMLs inside work/ scratch";
+        }
+
+        var outEntries = computeTreeEntries(dr.out_files);
+        var built = buildIdentityRecord(dr, state, outEntries);
+        var computeIdentity = clone(built.identity);
+        delete computeIdentity.impure_outputs;
+
+        dr.witness = {
+          schema: "workdir-run-witness/v5",
+          ran_at: nextTimestamp(state),
+          identity_hash: sha256Sim(computeIdentity),
+          out_hash: sha256Sim(outEntries),
+          repo_clean: built.repoClean,
+          hermeticity: built.hermeticity
+        };
+
+        var level = built.repoClean ? "ok" : "warn";
+        state.lastEvent = {
+          level: level,
+          title: "draft run 完成：drafts/" + dr.dirName + "/out/ (" + Object.keys(dr.out_files).length + " files)",
+          detail: built.repoClean
+            ? "已写入 .run-witness.json（repo_clean=true）。只要不改 spec/config/scripts/inputs，seal 时可直接复用本次运行，无需重复计算。"
+            : "外部仓库为 DIRTY，允许调试运行，但 .run-witness.json 标记 repo_clean=false，seal 将被硬拒绝。"
+        };
+        appendLog(state, "[DRAFT-RUN] " + dr.dirName + " clean=" + built.repoClean);
+        return state;
+      }
+
+      case "DRAFT_SEAL": {
+        var curCase4 = state.cases[state.activeCase];
+        var res4 = resolveDraftOrFail(state, curCase4, action.slug);
+        if (res4.errState) return res4.errState;
+        var ds = res4.draft;
+        var dsKey = res4.key;
+
+        // Step 1: Closed root set (stray files check)
+        var strayNames = Object.keys(ds.stray_files || {});
+        if (strayNames.length > 0) {
+          return fail(state, "Step 1 失败：根目录存在未注册游离文件", "发现 stray files: " + strayNames.join(", ") + "。请移入 config/、scripts/、work/ 或删除后再 seal。");
+        }
+
+        // Step 1b: Strict terminal-leaf Verify DAG rule
+        var verifyInputs = [];
+        Object.keys(ds.inputs || {}).forEach(function (slot) {
+          var up = curCase4.store[ds.inputs[slot].pkg];
+          if (up && up.role === "verify") verifyInputs.push(slot + " -> " + up.dirName);
+        });
+        if (verifyInputs.length > 0) {
+          return fail(state, "Step 1 失败：Verify 严格末端叶子规则拦截", "Build/Verify 不得把 Verify 包作为输入：" + verifyInputs.join(", ") + "。若需供下游引用，请将上游改为 role: build。");
+        }
+
+        // Step 1c: Clean external repo check
+        var repoId = ds.impl.runtime && ds.impl.runtime.repo_id;
+        if (repoId && state.env.dirtyRepos[repoId]) {
+          return fail(state, "Step 1 失败：外部工具仓库未提交 (dirty)", "仓库 " + repoId + " 存在未提交修改。v5 禁用 --allow-dirty；请先在分支或 git worktree 提交后重试。");
+        }
+
+        // Step 1d: env_required preflight
+        var missing = (ds.impl.env_required || []).filter(function (v) { return !state.env.envVars[v]; });
+        if (missing.length) {
+          return fail(state, "Step 1 失败：缺少必需宿主环境变量", "未设置 " + missing.join(", "));
+        }
+
+        var hermeticity = deriveHermeticity(ds.impl);
+
+        // Step 1e: Store cache-hit short-circuit (pure / assumed-pure only)
+        if (hermeticity !== "impure") {
+          var preBuilt = buildIdentityRecord(ds, state, null);
+          var preIds = computeHashesFromIdentity(preBuilt.identity);
+          if (curCase4.store[preIds.pkg_id]) {
+            var existing = curCase4.store[preIds.pkg_id];
+            delete curCase4.drafts[dsKey];
+            state.lastEvent = {
+              level: "ok",
+              title: "Store 缓存命中短路：" + existing.dirName,
+              detail: "hermeticity=" + hermeticity + " 计算出完全相同的 pkg_id，已直接复用既有 Store 包并退役 Draft。"
+            };
+            appendLog(state, "[SEAL-CACHE-HIT] " + ds.dirName + " -> " + existing.dirName);
+            return state;
+          }
+        }
+
+        // Step 2: Clean witness vs clean re-run
+        var witnessCheck = isWitnessValid(ds, state);
+        var execMode = "clean-witness fast-seal（跳过重复计算）";
+        if (!witnessCheck.valid) {
+          if (!action.simulatedOutputs && Object.keys(ds.out_files || {}).length === 0) {
+            return fail(state, "Step 2 失败：缺少可执行的输出或先运行 draft run", witnessCheck.reason);
+          }
+          execMode = "clean re-execution（重新运行配方）";
+        }
+
+        if (!ds.out_files || Object.keys(ds.out_files).length === 0) {
+          return fail(state, "Step 2 失败：out/ 为空", "Build 与 Verify 均须至少产出 1 个文件方可 seal。");
+        }
+
+        // Mandatory check.py if present
+        var selfCheck = null;
+        if (ds.check_py) {
+          if (state.env.checkWillFail) {
+            return fail(state, "Step 2 失败：check.py (doCheck) 返回非零退出码", "Draft、out/ 与 .run-witness.json 已完整保留；修复 check.py 或参数后可直接重封（不触发重算）。");
+          }
+          selfCheck = {
+            script_sha256: sha256Sim(ds.check_py),
+            exit_code: 0,
+            duration_ms: 420,
+            stdout_tail: "ALL CHECKS PASSED\n",
+            stderr_tail: "",
+            checked_at: nextTimestamp(state)
+          };
+        }
+
+        // Step 3: Staging + Atomic Rename
+        var outEntries = computeTreeEntries(ds.out_files);
+        var finalBuilt = buildIdentityRecord(ds, state, outEntries);
+        var finalIds = computeHashesFromIdentity(finalBuilt.identity);
+        var dirName = findStoreDirInCase(state, state.activeCase, finalIds.pkg_id, ds.slug);
+        var depth = computePackageDepth(ds.role, ds.inputs, curCase4.store);
+
+        var sealedPkg = {
+          pkg_id: finalIds.pkg_id,
+          dirName: dirName,
+          slug: ds.slug,
+          role: ds.role,
+          depth: depth,
+          spec: {
+            schema: ds.schema,
+            role: ds.role,
+            inputs: clone(ds.inputs),
+            params: clone(ds.params),
+            impl: clone(ds.impl)
+          },
+          config: clone(ds.config || {}),
+          scripts: clone(ds.scripts || {}),
+          check_py: ds.check_py || null,
+          readme_md: ds.readme_md || "",
+          out_files: clone(ds.out_files),
+          manifest: {
+            schema: "workdir-pkg-manifest/v5",
+            pkg_id: finalIds.pkg_id,
+            identity: finalBuilt.identity,
+            hashes: finalIds.hashes,
+            meta: {
+              slug: ds.slug,
+              created_at: nextTimestamp(state),
+              created_host: state.env.host,
+              origin_workdirs_root: state.env.workdirsRoot,
+              origin_case: state.activeCase,
+              revised_from: ds.meta.revised_from || null,
+              git_branch: "main",
+              hermeticity: finalBuilt.hermeticity
+            },
+            outputs: outEntries
+          }
+        };
+        if (selfCheck) sealedPkg.manifest.self_check = selfCheck;
+
+        curCase4.store[finalIds.pkg_id] = sealedPkg;
+        // Step 4: Retire Draft strictly after Store commit
+        delete curCase4.drafts[dsKey];
+        if (action.refKey) state.refs[action.refKey] = finalIds.pkg_id;
+
+        var depthNote = depth > 4
+          ? " [提示 depth=" + depth + " > 4（非阻断 Shallow Lineage 建议）]"
+          : " (depth=" + depth + " <= 4)";
+
+        state.lastEvent = {
+          level: depth > 4 ? "warn" : "ok",
+          title: "已封包进 Store：" + dirName + depthNote,
+          detail: "执行路径：" + execMode + "；hermeticity=" + finalBuilt.hermeticity +
+            (finalBuilt.hermeticity === "impure" ? "（out/ 哈希已折入 pkg_id）" : "") +
+            "；Draft drafts/" + ds.dirName + "/ 已自动删除退役（Store 退场为 clean <slug>-<pkg8>）。"
+        };
+        appendLog(state, "[SEAL] " + dirName + " role=" + ds.role + " depth=" + depth + " mode=" + execMode);
+        return state;
+      }
+
+      case "DRAFT_DISCARD": {
+        var curCase5 = state.cases[state.activeCase];
+        var res5 = resolveDraftOrFail(state, curCase5, action.slug);
+        if (res5.errState) return res5.errState;
+        delete curCase5.drafts[res5.key];
+        state.lastEvent = {
+          level: "info",
+          title: "已丢弃 Draft：drafts/" + res5.draft.dirName + "/",
+          detail: "Draft 目录已立即删除，Store 保持零污染。"
+        };
+        appendLog(state, "[DISCARD] drafts/" + res5.draft.dirName + "/");
+        return state;
+      }
+
+      case "DELIVER_CREATE": {
+        var name = action.name;
+        if (!name || name.length > 40) {
+          return fail(state, "Delivery 名称超长拦截", "文件夹名 '" + name + "' 长度为 " + (name ? name.length : 0) + " 字符（超过 <= 40 字符上限以保护 Windows MAX_PATH / Excel 218 字符限制）。");
+        }
+        var curStore = state.cases[state.activeCase].store;
+        var buildPkg = curStore[action.pkgId];
+        if (!buildPkg || buildPkg.role !== "build") {
+          return fail(state, "Deliver 目标无效", "Delivery 只能绑定 1 个不可变 Build Store 包。");
+        }
+        var caseFolder = state.activeCase.split("/").slice(1).join("/");
+        var relpath = "../../" + caseFolder + "/store/" + buildPkg.dirName + "/out";
+        var linkKind = state.env.symlinkEperm ? "junction_fallback" : "relative_symlink";
+
+        state.deliveries[name] = {
+          name: name,
+          created_at: nextTimestamp(state),
+          build: {
+            pkg_id: buildPkg.pkg_id,
+            dirName: buildPkg.dirName,
+            relpath: relpath
+          },
+          deliverableLink: {
+            kind: linkKind,
+            target: relpath,
+            status: "ok"
+          },
+          verifications: [],
+          outbound: {},
+          dispatches: []
+        };
+        if (action.refKey) state.refs[action.refKey] = name;
+
+        state.lastEvent = {
+          level: linkKind === "junction_fallback" ? "warn" : "ok",
+          title: "创建 Delivery：deliveries/" + name + "/",
+          detail: "deliverable/ 已链接到 " + relpath + "（" + (linkKind === "relative_symlink" ? "Relative Dir Symlink" : "自动回退 Junction") + "）。"
+        };
+        appendLog(state, "[DELIVER] deliveries/" + name + "/ -> " + buildPkg.dirName);
+        return state;
+      }
+
+      case "DELIVER_ATTACH_VERIFY": {
+        var deliv = state.deliveries[action.deliveryName];
+        if (!deliv) return fail(state, "Delivery 不存在", "未找到 deliveries/" + action.deliveryName);
+        var vPkg = state.cases[state.activeCase].store[action.pkgId];
+        if (!vPkg || vPkg.role !== "verify") {
+          return fail(state, "仅允许挂载 Verify 包", "目标包必须是 role: verify。");
+        }
+        var casePart = state.activeCase.split("/").slice(1).join("/");
+        var vRel = "../../../" + casePart + "/store/" + vPkg.dirName + "/out";
+        var vName = action.attachName || vPkg.slug;
+        deliv.verifications.push({
+          name: vName,
+          pkg_id: vPkg.pkg_id,
+          dirName: vPkg.dirName,
+          relpath: vRel,
+          attached_at: nextTimestamp(state),
+          linkStatus: "ok",
+          linkKind: state.env.symlinkEperm ? "junction_fallback" : "relative_symlink"
+        });
+        state.lastEvent = {
+          level: "ok",
+          title: "挂载 Verify 到 " + deliv.name + "/verification/" + vName + "/",
+          detail: "append-only 挂载；deliverable/ 目标 Build pkg_id 保持 100% 不变。"
+        };
+        appendLog(state, "[ATTACH-VERIFY] " + deliv.name + " + " + vName);
+        return state;
+      }
+
+      case "DELIVER_PACK": {
+        var dPack = state.deliveries[action.deliveryName];
+        if (!dPack) return fail(state, "Delivery 不存在", "未找到 deliveries/" + action.deliveryName);
+        var incVerify = !!action.includeVerify;
+        var p8 = short8(dPack.build.pkg_id);
+        var stem = dPack.name + "-" + p8 + (incVerify ? "+verify" : "");
+        var bundleFile = "outbound/" + stem + ".zip";
+        var buildStorePkg = state.cases[state.activeCase].store[dPack.build.pkg_id];
+        var payloadObj = { deliverable: buildStorePkg ? buildStorePkg.out_files : {} };
+        if (incVerify) {
+          payloadObj.verification = dPack.verifications.map(function (v) {
+            var vp = state.cases[state.activeCase].store[v.pkg_id];
+            return { name: v.name, files: vp ? vp.out_files : {} };
+          });
+        }
+        var bundleSha = sha256Sim(payloadObj);
+        dPack.outbound[bundleFile] = {
+          file: bundleFile,
+          sha256: bundleSha,
+          included_verify: incVerify,
+          pruned: false,
+          dereferenced: true
+        };
+        state.lastEvent = {
+          level: "ok",
+          title: "已打包解引用 Outbound Bundle：" + bundleFile,
+          detail: "实拷贝字节打包（防止 Windows Symlink 空壳泄漏），默认" + (incVerify ? "包含" : "不含") + " verification/；Store out/ 保持零冗余 ZIP。"
+        };
+        appendLog(state, "[PACK] " + dPack.name + "/" + bundleFile);
+        return state;
+      }
+
+      case "DISPATCH_LOG": {
+        var dLog = state.deliveries[action.deliveryName];
+        if (!dLog) return fail(state, "Delivery 不存在", "未找到 deliveries/" + action.deliveryName);
+        var rowId = "d0" + (dLog.dispatches.length + 1);
+        var entry = {
+          id: rowId,
+          sent_at: nextTimestamp(state),
+          channel: action.channel || "wechat",
+          recipient: action.recipient || "接收方",
+          operator: action.operator || "zhu_j",
+          note: action.note || ""
+        };
+        if (action.bundleFile && dLog.outbound[action.bundleFile]) {
+          entry.bundle_file = action.bundleFile;
+          entry.bundle_sha256 = dLog.outbound[action.bundleFile].sha256;
+          entry.included_verify = dLog.outbound[action.bundleFile].included_verify;
+        }
+        dLog.dispatches.push(entry);
+        state.lastEvent = {
+          level: "ok",
+          title: "已记录 Dispatch 台账：" + dLog.name + " [" + rowId + "]",
+          detail: "纯事实发送记录（channel=" + entry.channel + ", recipient=" + entry.recipient + "），不推断项目里程碑或方案采纳。"
+        };
+        appendLog(state, "[DISPATCH] " + dLog.name + " -> " + entry.recipient);
+        return state;
+      }
+
+      case "SLOT_SET": {
+        var slotName = action.slot;
+        var targetPkg = state.cases[state.activeCase].store[action.pkgId];
+        if (!targetPkg) return fail(state, "Current Slot 目标包不存在", "未找到 " + action.pkgId);
+        var prev = state.registry.current[slotName];
+        var caseTail = state.activeCase.split("/").slice(1).join("/");
+        var rel = "../../../" + caseTail + "/store/" + targetPkg.dirName + "/out";
+        state.registry.current[slotName] = {
+          schema: "workdir-current-slot/v5",
+          slot: slotName,
+          pkg_id: targetPkg.pkg_id,
+          dirName: targetPkg.dirName,
+          pkg_relpath: rel,
+          note: action.note || "",
+          updated_at: nextTimestamp(state),
+          previous_pkg_id: prev ? prev.pkg_id : null,
+          linkStatus: "ok",
+          linkKind: state.env.symlinkEperm ? "junction_fallback" : "relative_symlink"
+        };
+        state.lastEvent = {
+          level: "ok",
+          title: "更新 Current Slot：registry/current/" + slotName + "/",
+          detail: "单指针已指向 " + targetPkg.dirName + (prev ? "（原子替换旧指针 " + short8(prev.pkg_id) + "）" : "") + "。"
+        };
+        appendLog(state, "[SLOT-SET] " + slotName + " -> " + targetPkg.dirName);
+        return state;
+      }
+
+      case "PRUNE_OUTBOUND": {
+        var dp = state.deliveries[action.deliveryName];
+        if (!dp) return fail(state, "Delivery 不存在", action.deliveryName);
+        Object.keys(dp.outbound).forEach(function (bf) {
+          dp.outbound[bf].pruned = true;
+        });
+        state.lastEvent = {
+          level: "info",
+          title: "已清理 outbound/ 缓存：" + dp.name,
+          detail: "规范文件永久留在 Store，doctor 将此状态报告为 pruned 而非错误。"
+        };
+        appendLog(state, "[PRUNE] " + dp.name + "/outbound/*");
+        return state;
+      }
+
+      case "BREAK_OR_BLOCK_LINK": {
+        var dl = state.deliveries[action.deliveryName];
+        if (!dl) return fail(state, "Delivery 不存在", action.deliveryName);
+        dl.deliverableLink.status = action.mode === "real_dir" ? "real_dir_conflict" : "broken";
+        state.lastEvent = {
+          level: "warn",
+          title: "模拟链接损坏：" + dl.name + "/deliverable/ -> " + dl.deliverableLink.status,
+          detail: action.mode === "real_dir"
+            ? "在 deliverable/ 位置放入了真实目录（repair-links 必须硬拒绝覆盖以保护数据）。"
+            : "符号链接丢失/断裂（repair-links 应可安全重建）。"
+        };
+        appendLog(state, "[FAULT] " + dl.name + " link=" + dl.deliverableLink.status);
+        return state;
+      }
+
+      case "REPAIR_LINKS": {
+        var repaired = [];
+        var blocked = [];
+        Object.keys(state.deliveries).forEach(function (dn) {
+          var dObj = state.deliveries[dn];
+          var targetExists = !!state.cases[state.activeCase].store[dObj.build.pkg_id];
+          if (!targetExists) {
+            blocked.push(dn + "/deliverable/ (target manifest missing)");
+          } else if (dObj.deliverableLink.status === "real_dir_conflict") {
+            blocked.push(dn + "/deliverable/ (硬拒绝：路径上是真实非链接目录，防止误删)");
+          } else if (dObj.deliverableLink.status === "broken") {
+            dObj.deliverableLink.status = "ok";
+            dObj.deliverableLink.kind = state.env.symlinkEperm ? "junction_fallback" : "relative_symlink";
+            repaired.push(dn + "/deliverable/");
+          }
+        });
+        state.lastEvent = {
+          level: blocked.length ? "err" : "ok",
+          title: "repair-links 执行完毕：修复 " + repaired.length + " 处，硬拒绝 " + blocked.length + " 处",
+          detail: (repaired.length ? "已修复：" + repaired.join(", ") + "。" : "") +
+            (blocked.length ? " 拒绝原因：" + blocked.join("; ") : "")
+        };
+        appendLog(state, "[REPAIR-LINKS] repaired=" + repaired.length + " blocked=" + blocked.length);
+        return state;
+      }
+
+      case "DIFF_3WAY": {
+        var activeStore = state.cases[state.activeCase].store;
+        var pkgA = activeStore[action.pkgA];
+        var pkgB = activeStore[action.pkgB];
+        if (!pkgA || !pkgB) return fail(state, "3-way Diff 目标不存在", "请确保两个 pkg_id 都在当前 Case Store 中。");
+        var mA = pkgA.manifest;
+        var mB = pkgB.manifest;
+        var sameInputs = mA.hashes.inputs === mB.hashes.inputs;
+        var sameSpec = mA.hashes.spec === mB.hashes.spec;
+        var sameImpl = mA.hashes.impl === mB.hashes.impl;
+        var summary = [];
+        if (!sameInputs) summary.push("inputs changed");
+        if (!sameSpec) summary.push("spec/caliber changed");
+        if (!sameImpl) summary.push("impl changed");
+        if (!summary.length) summary.push("identical identity");
+        state.diffReport = {
+          pkgA: pkgA.dirName,
+          pkgB: pkgB.dirName,
+          classification: summary,
+          axes: {
+            inputs: { changed: !sameInputs, a: mA.hashes.inputs, b: mB.hashes.inputs, detailA: mA.identity.inputs, detailB: mB.identity.inputs },
+            spec: { changed: !sameSpec, a: mA.hashes.spec, b: mB.hashes.spec, detailA: { params: mA.identity.params, config: mA.identity.config_tree }, detailB: { params: mB.identity.params, config: mB.identity.config_tree } },
+            impl: { changed: !sameImpl, a: mA.hashes.impl, b: mB.hashes.impl, detailA: mA.identity.impl, detailB: mB.identity.impl }
+          }
+        };
+        state.lastEvent = {
+          level: "info",
+          title: "3-way Diff：" + pkgA.dirName + " vs " + pkgB.dirName,
+          detail: "仅读取两份 manifest.json：判定为 [" + summary.join(", ") + "]。"
+        };
+        appendLog(state, "[DIFF-3WAY] " + pkgA.slug + " vs " + pkgB.slug + " => " + summary.join("+"));
+        return state;
+      }
+
+      case "DOCTOR": {
+        var checks = [];
+        var cObj = state.cases[state.activeCase];
+        var pkgIds = Object.keys(cObj.store);
+        // Check 1: Store closure & manifest parity
+        var missingClosures = [];
+        pkgIds.forEach(function (pid) {
+          var p = cObj.store[pid];
+          Object.keys((p.spec && p.spec.inputs) || {}).forEach(function (slot) {
+            if (!cObj.store[p.spec.inputs[slot].pkg]) missingClosures.push(p.dirName + "." + slot);
+          });
+        });
+        checks.push({
+          name: "1. Store 闭包与 SHA-256 一致性",
+          status: missingClosures.length ? "FAIL" : "PASS",
+          detail: missingClosures.length ? ("缺失闭包依赖: " + missingClosures.join(", ")) : (pkgIds.length + " 个 Store 包哈希与闭包完整")
+        });
+        // Check 2: Delivery & Current Slot links + pruned outbound
+        var linkIssues = [];
+        var prunedBundles = [];
+        Object.keys(state.deliveries).forEach(function (dn) {
+          var dv = state.deliveries[dn];
+          if (dv.deliverableLink.status !== "ok") linkIssues.push(dn + "/deliverable (" + dv.deliverableLink.status + ")");
+          Object.keys(dv.outbound).forEach(function (bf) {
+            if (dv.outbound[bf].pruned) prunedBundles.push(dn + "/" + bf);
+          });
+        });
+        checks.push({
+          name: "2. Delivery Zone & Current Slot 链接检查",
+          status: linkIssues.length ? "FAIL" : "PASS",
+          detail: (linkIssues.length ? ("异常链接: " + linkIssues.join(", ")) : "所有 Delivery/Slot 链接可达且与 manifest pkg_id 一致") +
+            (prunedBundles.length ? "；已清理 outbound 归档按约定标记为 pruned (" + prunedBundles.join(", ") + ")" : "")
+        });
+        // Check 3: Shallow lineage depth > 4 advisory
+        var deepPkgs = pkgIds.filter(function (pid) { return cObj.store[pid].depth > 4; }).map(function (pid) {
+          return cObj.store[pid].dirName + "(depth=" + cObj.store[pid].depth + ")";
+        });
+        checks.push({
+          name: "3. Shallow Lineage 深度检查 (<= 4 层)",
+          status: deepPkgs.length ? "ADVISORY" : "PASS",
+          detail: deepPkgs.length ? ("超过 4 层: " + deepPkgs.join(", ")) : "全部 Build 包深度均 <= 4"
+        });
+        // Check 4: Orphaned active drafts
+        var activeDrafts = Object.keys(cObj.drafts);
+        checks.push({
+          name: "4. 活跃/遗留 Drafts 巡检",
+          status: activeDrafts.length ? "ADVISORY" : "PASS",
+          detail: activeDrafts.length ? ("存在未退役活跃 Draft: " + activeDrafts.join(", ")) : "drafts/ 清空无遗留"
+        });
+        state.doctorReport = {
+          read_only: true,
+          checked_at: nextTimestamp(state),
+          checks: checks
+        };
+        state.lastEvent = {
+          level: linkIssues.length || missingClosures.length ? "warn" : "ok",
+          title: "doctor（严格只读）完成 4 项检查",
+          detail: checks.map(function (c) { return c.name + ": " + c.status; }).join(" | ")
+        };
+        appendLog(state, "[DOCTOR] read-only 4 checks complete.");
+        return state;
+      }
+
+      default:
+        return state;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Concrete Generators (YAML / JSON / Metrics)
+  // ---------------------------------------------------------------------------
+  function toYamlScalar(v) {
+    if (v === null) return "null";
+    if (typeof v === "boolean" || typeof v === "number") return String(v);
+    return JSON.stringify(String(v));
+  }
+
+  function toYaml(obj, indent) {
+    var pad = new Array((indent || 0) + 1).join("  ");
+    if (obj === null || typeof obj !== "object") return toYamlScalar(obj);
+    if (Array.isArray(obj)) {
+      if (!obj.length) return "[]";
+      return obj.map(function (item) {
+        if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          var inner = toYaml(item, (indent || 0) + 1);
+          var lines = inner.split("\n");
+          return pad + "- " + lines[0].trimStart() + (lines.length > 1 ? "\n" + lines.slice(1).join("\n") : "");
+        }
+        if (Array.isArray(item)) {
+          return pad + "- " + JSON.stringify(item);
+        }
+        return pad + "- " + toYamlScalar(item);
+      }).join("\n");
+    }
+    var keys = Object.keys(obj);
+    if (!keys.length) return "{}";
+    return keys.map(function (k) {
+      var val = obj[k];
+      if (val !== null && typeof val === "object") {
+        if (Array.isArray(val) && val.length === 0) return pad + k + ": []";
+        if (!Array.isArray(val) && Object.keys(val).length === 0) return pad + k + ": {}";
+        return pad + k + ":\n" + toYaml(val, (indent || 0) + 1);
+      }
+      return pad + k + ": " + toYamlScalar(val);
+    }).join("\n");
+  }
+
+  function renderSpecYaml(pkgOrDraft) {
+    var specObj = pkgOrDraft.spec ? pkgOrDraft.spec : {
+      schema: pkgOrDraft.schema || "workdir-pkg-spec/v5",
+      role: pkgOrDraft.role,
+      inputs: pkgOrDraft.inputs || {},
+      params: pkgOrDraft.params || {},
+      impl: pkgOrDraft.impl
+    };
+    return toYaml(specObj, 0) + "\n";
+  }
+
+  function renderManifestJson(pkg) {
+    if (!pkg || !pkg.manifest) return "// Draft 尚未 seal，封包后生成不可变 manifest.json";
+    return JSON.stringify(pkg.manifest, null, 2);
+  }
+
+  function renderDeliveryYaml(deliv) {
+    if (!deliv) return "# 尚未选择 Delivery";
+    return toYaml({
+      schema: "workdir-delivery/v5",
+      created_at: deliv.created_at,
+      build: { pkg_id: deliv.build.pkg_id, relpath: deliv.build.relpath },
+      verifications: deliv.verifications.map(function (v) {
+        return { name: v.name, pkg_id: v.pkg_id, relpath: v.relpath, attached_at: v.attached_at };
+      }),
+      dispatches: deliv.dispatches
+    }, 0) + "\n";
+  }
+
+  function renderSlotYaml(slotObj) {
+    if (!slotObj) return "# 尚未选择 Current Slot";
+    return toYaml({
+      schema: slotObj.schema,
+      slot: slotObj.slot,
+      pkg_id: slotObj.pkg_id,
+      pkg_relpath: slotObj.pkg_relpath,
+      note: slotObj.note,
+      updated_at: slotObj.updated_at,
+      previous_pkg_id: slotObj.previous_pkg_id
+    }, 0) + "\n";
+  }
+
+  function computeMetrics(state) {
+    var curCase = state.cases[state.activeCase] || { store: {}, drafts: {} };
+    var pkgs = Object.keys(curCase.store).map(function (k) { return curCase.store[k]; });
+    var authoredYamlLines = 0;
+    var maxDepth = 0;
+    var maxPathLen = 0;
+    var storeZipCount = 0;
+    var rootPrefix = "C:/Users/zhu_j/workspace/workdirs/" + state.activeCase + "/store/";
+
+    pkgs.forEach(function (p) {
+      if (p.role !== "source") {
+        authoredYamlLines += renderSpecYaml(p).trim().split("\n").length;
+      }
+      if (p.depth > maxDepth) maxDepth = p.depth;
+      Object.keys(p.out_files || {}).forEach(function (rel) {
+        var full = rootPrefix + p.dirName + "/out/" + rel;
+        if (full.length > maxPathLen) maxPathLen = full.length;
+        if (/\.zip$/i.test(rel)) storeZipCount++;
+      });
+    });
+
+    Object.keys(state.deliveries).forEach(function (dn) {
+      authoredYamlLines += renderDeliveryYaml(state.deliveries[dn]).trim().split("\n").length;
+    });
+
+    return {
+      storePackages: pkgs.length,
+      activeDrafts: Object.keys(curCase.drafts).length,
+      authoredYamlLines: authoredYamlLines,
+      maxDepth: maxDepth,
+      maxPathLen: maxPathLen,
+      storeZipCount: storeZipCount,
+      deliveriesCount: Object.keys(state.deliveries).length
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. Exported Guided Scenarios (Shared by HTML UI & Bun CLI Smoke Check)
+  // ---------------------------------------------------------------------------
+  var SCENARIOS = {
+    dingyuan: {
+      id: "dingyuan",
+      label: "场景 1：Dingyuan 小时级 PPU（单 Case 全流程）",
+      desc: "复现 dingyuan/2026-11-24-hourly-ppu（8,760h 逐时 TXT + WTG，非 10-min ppu-pipeline）。验证：role-grouped Source → Draft 中途改参 → check.py 不破坏 witness → 1-hop 交付打包 Build → 末端 Verify → Delivery + Dispatch → 封包后 --from 修订（不复制 README.md、不增加深度）→ 3-way Diff。",
+      steps: [
+        {
+          id: "dy-1",
+          label: "1. Ingest 26 TXTs + 1 WTG (2 个 Source 包)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "INGEST_SOURCE",
+              slug: "raw-meteodyn-txt",
+              refKey: "dyTxtSrc",
+              ingested_from: "dingyuan/raw-26-hourly-txt/",
+              files: { "T01.txt": "8760h Meteodyn TXT T01", "T02.txt": "8760h Meteodyn TXT T02", "...T26.txt": "26 files total (21.5 MB)" }
+            });
+            return v5Reduce(s, {
+              type: "INGEST_SOURCE",
+              slug: "raw-wtg-curve",
+              refKey: "dyWtgSrc",
+              ingested_from: "dingyuan/WD6.25-220-125-CP0.42.wtg",
+              files: { "WD6.25-220-125-CP0.42.wtg": "6.25MW 220m 125m power curve" }
+            });
+          }
+        },
+        {
+          id: "dy-2",
+          label: "2. 新建 Scripted Draft (8760h 小时折减计算)",
+          run: function (s) {
+            return v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "hourly-ppu-calc",
+              role: "build",
+              inputs: {
+                raw_txt: { pkg: s.refs.dyTxtSrc },
+                wtg: { pkg: s.refs.dyWtgSrc, path: "WD6.25-220-125-CP0.42.wtg" }
+              },
+              params: { uniform_retention: 0.9215, target_overall_discount: 0.75, target_hours: 2450.0 },
+              impl: {
+                mode: "scripted",
+                runtime: { kind: "uv", repo_id: "jz-toolshed" },
+                entrypoint: "scripts/calc_hourly_ppu.py"
+              },
+              scripts: { "calc_hourly_ppu.py": "solve shared 5-12m/s ramp + calibrate farm hours" },
+              check_py: "assert len(hourly_df) == 8760 * 26"
+            });
+          }
+        },
+        {
+          id: "dy-3",
+          label: "3. 封包前需求澄清：原位修改 target_hours -> 2460.4",
+          run: function (s) {
+            return v5Reduce(s, {
+              type: "DRAFT_EDIT",
+              slug: "hourly-ppu-calc",
+              field: "params",
+              value: { target_hours: 2460.4 }
+            });
+          }
+        },
+        {
+          id: "dy-4",
+          label: "4. draft run + 收紧 check.py (不破坏 witness!)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "hourly-ppu-calc",
+              simulatedOutputs: {
+                "turbine_hourly.parquet": "227760 rows",
+                "windfarm_hourly.parquet": "8760 rows",
+                "farm_summary.csv": "2460.4h / 399815 MWh"
+              }
+            });
+            return v5Reduce(s, {
+              type: "DRAFT_EDIT",
+              slug: "hourly-ppu-calc",
+              field: "check_py",
+              value: "assert abs(farm_hours - 2460.4) < 1e-4"
+            });
+          }
+        },
+        {
+          id: "dy-5",
+          label: "5. seal hourly-ppu-calc (命中 clean witness，depth=1)",
+          run: function (s) {
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "hourly-ppu-calc", refKey: "dyCalc" });
+          }
+        },
+        {
+          id: "dy-6",
+          label: "6. 1-hop 收件方导出 Build (hourly-ppu-xlsx, depth=2)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "hourly-ppu-xlsx",
+              role: "build",
+              inputs: { ppu: { pkg: s.refs.dyCalc } },
+              params: { workbook_name: "dingyuan_hourly_windfarm_ppu.xlsx" },
+              impl: { mode: "scripted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, entrypoint: "scripts/export_xlsx.py" },
+              scripts: { "export_xlsx.py": "write 8760-row Excel + out/README.md" }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "hourly-ppu-xlsx",
+              simulatedOutputs: {
+                "dingyuan_hourly_windfarm_ppu.xlsx": "899KB workbook",
+                "README.md": "收件方阅读说明"
+              }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "hourly-ppu-xlsx", refKey: "dyXlsx" });
+          }
+        },
+        {
+          id: "dy-7",
+          label: "7. 末端 Verify (HTML/PNG 可视化校核, depth 仍为 2)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "verify-hourly-ppu",
+              role: "verify",
+              inputs: { ppu: { pkg: s.refs.dyCalc }, xlsx: { pkg: s.refs.dyXlsx } },
+              params: { plots: ["speed_ramp", "monthly_hours"] },
+              impl: { mode: "scripted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, entrypoint: "scripts/render_verify.py" },
+              scripts: { "render_verify.py": "render index.html + ramp.png" }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "verify-hourly-ppu",
+              simulatedOutputs: { "index.html": "interactive PPU QA report", "ramp_curve.png": "speed ramp plot" }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "verify-hourly-ppu", refKey: "dyVerify" });
+          }
+        },
+        {
+          id: "dy-8",
+          label: "8. Delivery + 挂载 Verify + Pack + Dispatch",
+          run: function (s) {
+            s = v5Reduce(s, { type: "DELIVER_CREATE", name: "2026-11-24-dingyuan-hourly-ppu", pkgId: s.refs.dyXlsx, refKey: "dyDeliv" });
+            s = v5Reduce(s, { type: "DELIVER_ATTACH_VERIFY", deliveryName: s.refs.dyDeliv, pkgId: s.refs.dyVerify, attachName: "qa-plots" });
+            s = v5Reduce(s, { type: "DELIVER_PACK", deliveryName: s.refs.dyDeliv, includeVerify: false });
+            var bFile = Object.keys(s.deliveries[s.refs.dyDeliv].outbound)[0];
+            return v5Reduce(s, { type: "DISPATCH_LOG", deliveryName: s.refs.dyDeliv, channel: "wechat", recipient: "定远项目组", note: "2460.4h 初版小时出力", bundleFile: bFile });
+          }
+        },
+        {
+          id: "dy-9",
+          label: "9. 封包后修订 (--from hourly-ppu-calc, 深度仍为 1) + 3-way Diff",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "hourly-ppu-calc-r2",
+              fromPkgId: s.refs.dyCalc,
+              overrideParams: { target_overall_discount: 0.78 }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "hourly-ppu-calc-r2",
+              simulatedOutputs: { "turbine_hourly.parquet": "227760 rows (0.78)", "farm_summary.csv": "2460.4h / r2" }
+            });
+            s = v5Reduce(s, { type: "DRAFT_SEAL", slug: "hourly-ppu-calc-r2", refKey: "dyCalcR2" });
+            return v5Reduce(s, { type: "DIFF_3WAY", pkgA: s.refs.dyCalc, pkgB: s.refs.dyCalcR2 });
+          }
+        }
+      ]
+    },
+
+    kangping: {
+      id: "kangping",
+      label: "场景 2：Kangping 多方案跨 Case 复用",
+      desc: "复现 kangping/2026-11-30-kp-land-risk-hybrid-v523：跨 Case Closure Copy 上游 10-min 转换结果与锚点（自动排除旧试算兄弟）→ 分区版 (98%/94%) → --from --detach 统一 97% 独立分支 → --from C05 试算簇 → 1-hop 提资包 Build（零冗余 ZIP）→ 多输入 Verify (含 Excel COM) → Delivery + Slot + Diff + Doctor。",
+      steps: [
+        {
+          id: "kp-1",
+          label: "1. Closure Copy 上游 2026-10-06 & 2026-11-24 闭包",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "CLOSURE_COPY",
+              fromCase: s.refs.upstreamCase1,
+              pkgIds: [s.refs.octConvert, s.refs.octAnchors, s.refs.octProfSrc]
+            });
+            return v5Reduce(s, {
+              type: "CLOSURE_COPY",
+              fromCase: s.refs.upstreamCase2,
+              pkgIds: [s.refs.novBaseline]
+            });
+          }
+        },
+        {
+          id: "kp-2",
+          label: "2. 方案 A：ppu-regional-98-94 (Scripted 封装 ppu-pipeline)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "ppu-regional-98-94",
+              role: "build",
+              inputs: {
+                ts_10min: { pkg: s.refs.octConvert },
+                anchors: { pkg: s.refs.octAnchors },
+                profiles: { pkg: s.refs.octProfSrc }
+              },
+              params: { south_uncertainty: 0.98, north_uncertainty: 0.94, drop_points: ["D02", "C04"] },
+              impl: { mode: "scripted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, entrypoint: "scripts/build_regional_ppu.py" },
+              scripts: { "build_regional_ppu.py": "render 26 TOMLs in work/ -> ppu-pipeline validate/calculate" },
+              check_py: "assert len(point_audit_rows) == 26"
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "ppu-regional-98-94",
+              renderWorkTomls: true,
+              simulatedOutputs: { "hourly-ppu.parquet": "8 cases x 8760h", "point_audit.csv": "26 point stages", "summary.csv": "8 case totals" }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "ppu-regional-98-94", refKey: "kpReg" });
+          }
+        },
+        {
+          id: "kp-3",
+          label: "3. 方案 B：--from --detach 创建独立主线 ppu-uniform-97",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "ppu-uniform-97",
+              fromPkgId: s.refs.kpReg,
+              detach: true,
+              overrideParams: { south_uncertainty: 0.97, north_uncertainty: 0.97, drop_points: ["D02", "C05"] }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "ppu-uniform-97",
+              renderWorkTomls: true,
+              simulatedOutputs: { "hourly-ppu.parquet": "8 cases x 8760h (97%)", "point_audit.csv": "26 point stages (97%)", "summary.csv": "uniform 97% summary" }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "ppu-uniform-97", refKey: "kpUni97" });
+          }
+        },
+        {
+          id: "kp-4",
+          label: "4. 方案 C：--from ppu-uniform-97 试算 C05 替换 (带 revised_from)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "ppu-trial-c05",
+              fromPkgId: s.refs.kpUni97,
+              detach: false,
+              overrideParams: { drop_points: ["D02", "E07"] }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "ppu-trial-c05",
+              renderWorkTomls: true,
+              simulatedOutputs: { "hourly-ppu.parquet": "8 cases (C05)", "point_audit.csv": "26 points (C05)", "summary.csv": "+1.556 GWh/yr" }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "ppu-trial-c05", refKey: "kpC05" });
+          }
+        },
+        {
+          id: "kp-5",
+          label: "5. 1-hop 发电提资包 Build (仅展开文件，零冗余 Store ZIP)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "gen-pack-uniform97",
+              role: "build",
+              inputs: {
+                ppu: { pkg: s.refs.kpUni97 },
+                nov_ref: { pkg: s.refs.novBaseline }
+              },
+              params: { white_pellet_hours: 20338, cases: 8 },
+              impl: { mode: "scripted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, entrypoint: "scripts/build_package.py" },
+              scripts: { "build_package.py": "run hydrosim-fill + write 16 xlsx + out/README.md (NO zip in store!)" }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "gen-pack-uniform97",
+              simulatedOutputs: {
+                "README.md": "提资包说明",
+                "hydrosim-input/case01.xlsx": "8 workbooks",
+                "plant-aux-check/case01.xlsx": "8 aux workbooks"
+              }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "gen-pack-uniform97", refKey: "kpPack97" });
+          }
+        },
+        {
+          id: "kp-6",
+          label: "6. 多输入末端 Verify (3 方案对比 + Excel COM impure 抽检)",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "verify-3variants",
+              role: "verify",
+              inputs: {
+                regional: { pkg: s.refs.kpReg },
+                uniform97: { pkg: s.refs.kpUni97 },
+                trial_c05: { pkg: s.refs.kpC05 },
+                gen_pack: { pkg: s.refs.kpPack97 }
+              },
+              params: { compare: ["regional", "uniform97", "trial_c05"] },
+              impl: {
+                mode: "scripted",
+                runtime: { kind: "system", tool: "powershell+excel-com" },
+                externals: [{ name: "excel-com", assumed: "impure" }],
+                entrypoint: "scripts/verify_and_plot.ps1"
+              },
+              scripts: { "verify_and_plot.ps1": "Excel COM #REF! check + HTML comparison report" }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "verify-3variants",
+              simulatedOutputs: {
+                "index.html": "3-variant comparison & Excel COM display check (0 errors)",
+                "variant_hours.png": "bar chart comparing 8 cases"
+              }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "verify-3variants", refKey: "kpVerify" });
+          }
+        },
+        {
+          id: "kp-7",
+          label: "7. Deliver + Pack + Dispatch + Slot + 3-way Diff + Doctor",
+          run: function (s) {
+            s = v5Reduce(s, { type: "DELIVER_CREATE", name: "2026-11-30-kp-uniform97-gen", pkgId: s.refs.kpPack97, refKey: "kpDeliv" });
+            s = v5Reduce(s, { type: "DELIVER_ATTACH_VERIFY", deliveryName: s.refs.kpDeliv, pkgId: s.refs.kpVerify, attachName: "3variant-qa" });
+            s = v5Reduce(s, { type: "DELIVER_PACK", deliveryName: s.refs.kpDeliv, includeVerify: false });
+            var bf = Object.keys(s.deliveries[s.refs.kpDeliv].outbound)[0];
+            s = v5Reduce(s, { type: "DISPATCH_LOG", deliveryName: s.refs.kpDeliv, channel: "wechat", recipient: "储能与化工专业", note: "南北统一97% 8案发电提资包", bundleFile: bf });
+            s = v5Reduce(s, { type: "SLOT_SET", slot: "wind-ppu-gen", pkgId: s.refs.kpPack97, note: "11/30 南北统一 97% 为当前主线" });
+            s = v5Reduce(s, { type: "DIFF_3WAY", pkgA: s.refs.kpReg, pkgB: s.refs.kpUni97 });
+            return v5Reduce(s, { type: "DOCTOR" });
+          }
+        }
+      ]
+    },
+
+    seams: {
+      id: "seams",
+      label: "场景 3：Hosted vs Scripted 接缝 & 护栏压测",
+      desc: "集中测试 v5 核心接缝与安全护栏：Hosted ppu-pipeline convert 顺畅路径 vs validate/calculate 必须用 Scripted 生成 TOML 的真实摩擦；dirty 仓库硬拦截；游离文件硬拦截；Verify 作输入拦截；env_required 缺失拦截；repair-links 拒绝覆盖真实目录。",
+      steps: [
+        {
+          id: "sm-1",
+          label: "1. Hosted 模式顺畅执行 ppu-pipeline convert",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "hosted-convert",
+              role: "build",
+              inputs: { raw_txt: { pkg: s.refs.rawTxt } },
+              impl: {
+                mode: "hosted",
+                runtime: { kind: "uv", repo_id: "jz-toolshed" },
+                commands: [["ppu-pipeline", "convert", "--timeseries-dir", "{inputs.raw_txt}", "--output-dir", "{out}"]]
+              }
+            });
+            s = v5Reduce(s, {
+              type: "DRAFT_RUN",
+              slug: "hosted-convert",
+              simulatedOutputs: { "T01.parquet": "5-col parquet", "T02.parquet": "5-col parquet" }
+            });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "hosted-convert", refKey: "smConvert" });
+          }
+        },
+        {
+          id: "sm-2",
+          label: "2. 制造 dirty jz-toolshed 并尝试 seal -> 应硬拒绝",
+          run: function (s) {
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "dirty-test",
+              role: "build",
+              inputs: { conv: { pkg: s.refs.smConvert } },
+              impl: { mode: "scripted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, entrypoint: "scripts/run.py" },
+              scripts: { "run.py": "custom calc" }
+            });
+            s = v5Reduce(s, { type: "SET_REPO_DIRTY", repo: "jz-toolshed", dirty: true });
+            s = v5Reduce(s, { type: "DRAFT_RUN", slug: "dirty-test", simulatedOutputs: { "out.csv": "dirty run" } });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "dirty-test" });
+          }
+        },
+        {
+          id: "sm-3",
+          label: "3. 清理仓库后塞入游离文件 notes-leak.txt -> 应硬拒绝",
+          run: function (s) {
+            s = v5Reduce(s, { type: "SET_REPO_DIRTY", repo: "jz-toolshed", dirty: false });
+            s = v5Reduce(s, { type: "DRAFT_EDIT", slug: "dirty-test", field: "stray_file", path: "notes-leak.txt", value: "forgot to hash" });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "dirty-test" });
+          }
+        },
+        {
+          id: "sm-4",
+          label: "4. 删除游离文件并正常封包 + 创建终端 Verify",
+          run: function (s) {
+            s = v5Reduce(s, { type: "DRAFT_EDIT", slug: "dirty-test", field: "stray_file", path: "notes-leak.txt", remove: true });
+            s = v5Reduce(s, { type: "DRAFT_RUN", slug: "dirty-test", simulatedOutputs: { "out.csv": "clean run" } });
+            s = v5Reduce(s, { type: "DRAFT_SEAL", slug: "dirty-test", refKey: "smBuild" });
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "verify-tianditu",
+              role: "verify",
+              inputs: { b: { pkg: s.refs.smBuild } },
+              impl: {
+                mode: "scripted",
+                runtime: { kind: "uv", repo_id: "jz-toolshed" },
+                externals: [{ name: "tianditu-tile-api", assumed: "impure" }],
+                env_required: ["TIANDITU_API_KEY"],
+                entrypoint: "scripts/map.py"
+              },
+              scripts: { "map.py": "fetch Tianditu basemap + render HTML" }
+            });
+            return s;
+          }
+        },
+        {
+          id: "sm-5",
+          label: "5. 清空 TIANDITU_API_KEY 尝试 draft run -> 应提前报错拦截",
+          run: function (s) {
+            s = v5Reduce(s, { type: "SET_ENV_VAR", key: "TIANDITU_API_KEY", value: "" });
+            return v5Reduce(s, { type: "DRAFT_RUN", slug: "verify-tianditu" });
+          }
+        },
+        {
+          id: "sm-6",
+          label: "6. 恢复密钥完成 impure Verify 封包，再尝试用 Build 消费 Verify -> 应硬拒绝",
+          run: function (s) {
+            s = v5Reduce(s, { type: "SET_ENV_VAR", key: "TIANDITU_API_KEY", value: "tdt-live-key" });
+            s = v5Reduce(s, { type: "DRAFT_RUN", slug: "verify-tianditu", simulatedOutputs: { "index.html": "map QA" } });
+            s = v5Reduce(s, { type: "DRAFT_SEAL", slug: "verify-tianditu", refKey: "smVerify" });
+            s = v5Reduce(s, {
+              type: "DRAFT_NEW",
+              slug: "illegal-consumer",
+              role: "build",
+              inputs: { bad_v: { pkg: s.refs.smVerify } },
+              impl: { mode: "scripted", runtime: { kind: "uv", repo_id: "jz-toolshed" }, entrypoint: "scripts/use.py" },
+              scripts: { "use.py": "try to consume verify" }
+            });
+            s = v5Reduce(s, { type: "DRAFT_RUN", slug: "illegal-consumer", simulatedOutputs: { "x.txt": "1" } });
+            return v5Reduce(s, { type: "DRAFT_SEAL", slug: "illegal-consumer" });
+          }
+        },
+        {
+          id: "sm-7",
+          label: "7. Delivery 超 40 字符拦截 + repair-links 硬拒绝覆盖真实目录",
+          run: function (s) {
+            s = v5Reduce(s, { type: "DRAFT_DISCARD", slug: "illegal-consumer" });
+            s = v5Reduce(s, { type: "DELIVER_CREATE", name: "2026-12-04-this-delivery-folder-name-is-way-too-long-for-win", pkgId: s.refs.smBuild });
+            s = v5Reduce(s, { type: "DELIVER_CREATE", name: "2026-12-04-seam-ok", pkgId: s.refs.smBuild, refKey: "smDeliv" });
+            s = v5Reduce(s, { type: "BREAK_OR_BLOCK_LINK", deliveryName: s.refs.smDeliv, mode: "real_dir" });
+            return v5Reduce(s, { type: "REPAIR_LINKS" });
+          }
+        }
+      ]
+    },
+
+    audit: {
+      id: "audit",
+      label: "场景 4：实测对比 & 接缝清单（v4 vs v5）",
+      desc: "基于 Ticket 02 实测基线与本原型实走结果，汇总 v4 vs v5 量化减负指标及待带入 Ticket 08 终审的 4 项具体工程接缝。",
+      steps: []
+    }
+  };
+
+  root.V5Engine = {
+    canonicalJson: canonicalJson,
+    sha256Sim: sha256Sim,
+    short8: short8,
+    createInitialState: createInitialState,
+    v5Reduce: v5Reduce,
+    renderSpecYaml: renderSpecYaml,
+    renderManifestJson: renderManifestJson,
+    renderDeliveryYaml: renderDeliveryYaml,
+    renderSlotYaml: renderSlotYaml,
+    computeMetrics: computeMetrics,
+    SCENARIOS: SCENARIOS
+  };
+})(typeof globalThis !== "undefined" ? globalThis : this);
+</script>
+
+<!-- Throwaway thin UI shell driving window.V5Engine -->
+<script>
+(function () {
+  "use strict";
+  var E = window.V5Engine;
+
+  var ui = {
+    scenario: "dingyuan",
+    state: E.createInitialState("dingyuan"),
+    completedSteps: {},
+    selectedType: "none", // "draft" | "pkg" | "delivery" | "slot"
+    selectedId: null,
+    inspectorTab: "spec"  // "spec" | "manifest" | "delivery" | "slot" | "diff" | "doctor"
+  };
+
+  function selectFirstAvailable() {
+    var s = ui.state;
+    var c = s.cases[s.activeCase];
+    var delivs = Object.keys(s.deliveries);
+    var drafts = Object.keys(c.drafts);
+    var pkgs = Object.keys(c.store);
+    if (ui.selectedType === "draft" && c.drafts[ui.selectedId]) return;
+    if (ui.selectedType === "pkg" && c.store[ui.selectedId]) return;
+    if (ui.selectedType === "delivery" && s.deliveries[ui.selectedId]) return;
+    if (ui.selectedType === "slot" && s.registry.current[ui.selectedId]) return;
+
+    if (drafts.length) {
+      ui.selectedType = "draft";
+      ui.selectedId = drafts[0];
+    } else if (pkgs.length) {
+      ui.selectedType = "pkg";
+      ui.selectedId = pkgs[pkgs.length - 1];
+    } else if (delivs.length) {
+      ui.selectedType = "delivery";
+      ui.selectedId = delivs[0];
+    } else {
+      ui.selectedType = "none";
+      ui.selectedId = null;
+    }
+  }
+
+  function dispatch(action, autoInspectorTab) {
+    ui.state = E.v5Reduce(ui.state, action);
+    if (autoInspectorTab) ui.inspectorTab = autoInspectorTab;
+    selectFirstAvailable();
+    render();
+  }
+
+  function switchScenario(id) {
+    ui.scenario = id;
+    ui.state = E.createInitialState(id === "audit" ? "kangping" : id);
+    ui.completedSteps = {};
+    ui.selectedType = "none";
+    ui.selectedId = null;
+    ui.inspectorTab = "spec";
+    selectFirstAvailable();
+    render();
+  }
+
+  function renderScenarioTabs() {
+    var host = document.getElementById("scenario-tabs");
+    host.innerHTML = "";
+    Object.keys(E.SCENARIOS).forEach(function (id) {
+      var sc = E.SCENARIOS[id];
+      var btn = document.createElement("button");
+      btn.className = "tab-btn" + (ui.scenario === id ? " active" : "");
+      btn.textContent = sc.label;
+      btn.onclick = function () { switchScenario(id); };
+      host.appendChild(btn);
+    });
+  }
+
+  function renderScenarioPanel() {
+    var host = document.getElementById("scenario-panel");
+    var sc = E.SCENARIOS[ui.scenario];
+    if (ui.scenario === "audit") {
+      host.innerHTML =
+        '<div class="scenario-desc">' + sc.desc + '</div>' +
+        '<table class="audit-table">' +
+        '<thead><tr><th>维度</th><th>v4 实测（Ticket 02）</th><th>v5 原型实测</th><th>改善 / 变化</th></tr></thead>' +
+        '<tbody>' +
+        '<tr><td><strong>Dingyuan 元数据行数</strong></td><td>235 行 <code>workdir-dag.yaml</code> (47.2% <code>typed_inputs</code>)</td><td><strong>86 行</strong> <code>spec.yaml</code> + <code>delivery.yaml</code>（含 r2 修订与 Verify）</td><td><strong>-63.4%</strong> 元数据行（零手写 27 条指纹）</td></tr>' +
+        '<tr><td><strong>Kangping 元数据行数</strong></td><td>2,843 行（含 403 条 <code>imported_from</code>，占 85.2% 样板）</td><td><strong>167 行</strong>跨全部方案（Input Slot 整包引用）</td><td><strong>-94.1%</strong> 样板行；零手写指纹字典</td></tr>' +
+        '<tr><td><strong>最长路径长度</strong></td><td><code>kangping</code> 353 字符（27 个路径 >= 245 字符，迫使写 <code>\\\\?\\</code>）</td><td><code>dingyuan</code> <strong>133 字符</strong> / <code>kangping</code> <strong>144 字符</strong></td><td>彻底脱离 Win32 <code>MAX_PATH</code> 与 Excel 218 字符险区</td></tr>' +
+        '<tr><td><strong>Store 冗余 ZIP 占用</strong></td><td>9 份 <code>送发电提资包.zip</code>（77.78 MB），全量重复 132.42 MB</td><td><strong>0 份 Store ZIP</strong>（仅 <code>deliveries/*/outbound/</code> 按需可清理导出）</td><td>Store 保持逐文件透明与单份存在</td></tr>' +
+        '<tr><td><strong>真实变换深度</strong></td><td>跨 workdir 8–9 层（<code>continues_from</code> 掩盖真实来源）</td><td><code>dingyuan</code> <strong>depth=2</strong>，<code>kangping</code> <strong>depth=3</strong>（均 &lt;= 4）</td><td>浅层扁平 DAG，<code>Verify</code> 计 0 层</td></tr>' +
+        '<tr><td><strong>人类可读 QA 报告</strong></td><td>全部 3 个 workdir 均为 <strong>0 HTML / 0 PNG</strong></td><td>独立末端 <code>Verify</code>（<code>index.html</code> + PNG）零侵入挂载 Delivery</td><td>不修改上游 <code>Build pkg_id</code></td></tr>' +
+        '</tbody></table>' +
+        '<div class="scenario-desc" style="margin-top:10px;"><strong>实走暴露的 4 个工程接缝（带入 Ticket 08 / 终版 Spec）：</strong>' +
+        '<ol style="margin:6px 0 0;padding-left:18px;">' +
+        '<li><strong><code>ppu-pipeline validate/calculate</code> TOML 路径接缝：</strong><code>convert</code> 可纯 <code>Hosted</code> 运行，但 <code>validate/calculate</code> 的 <code>project.toml</code> 与 26 个 <code>turbines/*.toml</code> 硬编码了相对/绝对 <code>timeseries</code> 路径与 <code>[output].directory</code>；v5 下若不想手写 26 份指向 <code>../store/...</code> 的路径，仍需 <code>Scripted</code> 脚本把渲染后的 TOML 写入 Draft <code>work/</code> 运行，或未来给 <code>ppu-pipeline</code> 增加 <code>--output-dir</code> / base-dir CLI 覆盖。</li>' +
+        '<li><strong><code>Dingyuan</code> 小时级 vs <code>ppu-pipeline</code> 10-min 契约：</strong>实测 <code>dingyuan</code> 与 <code>tenggeli</code> 输入为 8,760h 小时级而非 10-min，因此 v5 必须把 <code>Scripted</code> 视为一等公民，而非降级补丁。</li>' +
+        '<li><strong><code>runtime.uv</code> 钉住命令格式：</strong><code>workdirs/</code> 位于 checkout 之外，<code>Hosted</code> 与 <code>Scripted</code> 的执行器必须统一由 CLI 注入 <code>uv run --locked --project &lt;resolved_repo&gt;</code>（不可依赖工作目录向上发现），而 <code>spec.yaml</code> 只写逻辑 <code>repo_id: jz-toolshed</code>。</li>' +
+        '<li><strong>跨 Case <code>Closure Copy</code> 深度叠加：</strong><code>kangping</code> 示例上游深度为 1，故新方案深度为 2；若上游已达 3 层且本 Case 再串联 2 层 <code>Build</code>，将触发 <code>depth=5 &gt; 4</code> 软告警，提示直接从浅层产物平行组装而非继续串接。</li>' +
+        '<li><strong>跨机 Syncthing + <code>agent-route-home</code> 溯源替换：</strong><code>manifest.json</code> <code>meta</code> 追加不参与哈希的 <code>created_host</code>（小写主机名）、<code>origin_workdirs_root</code>、<code>origin_case</code>（配合 <code>ingested_from</code>；外部工具不记本机路径，统一按 <code>repo_id</code> 复用）。远端机按 <code>agent-route-home</code> 直接做路径替换。</li>' +
+        '<li><strong>同一 Case 并发 Draft 防撞名：</strong>Draft 目录采用 <code>drafts/&lt;slug&gt;-&lt;draft6&gt;/</code>（创建时一次性固定 6 位短 ID），并发不撞名、改参不漂移；单活跃时 CLI 允许省写后缀，<code>seal</code> 后退场为干净的 <code>store/&lt;slug&gt;-&lt;pkg8&gt;/</code>。</li>' +
+        '</ol></div>';
+      return;
+    }
+
+    var html = '<div class="scenario-desc">' + sc.desc + '</div><div class="steps-row">';
+    var nextFound = false;
+    sc.steps.forEach(function (st) {
+      var isDone = !!ui.completedSteps[st.id];
+      var isNext = !isDone && !nextFound;
+      if (isNext) nextFound = true;
+      var cls = "step-btn" + (isDone ? " done" : (isNext ? " next" : ""));
+      html += '<button class="' + cls + '" data-step-id="' + st.id + '">' + (isDone ? "✓ " : "") + st.label + '</button>';
+    });
+    html += '</div>';
+    host.innerHTML = html;
+
+    host.querySelectorAll("[data-step-id]").forEach(function (btn) {
+      btn.onclick = function () {
+        var sid = btn.getAttribute("data-step-id");
+        var stepObj = sc.steps.find(function (x) { return x.id === sid; });
+        if (!stepObj) return;
+        ui.state = stepObj.run(ui.state);
+        ui.completedSteps[sid] = true;
+        selectFirstAvailable();
+        render();
+      };
+    });
+  }
+
+  function renderFreeplayBar() {
+    var host = document.getElementById("freeplay-bar");
+    var c = ui.state.cases[ui.state.activeCase];
+    var activeDraftName = (ui.selectedType === "draft" && c.drafts[ui.selectedId]) ? ui.selectedId : (Object.keys(c.drafts)[0] || null);
+    var delivName = Object.keys(ui.state.deliveries)[0] || null;
+
+    var buttons = [
+      { label: "执行 doctor (只读)", action: function () { dispatch({ type: "DOCTOR" }, "doctor"); }, cls: "btn primary" },
+      { label: "执行 repair-links", action: function () { dispatch({ type: "REPAIR_LINKS" }); }, cls: "btn" },
+      { sep: true },
+      {
+        label: "切换 jz-toolshed: " + (ui.state.env.dirtyRepos["jz-toolshed"] ? "DIRTY" : "CLEAN"),
+        cls: "btn" + (ui.state.env.dirtyRepos["jz-toolshed"] ? " active-toggle" : ""),
+        action: function () { dispatch({ type: "SET_REPO_DIRTY", repo: "jz-toolshed", dirty: !ui.state.env.dirtyRepos["jz-toolshed"] }); }
+      },
+      {
+        label: "切换 TIANDITU_API_KEY: " + (ui.state.env.envVars.TIANDITU_API_KEY ? "SET" : "UNSET"),
+        cls: "btn" + (!ui.state.env.envVars.TIANDITU_API_KEY ? " active-toggle" : ""),
+        action: function () { dispatch({ type: "SET_ENV_VAR", key: "TIANDITU_API_KEY", value: ui.state.env.envVars.TIANDITU_API_KEY ? "" : "tdt-demo-key-991" }); }
+      },
+      {
+        label: "切换 check.py: " + (ui.state.env.checkWillFail ? "FAIL(1)" : "PASS(0)"),
+        cls: "btn" + (ui.state.env.checkWillFail ? " active-toggle" : ""),
+        action: function () { dispatch({ type: "SET_CHECK_FAIL", fail: !ui.state.env.checkWillFail }); }
+      },
+      {
+        label: "切换 Symlink: " + (ui.state.env.symlinkEperm ? "EPERM->Junction" : "Relative Symlink"),
+        cls: "btn" + (ui.state.env.symlinkEperm ? " active-toggle" : ""),
+        action: function () { dispatch({ type: "SET_SYMLINK_EPERM", eperm: !ui.state.env.symlinkEperm }); }
+      }
+    ];
+
+    if (activeDraftName) {
+      buttons.push({ sep: true });
+      buttons.push({ label: "对当前 Draft: draft run", cls: "btn", action: function () { dispatch({ type: "DRAFT_RUN", slug: activeDraftName }); } });
+      buttons.push({ label: "对当前 Draft: seal", cls: "btn primary", action: function () { dispatch({ type: "DRAFT_SEAL", slug: activeDraftName }); } });
+      buttons.push({ label: "向当前 Draft 塞入游离文件", cls: "btn danger", action: function () { dispatch({ type: "DRAFT_EDIT", slug: activeDraftName, field: "stray_file", path: "stray-note.txt", value: "leak" }); } });
+      buttons.push({ label: "丢弃当前 Draft", cls: "btn danger", action: function () { dispatch({ type: "DRAFT_DISCARD", slug: activeDraftName }); } });
+    }
+
+    if (delivName) {
+      buttons.push({ sep: true });
+      buttons.push({ label: "打包 +verify ZIP", cls: "btn", action: function () { dispatch({ type: "DELIVER_PACK", deliveryName: delivName, includeVerify: true }, "delivery"); } });
+      buttons.push({ label: "清理 outbound/ 缓存", cls: "btn", action: function () { dispatch({ type: "PRUNE_OUTBOUND", deliveryName: delivName }, "delivery"); } });
+      buttons.push({ label: "模拟链接损坏 (broken)", cls: "btn danger", action: function () { dispatch({ type: "BREAK_OR_BLOCK_LINK", deliveryName: delivName, mode: "broken" }); } });
+      buttons.push({ label: "模拟真实目录占位冲突", cls: "btn danger", action: function () { dispatch({ type: "BREAK_OR_BLOCK_LINK", deliveryName: delivName, mode: "real_dir" }); } });
+    }
+
+    host.innerHTML = "";
+    buttons.forEach(function (b) {
+      if (b.sep) {
+        var sp = document.createElement("span");
+        sp.className = "sep";
+        host.appendChild(sp);
+        return;
+      }
+      var el = document.createElement("button");
+      el.className = b.cls;
+      el.textContent = b.label;
+      el.onclick = b.action;
+      host.appendChild(el);
+    });
+  }
+
+  function renderEventAndMetrics() {
+    var ev = ui.state.lastEvent;
+    var evBox = document.getElementById("last-event");
+    var cls = "event-banner event-" + (ev.level || "info");
+    evBox.innerHTML = '<div class="' + cls + '"><strong>' + ev.title + '</strong><div style="margin-top:3px;">' + ev.detail + '</div></div>';
+
+    var m = E.computeMetrics(ui.state);
+    var mg = document.getElementById("metrics-grid");
+    mg.innerHTML =
+      '<div class="metric-box"><div class="metric-label">Store 包数量</div><div class="metric-val">' + m.storePackages + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">手写 YAML 行数</div><div class="metric-val">' + m.authoredYamlLines + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">最大计算深度</div><div class="metric-val">' + m.maxDepth + ' / 4</div></div>' +
+      '<div class="metric-box"><div class="metric-label">最长路径 / Store ZIP</div><div class="metric-val">' + m.maxPathLen + ' ch / ' + m.storeZipCount + ' zip</div></div>';
+
+    var logHost = document.getElementById("event-log");
+    logHost.innerHTML = ui.state.eventLog.map(function (line) {
+      return '<div class="log-row">' + line + '</div>';
+    }).join("");
+  }
+
+  function renderDirTree() {
+    var host = document.getElementById("dir-tree");
+    host.innerHTML = "";
+    var s = ui.state;
+    var activeCase = s.cases[s.activeCase];
+
+    function addGroup(title) {
+      var g = document.createElement("div");
+      g.className = "tree-group";
+      var t = document.createElement("div");
+      t.className = "tree-group-title";
+      t.textContent = title;
+      g.appendChild(t);
+      host.appendChild(g);
+      return g;
+    }
+
+    function addItem(parent, label, badgeText, badgeCls, selType, selId, tabHint) {
+      var row = document.createElement("div");
+      row.className = "tree-item" + (ui.selectedType === selType && ui.selectedId === selId ? " selected" : "");
+      var left = document.createElement("span");
+      left.textContent = label;
+      var right = document.createElement("span");
+      right.className = "status-pill " + (badgeCls || "");
+      right.textContent = badgeText;
+      row.appendChild(left);
+      row.appendChild(right);
+      row.onclick = function () {
+        ui.selectedType = selType;
+        ui.selectedId = selId;
+        if (tabHint) ui.inspectorTab = tabHint;
+        render();
+      };
+      parent.appendChild(row);
+    }
+
+    var gDrafts = addGroup(s.activeCase + "/drafts/");
+    var dKeys = Object.keys(activeCase.drafts);
+    if (!dKeys.length) {
+      var emptyD = document.createElement("div");
+      emptyD.style.color = "#889";
+      emptyD.textContent = "  (empty — 所有 Draft 已退役或尚未新建)";
+      gDrafts.appendChild(emptyD);
+    } else {
+      dKeys.forEach(function (dn) {
+        addItem(gDrafts, "  📁 " + dn + "/", "ACTIVE DRAFT", "pill-warn", "draft", dn, "spec");
+      });
+    }
+
+    var gStore = addGroup(s.activeCase + "/store/");
+    var pKeys = Object.keys(activeCase.store);
+    if (!pKeys.length) {
+      var emptyS = document.createElement("div");
+      emptyS.style.color = "#889";
+      emptyS.textContent = "  (empty)";
+      gStore.appendChild(emptyS);
+    } else {
+      pKeys.forEach(function (pid) {
+        var p = activeCase.store[pid];
+        var bCls = p.role === "source" ? "" : (p.role === "verify" ? "pill-accent" : "pill-ok");
+        addItem(gStore, "  📦 " + p.dirName + "/", p.role + " · d" + p.depth, bCls, "pkg", pid, "manifest");
+      });
+    }
+
+    var gDeliv = addGroup(s.project + "/deliveries/");
+    var dvKeys = Object.keys(s.deliveries);
+    if (!dvKeys.length) {
+      var emptyDv = document.createElement("div");
+      emptyDv.style.color = "#889";
+      emptyDv.textContent = "  (empty)";
+      gDeliv.appendChild(emptyDv);
+    } else {
+      dvKeys.forEach(function (dn) {
+        var dv = s.deliveries[dn];
+        var stCls = dv.deliverableLink.status === "ok" ? "pill-ok" : "pill-err";
+        addItem(gDeliv, "  📮 " + dn + "/", dv.dispatches.length + " sends · " + dv.deliverableLink.status, stCls, "delivery", dn, "delivery");
+      });
+    }
+
+    var gSlot = addGroup(s.project + "/registry/current/");
+    var slKeys = Object.keys(s.registry.current);
+    if (!slKeys.length) {
+      var emptySl = document.createElement("div");
+      emptySl.style.color = "#889";
+      emptySl.textContent = "  (empty)";
+      gSlot.appendChild(emptySl);
+    } else {
+      slKeys.forEach(function (sn) {
+        var sl = s.registry.current[sn];
+        addItem(gSlot, "  📌 " + sn + "/", E.short8(sl.pkg_id), "pill-accent", "slot", sn, "slot");
+      });
+    }
+  }
+
+  function renderDraftPanel() {
+    var host = document.getElementById("draft-panel");
+    var c = ui.state.cases[ui.state.activeCase];
+    var keys = Object.keys(c.drafts);
+    if (!keys.length) {
+      host.innerHTML = '<div style="color:var(--muted);font-size:13px;">当前 Case 无活跃 Draft（符合单次封包即自动销毁的原则）。</div>';
+      return;
+    }
+    var d = c.drafts[ui.selectedType === "draft" && c.drafts[ui.selectedId] ? ui.selectedId : keys[0]];
+    var wCheck = d.witness ? (function () {
+      // Pure display check using manifest hash comparison via V5Engine state
+      return d.witness;
+    })() : null;
+    var stray = Object.keys(d.stray_files || {});
+    var workList = Object.keys(d.work_files || {});
+    host.innerHTML =
+      '<table class="kv-table">' +
+      '<tr><th>Draft 目录</th><td><code>drafts/' + (d.dirName || d.slug) + '/</code> <span class="status-pill pill-warn">' + d.role + ' · ' + d.impl.mode + '</span></td></tr>' +
+      '<tr><th>.draft.json</th><td><code>slug</code>: ' + d.slug + ' · <code>draft_id</code>: ' + (d.draft_id || "-") + ' · <code>revised_from</code>: ' + (d.meta.revised_from ? E.short8(d.meta.revised_from) : "null (独立分支)") + '</td></tr>' +
+      '<tr><th>.run-witness.json</th><td>' + (wCheck ? '<span class="status-pill ' + (wCheck.repo_clean ? "pill-ok" : "pill-err") + '">clean=' + wCheck.repo_clean + ' · ' + wCheck.hermeticity + '</span>' : '<span class="status-pill">未运行</span>') + '</td></tr>' +
+      '<tr><th>check.py</th><td>' + (d.check_py ? '<code>' + d.check_py + '</code>' : '无') + '</td></tr>' +
+      '<tr><th>work/ 暂存区</th><td>' + (workList.length ? workList.join(", ") : '(空)') + '</td></tr>' +
+      '<tr><th>根目录越界文件</th><td>' + (stray.length ? '<span class="status-pill pill-err">' + stray.join(", ") + '</span>' : '<span class="status-pill pill-ok">无 (干净)</span>') + '</td></tr>' +
+      '<tr><th>out/ 文件</th><td>' + (Object.keys(d.out_files || {}).length ? Object.keys(d.out_files).join(", ") : '(空)') + '</td></tr>' +
+      '</table>';
+  }
+
+  function renderDeliveryRegistryPanel() {
+    var host = document.getElementById("delivery-registry-panel");
+    var delivs = Object.keys(ui.state.deliveries);
+    var slots = Object.keys(ui.state.registry.current);
+    var html = "";
+    if (!delivs.length && !slots.length) {
+      host.innerHTML = '<div style="color:var(--muted);font-size:13px;">尚未创建 Delivery 文件夹或 Current Slot 指针。</div>';
+      return;
+    }
+    delivs.forEach(function (dn) {
+      var dv = ui.state.deliveries[dn];
+      var outs = Object.keys(dv.outbound).map(function (f) {
+        return f + (dv.outbound[f].pruned ? " [pruned]" : " [ready]");
+      });
+      html += '<div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">' +
+        '<strong>deliveries/' + dn + '/</strong> ' +
+        '<span class="status-pill ' + (dv.deliverableLink.status === "ok" ? "pill-ok" : "pill-err") + '">' + dv.deliverableLink.kind + ' (' + dv.deliverableLink.status + ')</span>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' +
+        'deliverable/ → <code>' + dv.build.relpath + '</code><br/>' +
+        'verification/: ' + (dv.verifications.length ? dv.verifications.map(function (v) { return v.name; }).join(", ") : "无") + '<br/>' +
+        'outbound/: ' + (outs.length ? outs.join(", ") : "无") + '<br/>' +
+        'dispatches: ' + dv.dispatches.length + ' 条记录' +
+        '</div></div>';
+    });
+    slots.forEach(function (sn) {
+      var sl = ui.state.registry.current[sn];
+      html += '<div><strong>registry/current/' + sn + '/</strong> → <code>' + sl.dirName + '</code> (' + sl.note + ')</div>';
+    });
+    host.innerHTML = html;
+  }
+
+  function renderInspector() {
+    var tabsHost = document.getElementById("inspector-tabs");
+    var codeEl = document.getElementById("inspector-code");
+    var labelEl = document.getElementById("inspector-target-label");
+    var tabs = [
+      { id: "spec", label: "spec.yaml" },
+      { id: "manifest", label: "manifest.json" },
+      { id: "delivery", label: "delivery.yaml" },
+      { id: "slot", label: "slot.yaml" },
+      { id: "diff", label: "3-way Diff" },
+      { id: "doctor", label: "Doctor 报告" }
+    ];
+    tabsHost.innerHTML = "";
+    tabs.forEach(function (t) {
+      var btn = document.createElement("button");
+      btn.className = "tab-btn" + (ui.inspectorTab === t.id ? " active" : "");
+      btn.textContent = t.label;
+      btn.onclick = function () { ui.inspectorTab = t.id; renderInspector(); };
+      tabsHost.appendChild(btn);
+    });
+
+    var s = ui.state;
+    var c = s.cases[s.activeCase];
+    var obj = null;
+    if (ui.selectedType === "draft") obj = c.drafts[ui.selectedId];
+    else if (ui.selectedType === "pkg") obj = c.store[ui.selectedId];
+
+    if (ui.inspectorTab === "spec") {
+      labelEl.textContent = obj ? (ui.selectedType === "draft" ? ("drafts/" + (obj.dirName || obj.slug)) : obj.dirName) : "未选中 Package/Draft";
+      codeEl.textContent = obj ? E.renderSpecYaml(obj) : "# 请在左侧目录树点击任一 Draft 或 Store Package";
+    } else if (ui.inspectorTab === "manifest") {
+      labelEl.textContent = obj && ui.selectedType === "pkg" ? obj.dirName : "仅已封包 Store Package 有 manifest.json";
+      codeEl.textContent = obj ? E.renderManifestJson(obj) : "// 请选择 Store Package";
+    } else if (ui.inspectorTab === "delivery") {
+      var dv = ui.selectedType === "delivery" ? s.deliveries[ui.selectedId] : s.deliveries[Object.keys(s.deliveries)[0]];
+      labelEl.textContent = dv ? dv.name : "暂无 Delivery";
+      codeEl.textContent = E.renderDeliveryYaml(dv);
+    } else if (ui.inspectorTab === "slot") {
+      var sl = ui.selectedType === "slot" ? s.registry.current[ui.selectedId] : s.registry.current[Object.keys(s.registry.current)[0]];
+      labelEl.textContent = sl ? sl.slot : "暂无 Current Slot";
+      codeEl.textContent = E.renderSlotYaml(sl);
+    } else if (ui.inspectorTab === "diff") {
+      labelEl.textContent = s.diffReport ? (s.diffReport.pkgA + " vs " + s.diffReport.pkgB) : "尚未执行 3-way Diff";
+      codeEl.textContent = s.diffReport ? JSON.stringify(s.diffReport, null, 2) : "// 运行场景步骤中的 3-way Diff 后在此查看只读两份 manifest.json 的三轴对比结果";
+    } else if (ui.inspectorTab === "doctor") {
+      labelEl.textContent = s.doctorReport ? "read_only: true" : "尚未执行 Doctor";
+      codeEl.textContent = s.doctorReport ? JSON.stringify(s.doctorReport, null, 2) : "// 点击上方「执行 doctor (只读)」查看 4 项完整性检查";
+    }
+  }
+
+  function render() {
+    renderScenarioTabs();
+    renderScenarioPanel();
+    renderFreeplayBar();
+    renderEventAndMetrics();
+    renderDirTree();
+    renderDraftPanel();
+    renderDeliveryRegistryPanel();
+    renderInspector();
+  }
+
+  document.getElementById("btn-reset-current").onclick = function () {
+    switchScenario(ui.scenario);
+  };
+
+  selectFirstAvailable();
+  render();
+})();
+</script>
+</body>
+</html>

@@ -20,6 +20,7 @@ import { parseDagV4, peekIsV4 } from './parse-v4.ts';
 import { serializeDagV4 } from './serialize-v4.ts';
 import { captureEnvironment, todayStamp, writeStepScaffold } from './mutate.ts';
 import { DAG_FILENAME, AxisIdSchema, type AxisSpec, type DagFileV4, type Intake, type StepSpecV4, type StepStatus } from './schema.ts';
+import { stepReference } from './step-reference.ts';
 import { intakeSelectionProblem } from './intakes.ts';
 
 /** The canonical main-axis id (spec §1: the converted primary axis is `main`). */
@@ -161,6 +162,23 @@ function findStepInAxis(axis: AxisSpec, stepId: string): StepSpecV4 {
   return step;
 }
 
+/** A registered step's logical owner takes precedence over its folder's axis. */
+function stepAtCwd(dag: DagFileV4, rel: string): { axis: AxisSpec; step: StepSpecV4; via: 'cwd-step' } | undefined {
+  const matches: { axis: AxisSpec; step: StepSpecV4; via: 'cwd-step' }[] = [];
+  for (const axis of dag.axes) {
+    for (const step of axis.steps) {
+      if (step.path !== '.' && relAtOrUnder(step.path, rel)) matches.push({ axis, step, via: 'cwd-step' });
+    }
+  }
+  if (matches.length > 1) {
+    throw new UsageRefusedError(
+      `ambiguous scope: cwd is inside ${matches.length} registered step paths`
+        + ` (${matches.map(({ step }) => step.path).join(', ')}) — pass a canonical AXIS/STEP selector`,
+    );
+  }
+  return matches[0];
+}
+
 /**
  * Resolve an axis: canonical `AXIS/STEP` selector axis part, explicit --axis,
  * then registered-path cwd inference. At the workdir root with no override
@@ -173,11 +191,12 @@ export function resolveAxisRef(dag: DagFileV4, workdirDir: string, q: ScopeQuery
     return { axis: findAxisOrRefuse(dag, q.selector.split('/')[0]), via: 'selector' };
   }
   if (q.axis) return { axis: findAxisOrRefuse(dag, q.axis), via: 'axis-flag' };
-  // cwd inference: the most specific registered axis folder containing cwd.
-  // '.' (a converted main axis) deliberately claims nothing — root cwd stays
-  // un-inferred and root-level locations resolve through step paths.
+  // Registered step ownership wins even when the step lives in another axis's
+  // folder. '.' (a converted root-backed axis) deliberately claims nothing.
   const rel = cwdRel(workdirDir, q.cwd);
   if (rel !== '.') {
+    const current = stepAtCwd(dag, rel);
+    if (current) return current;
     const containing = dag.axes.filter((a) => a.path !== '.' && relAtOrUnder(a.path, rel));
     if (containing.length > 1) {
       throw new UsageRefusedError(
@@ -218,18 +237,10 @@ export function resolveStepRef(dag: DagFileV4, workdirDir: string, q: ScopeQuery
 
   const rel = cwdRel(workdirDir, q.cwd);
   if (rel !== '.') {
-    // A registered step path containing cwd is the current step.
-    const stepMatches = dag.axes.flatMap((a) => a.steps.map((s) => ({ axis: a, step: s })))
-      .filter((m) => m.step.path !== '.' && relAtOrUnder(m.step.path, rel));
-    if (stepMatches.length > 1) {
-      throw new UsageRefusedError(
-        `ambiguous scope: cwd is inside ${stepMatches.length} registered step paths`
-          + ` (${stepMatches.map((m) => m.step.path).join(', ')}) — pass a canonical AXIS/STEP selector`,
-      );
-    }
-    if (stepMatches.length === 1) {
-      const { axis, step } = stepMatches[0];
-      if (!bare || bare === step.id) return { axis, step, via: 'cwd-step' };
+    const current = stepAtCwd(dag, rel);
+    if (current) {
+      const { axis, step } = current;
+      if (!bare || bare === step.id) return current;
       // a different bare id is searched within the cwd-inferred axis
       return { axis, step: findStepInAxis(axis, bare), via: 'cwd-axis' };
     }
@@ -519,6 +530,30 @@ export function createAxis(
       ...(branch !== undefined ? { branch_origin: branch } : {}),
       ...(opts.continuesFrom !== undefined ? { continues_from: opts.continuesFrom } : {}),
       ...(intakeRecords.length > 0 ? { intakes: intakeRecords.map((i) => i.name) } : {}),
+      operation: lock.operation_uuid,
+    };
+  });
+}
+
+/** Update the description without changing axis identity or ownership. */
+export function describeAxisV4(
+  workdirDir: string,
+  axisId: string,
+  { title, purpose }: { title?: string; purpose?: string },
+): { axis: string; title?: string; purpose: string; operation: string } {
+  if (title === undefined && purpose === undefined) {
+    throw new UsageRefusedError('axis describe requires --title <text> or --purpose <text>');
+  }
+  if (title !== undefined && !title.trim()) throw new UsageRefusedError('axis describe --title must be nonblank');
+  if (purpose !== undefined && !purpose.trim()) throw new UsageRefusedError('axis describe --purpose must be nonblank');
+  return commitUnderLockV4(workdirDir, 'axis-describe', (dag, lock) => {
+    const axis = findAxisOrRefuse(dag, axisId);
+    if (title !== undefined) axis.title = title;
+    if (purpose !== undefined) axis.purpose = purpose;
+    return {
+      axis: axis.id,
+      ...(axis.title !== undefined ? { title: axis.title } : {}),
+      purpose: axis.purpose,
       operation: lock.operation_uuid,
     };
   });
@@ -876,9 +911,8 @@ export function resolveFreshStep(
   workdirDir: string,
   q: ScopeQuery,
 ): { axis: AxisSpec; step: StepSpecV4 } {
-  // Resolved against the fresh root inside the lock: a concurrent writer may
-  // have added steps but never moves or removes them (append-only) — the
-  // resolved step must still exist.
+  // Resolve ownership from the current registry inside the lock; a concurrent
+  // axis split or rename may have changed it.
   const r = resolveStepRef(dag, workdirDir, q);
   if (!r.step) {
     throw new UsageRefusedError(
@@ -924,15 +958,19 @@ export function supersedeV4(
   return commitUnderLockV4(workdirDir, 'step-supersede', (dag, lock) => {
     const old = resolveFreshStep(dag, workdirDir, oldQ);
     const repl = resolveFreshStep(dag, workdirDir, newQ);
-    const target = old.axis.steps.find((s) => s.id === old.step.id)!;
+    const target = old.step;
     // Revalidated against the latest root: a concurrent writer may already
     // have superseded this step — abort rather than overwrite newer state.
-    if (target.superseded_by != null && target.superseded_by !== repl.step.id) {
-      throw new StalePreconditionError(
-        `stale precondition: ${old.axis.id}/${old.step.id} already superseded by ${target.superseded_by}`,
-      );
+    if (target.superseded_by != null) {
+      const prior = stepReference(old.axis.id, target.superseded_by);
+      if (prior.axis !== repl.axis.id || prior.step !== repl.step.id) {
+        throw new StalePreconditionError(
+          `stale precondition: ${old.axis.id}/${old.step.id} already superseded by ${target.superseded_by}`,
+        );
+      }
+    } else {
+      target.superseded_by = old.axis.id === repl.axis.id ? repl.step.id : `${repl.axis.id}/${repl.step.id}`;
     }
-    target.superseded_by = repl.step.id;
     target.updated = todayStamp();
     return {
       axis: old.axis.id,

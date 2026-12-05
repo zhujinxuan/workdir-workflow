@@ -88,6 +88,19 @@ Moving sibling steps and their explicitly included raw companion together preser
 - Under the workdir lock, the command preflights and validates the candidate, creates the destination, renames directories, then atomically replaces the root DAG. An ordinary thrown failure attempts reverse-order directory rollback and removes only the empty destination. If rollback cannot finish, the error reports `rollback incomplete` and unresolved locations; retained payload is not recursively deleted.
 - This is **not** an atomic multi-directory OS transaction or a journaled process-death recovery protocol. The conversion journal and `convert` resume behavior do not recover an interrupted relocation. After process death or incomplete rollback, inspect the reported/on-disk locations before any further mutation.
 
+## Path-preserving repartition: `workdir axis split`
+
+Use this when selected registered steps should have a different owning axis but working paths must remain stable for existing scripts and applications.
+
+```bash
+workdir axis new deprecated --purpose "Superseded steps retained for provenance"
+workdir axis split main deprecated --steps "step-01-old;step-03-obsolete" --dry-run
+workdir axis split main deprecated --steps "step-01-old;step-03-obsolete"
+workdir doctor
+```
+
+The destination must be empty. The split preserves paths, status, file bytes, and captured fingerprints. It qualifies existing cross-axis typed handoffs and supersession targets as `AXIS/STEP`; new cross-axis inputs still use named intakes. It refuses migrations that cannot preserve existing evidence or a branch anchor. `axis list` reports logical ownership; the folder on disk can still be under the former axis. Do not follow this with a physical rename of either axis sharing those paths; the rename guard refuses overlapping ownership.
+
 ## The converter is retained standalone
 
 `workdir convert` is deliberately kept maintained — with its fixtures and tests — for **late archives**: legacy roots discovered after the v4 cutover stay explicitly convertible, while the normal runtime contains no legacy reader/writer fallback (ADR-0008). The retained old writers (`new-step`, `step-status`, `supersede`, `io`, `adopt`) serve un-converted v1/v2/v3 archives only and refuse a v4 root; they are not a migration path — conversion is the only one.

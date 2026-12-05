@@ -88,9 +88,9 @@ export const InputFingerprintSchema = z.object({
 });
 export type InputFingerprint = z.infer<typeof InputFingerprintSchema>;
 
-/** v4 typed same-axis input (ticket 04): producer `{step, output}` plus the
- *  consumer-recorded fingerprints. Empty fingerprints mean the consumer has
- *  captured no evidence — unknown, never fresh. */
+/** Typed input: a producer's bare same-axis step ID (or AXIS/STEP after a
+ *  split), declared output, and consumer-recorded fingerprints. Empty
+ *  fingerprints are unknown evidence, never fresh. */
 export const TypedInputSchema = z.object({
   step: z.string().min(1),
   output: SlugSchema,
@@ -298,8 +298,8 @@ export const IntegrationIntakeInputSchema = z.object({
 });
 export type IntegrationIntakeInput = z.infer<typeof IntegrationIntakeInputSchema>;
 
-/** One exact input binding of an immutable integration (spec §2): an
- *  unpublished same-axis handoff bound by the consumer-recorded fingerprints. */
+/** Exact input binding of an immutable integration: an unpublished step
+ *  handoff bound by the consumer-recorded fingerprints and step reference. */
 export const IntegrationHandoffInputSchema = z.object({
   kind: z.literal('handoff'),
   step: z.string().min(1),

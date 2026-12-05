@@ -43,6 +43,7 @@ import { jcsStringify, sha256Hex } from './canonical.ts';
 import { scopedDiagnosisV4 } from './doctor.ts';
 import type { DoctorFinding } from './handoffs.ts';
 import { findAxisOf, findRegistryOn, resolveIntakeRecordV4 } from './intakes.ts';
+import { resolveStepReference } from './step-reference.ts';
 import {
   SlugSchema,
   type AxisSpec,
@@ -269,13 +270,14 @@ function integrationStalenessFindings(
       }
       continue;
     }
-    const producer = axis.steps.find((s) => s.id === input.step);
+    const producer = resolveStepReference(dag, axis.id, input.step)?.step;
+    const producerRef = input.step.includes('/') ? input.step : `${axis.id}/${input.step}`;
     const declared = producer?.declared_outputs?.find((d) => d.name === input.output);
     if (!producer || !declared) {
       out.push(stale({
-        expected: `producer ${axis.id}/${input.step} to still declare output '${input.output}'`,
+        expected: `producer ${producerRef} to still declare output '${input.output}'`,
         actual: !producer ? 'the producer step no longer exists' : 'the declared output was removed',
-        dependency_path: [`${axis.id}/${input.step}`, subject],
+        dependency_path: [producerRef, subject],
       }));
       continue;
     }
@@ -292,7 +294,7 @@ function integrationStalenessFindings(
           path: canon,
           expected: 'the producer member to be covered by the integration fingerprints',
           actual: 'no fingerprint covers this member',
-          dependency_path: [`${axis.id}/${producer.id}`, subject],
+          dependency_path: [producerRef, subject],
         }));
         continue;
       }
@@ -305,7 +307,7 @@ function integrationStalenessFindings(
           path: canon,
           expected: `sha256:${fp.sha256} length ${fp.length}`,
           actual: 'missing',
-          dependency_path: [`${axis.id}/${producer.id}`, subject],
+          dependency_path: [producerRef, subject],
         }));
         continue;
       }
@@ -314,7 +316,7 @@ function integrationStalenessFindings(
           path: canon,
           expected: `sha256:${fp.sha256} length ${fp.length}`,
           actual: 'not a file',
-          dependency_path: [`${axis.id}/${producer.id}`, subject],
+          dependency_path: [producerRef, subject],
         }));
         continue;
       }
@@ -325,7 +327,7 @@ function integrationStalenessFindings(
           path: canon,
           expected: `sha256:${fp.sha256} length ${fp.length}`,
           actual: `sha256:${digest} length ${bytes.length}`,
-          dependency_path: [`${axis.id}/${producer.id}`, subject],
+          dependency_path: [producerRef, subject],
         }));
       }
     }
@@ -335,7 +337,7 @@ function integrationStalenessFindings(
           path: fp.path,
           expected: 'the producer to still declare this recorded member',
           actual: 'the producer no longer declares this member in the referenced output',
-          dependency_path: [`${axis.id}/${producer.id}`, subject],
+          dependency_path: [producerRef, subject],
         }));
       }
     }

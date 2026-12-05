@@ -292,7 +292,7 @@ describe('step lifecycle', () => {
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.stdout);
     expect(doc).toMatchObject({ old_step: 'side/step-00-b', new_step: 'main/step-00-a', new_axis: 'main' });
-    expect(readDag(wd).axes[1].steps[0].superseded_by).toBe('step-00-a');
+    expect(readDag(wd).axes[1].steps[0].superseded_by).toBe('main/step-00-a');
   });
 
   test('step show reports the full record; unknown selectors refuse', () => {

@@ -1,9 +1,15 @@
 import { parse as yamlParse } from 'yaml';
 import { DagFileV4Schema, type DagFileV4 } from './schema.ts';
 import { registeredStorageNamespacesV4 } from './storage.ts';
+import { stepReference } from './step-reference.ts';
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function handoffKey(axisId: string, reference: string, output: string): string {
+  const { axis, step } = stepReference(axisId, reference);
+  return `${axis}/${step}:${output}`;
+}
 
 /** Old-writer refusal (upgrade instruction), used by parse.ts drift + tests. */
 export const V4_OLD_WRITER_REFUSAL =
@@ -101,8 +107,8 @@ export function parseDagV4(text: string): ParsedV4 {
       }
       const typedPairs = new Set<string>();
       for (const t of step.typed_inputs ?? []) {
-        const pair = `${t.step}:${t.output}`;
-        if (typedPairs.has(pair)) drift.push(`axis ${axis.id} step ${step.id}: duplicate typed input ${pair}`);
+        const pair = handoffKey(axis.id, t.step, t.output);
+        if (typedPairs.has(pair)) drift.push(`axis ${axis.id} step ${step.id}: duplicate typed input ${t.step}:${t.output}`);
         typedPairs.add(pair);
       }
       // ticket-08: intake-input names must be unique inside one step, and a
@@ -124,7 +130,9 @@ export function parseDagV4(text: string): ParsedV4 {
         integrationOutputs.add(key);
         const inputKeys = new Set<string>();
         for (const input of integ.inputs) {
-          const inputKey = input.kind === 'intake' ? `intake:${input.intake}` : `handoff:${input.step}:${input.output}`;
+          const inputKey = input.kind === 'intake'
+            ? `intake:${input.intake}`
+            : `handoff:${handoffKey(axis.id, input.step, input.output)}`;
           if (inputKeys.has(inputKey)) {
             drift.push(`axis ${axis.id} step ${step.id} integration ${key}: duplicate input binding ${inputKey}`);
           }

@@ -34,7 +34,9 @@ bun {SKILL}/src/cli/workdir.ts <command>
 | `axis new <id> --continues-from AXIS …` | Continuation axis (acyclic lineage, no inherited contract or delivery retargeting) |
 | `axis list` / `axis show <id>` | Inspect axes with their paths and steps |
 | `axis relocate <id> --path <axis-N-id> [--include a;b]` | Physically move a root-backed legacy axis's registered steps plus explicit unregistered companions; update live paths (limits and caller updates: `@references/migration.md`) |
+| `axis split <source> <empty-destination> --steps "a;b" [--dry-run]` | Reassign selected step registrations without moving files; preserve fingerprint bytes and rewrite affected selector identities (see `@references/migration.md`) |
 | `axis rename <old> <new>` | Rename the live axis and physically move its working folder; mark replayability dirty, preserve historical evidence and existing consumers; root-backed axes must relocate first |
+| `axis describe <id> [--title t] [--purpose p]` | Change the display title or purpose in place without renaming the axis or moving files |
 | `axis replayable <id> --note <evidence>` | Explicitly acknowledge repaired and verified replayability; requires a nonblank evidence note and a prior move marker; never executes scripts |
 | `step new <name> [--skill s] [--inputs a;b] [--description d] [--from-checkout <p>] [--tools a;b]` | Create `step-NN-<name>/` inside the scoped axis (numbering restarts per axis; NN auto-allocated under the workdir lock); captures the enclosing checkout as the step `environment:` block |
 | `step show [AXIS/STEP]` | Show a step (canonical selector, bare id, or cwd inference) |

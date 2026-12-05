@@ -3,9 +3,10 @@
  * doctor.
  *
  * Declared outputs are named bundles of step-relative member paths (spec §1
- * user story 15). Typed inputs reference a same-axis producer `{step, output}`
- * and carry the consumer-recorded canonical path/length/SHA-256 fingerprints
- * captured before execution, integration or publication (user story 16).
+ * user story 15). Typed inputs normally reference a same-axis producer; axis
+ * splits can preserve an existing handoff with an axis-qualified reference.
+ * Consumers capture path/length/SHA-256 fingerprints before execution,
+ * integration or publication (user story 16).
  * Missing fingerprints are unknown evidence — never fresh — and changed or
  * missing producer bytes make dependents stale through doctor findings only:
  * no synthetic revisions, no generation counters, no repair (spec §5).
@@ -21,6 +22,7 @@ import { UsageRefusedError } from './contract.ts';
 import { commitUnderLockV4, resolveFreshStep, type ScopeQuery } from './v4.ts';
 import { intakeProducerOfV4 } from './intakes.ts';
 import { todayStamp } from './mutate.ts';
+import { isValidStepReference, resolveStepReference, stepReference } from './step-reference.ts';
 import {
   SlugSchema,
   type DagFileV4,
@@ -65,16 +67,14 @@ export function memberPathProblem(member: string, bundle: readonly string[]): st
 }
 
 interface ParsedUse {
-  /** Producer step id, bare — typed inputs are same-axis only. */
+  axis: string;
   step: string;
   output: string;
 }
 
 /**
- * `<producer-step>:<output-name>` grammar for --use / --rm-use values. A
- * canonical `AXIS/STEP` form is accepted only when the axis part is the
- * consumer's own axis; anything cross-axis is refused — cross-axis
- * consumption goes through named intakes (spec §2, later ticket).
+ * `<producer-step>:<output-name>` grammar for --use / --rm-use values.
+ * A bare producer ID is relative to the consumer's axis.
  */
 function parseUseSpec(raw: string, axisId: string): ParsedUse {
   const colon = raw.indexOf(':');
@@ -90,19 +90,13 @@ function parseUseSpec(raw: string, axisId: string): ParsedUse {
       `invalid declared output name '${output}' in typed input '${raw}' — output names are lowercase slugs (a-z, 0-9, hyphens)`,
     );
   }
-  if (stepPart.includes('/')) {
-    const slash = stepPart.indexOf('/');
-    const axisPart = stepPart.slice(0, slash);
-    const stepId = stepPart.slice(slash + 1);
-    if (!stepId || axisPart !== axisId) {
-      throw new UsageRefusedError(
-        `typed input '${raw}' must name a producer in the same axis (${axisId})`
-          + ' — cross-axis consumption goes through named intakes, not typed step inputs',
-      );
-    }
-    return { step: stepId, output };
-  }
-  return { step: stepPart, output };
+  return { ...stepReference(axisId, stepPart), output };
+}
+
+function matchesTypedInput(axisId: string, input: TypedInput, use: ParsedUse): boolean {
+  if (input.output !== use.output) return false;
+  const ref = stepReference(axisId, input.step);
+  return ref.axis === use.axis && ref.step === use.step;
 }
 
 /** Canonical workdir-root-relative path of one producer member as observed by
@@ -153,7 +147,7 @@ export interface StepIoOptions {
   rmOutput?: string;
   /** --use raw `<producer-step>:<output>` values to add. */
   uses?: string[];
-  /** --rm-use raw `<producer-step>:<output>` values to remove. */
+  /** --rm-use raw `<producer-step>:<output>` values, including migrated AXIS/STEP references. */
   rmUses?: string[];
   /** --use-intake intake names to add (ticket 08): the step consumes the
    *  named intakes of its own axis; the actual cross-axis producer is the
@@ -197,11 +191,17 @@ export function stepIoV4(workdirDir: string, q: ScopeQuery, opts: StepIoOptions)
             + ` (declared: ${outputs.map((d) => d.name).join(', ') || 'none'})`,
         );
       }
-      // Same-axis consumers only — a typed input always resolves its producer
-      // within its own axis.
-      const consumers = axis.steps
-        .filter((s) => typedInputsOf(s).some((t) => t.step === target.id && t.output === opts.rmOutput))
-        .map((s) => `${axis.id}/${s.id}`);
+      const removed = { axis: axis.id, step: target.id, output: opts.rmOutput };
+      const consumers: string[] = [];
+      if (isValidStepReference(removed)) {
+        for (const consumerAxis of dag.axes) {
+          for (const consumer of consumerAxis.steps) {
+            if (typedInputsOf(consumer).some((t) => matchesTypedInput(consumerAxis.id, t, removed))) {
+              consumers.push(`${consumerAxis.id}/${consumer.id}`);
+            }
+          }
+        }
+      }
       if (consumers.length > 0) {
         throw new UsageRefusedError(
           `declared output '${opts.rmOutput}' on ${axis.id}/${target.id} is referenced by typed inputs of`
@@ -242,6 +242,15 @@ export function stepIoV4(workdirDir: string, q: ScopeQuery, opts: StepIoOptions)
     if (opts.uses !== undefined && opts.uses.length > 0) {
       for (const raw of opts.uses) {
         const use = parseUseSpec(raw, axis.id);
+        if (!isValidStepReference(use)) {
+          throw new UsageRefusedError(`invalid producer in typed input '${raw}' — use STEP or AXIS/STEP`);
+        }
+        if (use.axis !== axis.id) {
+          throw new UsageRefusedError(
+            `typed input '${raw}' must name a producer in the same axis (${axis.id})`
+              + ' — cross-axis consumption goes through named intakes, not typed step inputs',
+          );
+        }
         const producer = axis.steps.find((s) => s.id === use.step);
         if (!producer) {
           throw new UsageRefusedError(
@@ -258,7 +267,7 @@ export function stepIoV4(workdirDir: string, q: ScopeQuery, opts: StepIoOptions)
           );
         }
         const inputs = typedInputsOf(target);
-        if (!inputs.some((t) => t.step === use.step && t.output === use.output)) {
+        if (!inputs.some((t) => matchesTypedInput(axis.id, t, use))) {
           target.typed_inputs = [...inputs, { step: use.step, output: use.output, fingerprints: [] }];
         }
       }
@@ -271,13 +280,13 @@ export function stepIoV4(workdirDir: string, q: ScopeQuery, opts: StepIoOptions)
       for (const raw of opts.rmUses) {
         const use = parseUseSpec(raw, axis.id);
         const inputs = typedInputsOf(target);
-        if (!inputs.some((t) => t.step === use.step && t.output === use.output)) {
+        const rest = inputs.filter((t) => !matchesTypedInput(axis.id, t, use));
+        if (rest.length === inputs.length) {
           throw new UsageRefusedError(
-            `no such typed input '${use.step}:${use.output}' on ${axis.id}/${target.id}`
+            `no such typed input '${raw}' on ${axis.id}/${target.id}`
               + ` (typed inputs: ${inputs.map((t) => `${t.step}:${t.output}`).join(', ') || 'none'})`,
           );
         }
-        const rest = inputs.filter((t) => !(t.step === use.step && t.output === use.output));
         if (rest.length === 0) delete target.typed_inputs;
         else target.typed_inputs = rest;
       }
@@ -380,17 +389,18 @@ export function captureTypedInputsV4(workdirDir: string, q: ScopeQuery): Capture
     }
     let captured = 0;
     for (const t of inputs) {
-      const producer = axis.steps.find((s) => s.id === t.step);
-      if (!producer) {
+      const resolved = resolveStepReference(dag, axis.id, t.step);
+      if (!resolved) {
         throw new UsageRefusedError(
-          `typed input ${t.step}:${t.output} names no step in axis ${axis.id}`
+          `typed input ${t.step}:${t.output} on ${axis.id}/${target.id} does not resolve to a producer step`
             + ' — fix or remove it (--rm-use) before capturing fingerprints',
         );
       }
+      const { axis: producerAxis, step: producer } = resolved;
       const output = declaredOutputsOf(producer).find((d) => d.name === t.output);
       if (!output) {
         throw new UsageRefusedError(
-          `producer ${axis.id}/${producer.id} declares no output '${t.output}' — nothing to capture`
+          `producer ${producerAxis.id}/${producer.id} declares no output '${t.output}' — nothing to capture`
             + ` for the typed input ${t.step}:${t.output}`,
         );
       }
@@ -439,9 +449,9 @@ export function captureTypedInputsV4(workdirDir: string, q: ScopeQuery): Capture
 /**
  * Full step-DAG cycle check across axes (spec §1 user story 13). Nodes are
  * `AXIS/STEP` identities; edges run producer -> consumer for every typed
- * input whose producer resolves in the consumer's own axis, plus one edge
- * per step `intake_inputs` entry (ticket 08): the intake resolves to the
- * current (follower) or pinned revision, and its producing step — possibly
+ * input whose producer resolves, including handoffs retained by a split,
+ * plus one edge per step `intake_inputs` entry (ticket 08): the intake resolves
+ * to the current (follower) or pinned revision, and its producing step — possibly
  * on another axis — is the edge's producer. Unresolvable references are
  * doctor findings, never silent edges. Creation-order numbering is never
  * consulted: a later-numbered step feeding an earlier one stays a valid
@@ -456,16 +466,16 @@ function findStepCycle(dag: DagFileV4): string[] | null {
   }
   for (const axis of dag.axes) {
     for (const step of axis.steps) {
+      const consumer = node(axis.id, step.id);
       for (const t of typedInputsOf(step)) {
-        const producer = node(axis.id, t.step);
-        if (!adj.has(producer)) continue;
-        adj.get(producer)!.push(node(axis.id, step.id));
+        const ref = stepReference(axis.id, t.step);
+        if (!isValidStepReference(ref)) continue;
+        adj.get(node(ref.axis, ref.step))?.push(consumer);
       }
       // Cross-axis intake edges: resolved revision's producing step -> this step.
       for (const name of step.intake_inputs ?? []) {
         const producer = intakeProducerOfV4(dag, axis.id, name);
-        if (!producer || !adj.has(node(producer.axis, producer.step))) continue;
-        adj.get(node(producer.axis, producer.step))!.push(node(axis.id, step.id));
+        if (producer) adj.get(node(producer.axis, producer.step))?.push(consumer);
       }
     }
   }
@@ -620,9 +630,11 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
     for (const step of axis.steps) {
       for (const t of typedInputsOf(step)) {
         const consumer = `${axis.id}/${step.id}`;
-        const subject = `${axis.id}/${t.step}:${t.output}`;
-        const producer = axis.steps.find((s) => s.id === t.step);
+        const producerRef = t.step.includes('/') ? t.step : `${axis.id}/${t.step}`;
+        const subject = `${producerRef}:${t.output}`;
+        const producer = resolveStepReference(dag, axis.id, t.step)?.step;
         if (!producer) {
+          const ref = stepReference(axis.id, t.step);
           findings.push({
             code: 'STEP_INPUT_BROKEN_REFERENCE',
             severity: 'blocker',
@@ -630,7 +642,9 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
             target: consumer,
             subject,
             dependency_path: [consumer],
-            reason: `typed input names producer step '${t.step}' which does not exist in axis '${axis.id}'`,
+            reason: !isValidStepReference(ref)
+              ? `invalid typed input producer reference '${t.step}' — expected STEP or AXIS/STEP`
+              : `typed input names producer step '${ref.step}' which does not exist in axis '${ref.axis}'`,
             required_action: `fix or remove the typed input: workdir step io ${consumer} --rm-use ${t.step}:${t.output}`,
           });
           continue;
@@ -643,8 +657,8 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
             scope: 'root',
             target: consumer,
             subject,
-            dependency_path: [`${axis.id}/${producer.id}`, consumer],
-            reason: `producer ${axis.id}/${producer.id} declares no output '${t.output}'`,
+            dependency_path: [producerRef, consumer],
+            reason: `producer ${producerRef} declares no output '${t.output}'`,
             required_action: `fix or remove the typed input: workdir step io ${consumer} --rm-use ${t.step}:${t.output}`,
           });
           continue;
@@ -656,7 +670,7 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
             scope: 'root',
             target: consumer,
             subject,
-            dependency_path: [`${axis.id}/${producer.id}`, consumer],
+            dependency_path: [producerRef, consumer],
             reason: 'consumer recorded no fingerprints — the handoff is unknown evidence, never fresh',
             required_action: captureAction(consumer),
           });
@@ -678,7 +692,7 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
               subject,
               path: canon,
               actual: 'no fingerprint recorded for this producer member',
-              dependency_path: [`${axis.id}/${producer.id}`, consumer],
+              dependency_path: [producerRef, consumer],
               reason: 'producer bundle changed: the member is not covered by the recorded fingerprints',
               required_action: captureAction(consumer),
             });
@@ -698,7 +712,7 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
               path: canon,
               expected: `sha256:${fp.sha256} length ${fp.length}`,
               actual: 'missing',
-              dependency_path: [`${axis.id}/${producer.id}`, consumer],
+              dependency_path: [producerRef, consumer],
               reason: 'producer bytes are missing after the consumer recorded its fingerprints',
               required_action: captureAction(consumer),
             });
@@ -714,7 +728,7 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
               path: canon,
               expected: `sha256:${fp.sha256} length ${fp.length}`,
               actual: 'not a file',
-              dependency_path: [`${axis.id}/${producer.id}`, consumer],
+              dependency_path: [producerRef, consumer],
               reason: 'producer member is no longer a regular file',
               required_action: captureAction(consumer),
             });
@@ -732,7 +746,7 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
               path: canon,
               expected: `sha256:${fp.sha256} length ${fp.length}`,
               actual: `sha256:${digest.sha256} length ${digest.length}`,
-              dependency_path: [`${axis.id}/${producer.id}`, consumer],
+              dependency_path: [producerRef, consumer],
               reason: 'producer bytes changed after the consumer recorded its fingerprints',
               required_action: captureAction(consumer),
             });
@@ -748,7 +762,7 @@ export function doctorFindingsV4(dag: DagFileV4, workdirDir: string): DoctorFind
               subject,
               path: fp.path,
               actual: 'producer no longer declares this member in the referenced output',
-              dependency_path: [`${axis.id}/${producer.id}`, consumer],
+              dependency_path: [producerRef, consumer],
               reason: 'producer bundle changed: a recorded member was removed from the declared output',
               required_action: captureAction(consumer),
             });

@@ -1,6 +1,6 @@
 /**
- * `workdir axis` family: create, move, rename and inspect purpose-specific
- * axes, including explicit post-move replayability acknowledgements.
+ * `workdir axis` family: create, split, move, rename and inspect
+ * purpose-specific axes, including explicit post-move replayability acknowledgements.
  */
 import { basename } from 'node:path';
 import type { Command } from 'commander';
@@ -9,6 +9,7 @@ import { UsageRefusedError } from '../core/contract.ts';
 import {
   axisProposal,
   createAxis,
+  describeAxisV4,
   readDagV4OrThrow,
   relocateAxisV4,
   resolveAxisRef,
@@ -16,6 +17,7 @@ import {
 } from '../core/v4.ts';
 import { showIntakesV4 } from '../core/intakes.ts';
 import { renameAxisV4 } from '../core/axis-rename.ts';
+import { splitAxisV4 } from '../core/axis-split.ts';
 import { markAxisReplayableV4 } from '../core/axis-replayability.ts';
 import { emitV4, failV4, guardArchiveRootV4, resolveWorkdir, splitList, withArchiveOverride, withTarget, type Opts } from './shared.ts';
 import { intakeHumanLines, lineageSummaries, resultSummaries } from './render.ts';
@@ -23,9 +25,9 @@ import { intakeHumanLines, lineageSummaries, resultSummaries } from './render.ts
 export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void {
   const axis = program
     .command('axis')
-    .description('create, rename, repair and inspect purpose-specific axes')
+    .description('create, split, describe, rename, repair and inspect purpose-specific axes')
     .action(() => {
-      throw new UsageRefusedError('usage: workdir axis new <id> --purpose <text> | axis relocate <id> --path <directory> | axis rename <old> <new> | axis replayable <id> --note <evidence> | axis list | axis show <id>');
+      throw new UsageRefusedError('usage: workdir axis new <id> --purpose <text> | axis describe <id> [--title <text>] [--purpose <text>] | axis split <source> <destination> --steps <ids> [--dry-run] | axis relocate <id> --path <directory> | axis rename <old> <new> | axis replayable <id> --note <evidence> | axis list | axis show <id>');
     });
 
   withTarget(axis
@@ -73,6 +75,65 @@ export function registerAxisCommands(program: Command, cfg: WorkdirConfig): void
           ...(res.continues_from !== undefined ? [`continues from: ${res.continues_from}`] : []),
           ...(res.intakes !== undefined ? [`intakes: ${res.intakes.join('; ')}`] : []),
           `operation: ${res.operation}`,
+        ], json);
+      } catch (e) {
+        failV4(e, json);
+      }
+    });
+
+  withArchiveOverride(withTarget(axis
+    .command('describe <id>')
+    .description('update the axis title or purpose without changing its id, lineage or working paths')
+    .option('--title <text>', 'replace the axis display title')
+    .option('--purpose <text>', 'replace the axis consumer-facing purpose')))
+    .action(async (id: string, opts: Opts) => {
+      const json = opts.json === true;
+      try {
+        const workdirDir = resolveWorkdir(opts);
+        guardArchiveRootV4(cfg, opts, workdirDir);
+        const res = describeAxisV4(workdirDir, id, {
+          title: typeof opts.title === 'string' ? opts.title : undefined,
+          purpose: typeof opts.purpose === 'string' ? opts.purpose : undefined,
+        });
+        emitV4({
+          ok: true,
+          committed: true,
+          workdir: basename(workdirDir),
+          ...res,
+        }, [
+          `axis description updated: ${res.axis}`,
+          ...(res.title !== undefined ? [`title: ${res.title}`] : []),
+          `purpose: ${res.purpose}`,
+          `operation: ${res.operation}`,
+        ], json);
+      } catch (e) {
+        failV4(e, json);
+      }
+    });
+
+  withArchiveOverride(withTarget(axis
+    .command('split <source> <destination>')
+    .description('reassign registered steps to an empty ordinary axis without moving their working files')
+    .requiredOption('--steps <ids>', 'semicolon-separated step ids from the source axis')
+    .option('--dry-run', 'preview the split without writing changes')))
+    .action(async (sourceId: string, targetId: string, opts: Opts) => {
+      const json = opts.json === true;
+      const dryRun = opts.dryRun === true;
+      try {
+        const workdirDir = resolveWorkdir(opts);
+        guardArchiveRootV4(cfg, opts, workdirDir);
+        const res = splitAxisV4(workdirDir, sourceId, targetId, { steps: splitList(opts.steps) ?? [], dryRun });
+        emitV4({
+          ok: true,
+          committed: !dryRun,
+          workdir: basename(workdirDir),
+          ...res,
+        }, [
+          `axis split${dryRun ? ' preview (not committed)' : ''}: ${res.source_axis} -> ${res.target_axis}`,
+          `steps ${dryRun ? 'to reassign' : 'reassigned'} (${res.moved.length}): ${res.moved.join('; ')}`,
+          `step counts after split: ${res.source_axis} ${res.source_steps}; ${res.target_axis} ${res.target_steps}`,
+          `cross-axis links: ${res.cross_axis_handoffs} handoffs; ${res.cross_axis_supersessions} supersessions`,
+          ...(res.operation !== undefined ? [`operation: ${res.operation}`] : []),
         ], json);
       } catch (e) {
         failV4(e, json);

@@ -1,0 +1,2776 @@
+<!DOCTYPE html>
+<!--
+  PROTOTYPE (throwaway): v2 Calm Daylight UI Prototype for workdir-pkg-v5 Kangping Timeline + Star-Map (?variant=A|B|C).
+  Read-only in-memory fixture, zero disk writes, zero external CDN/fetch dependencies (safe under file://).
+  Addresses user feedback on v1: high-contrast daylight palette, progressive disclosure (default 1 delivery),
+  human Chinese titles, quiet milestone chapter notes, single Current Slot, and single-accent hover lineage highlight.
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>kangping · workdir-pkg-v5 Viewer Prototype (v2)</title>
+  <style>
+    :root {
+      --bg-app: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f1f5f9;
+      --bg-hover: #e2e8f0;
+      --border-light: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text-primary: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #475569;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --accent-border: #93c5fd;
+      --source-stroke: #0f766e;
+      --source-fill: #f0fdfa;
+      --verify-stroke: #15803d;
+      --verify-fill: #f0fdf4;
+      --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08);
+      --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.14);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      overflow: hidden;
+    }
+
+    button, input { font-family: inherit; color: inherit; }
+
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border-radius: 7px;
+      padding: 6px 11px;
+      font-size: 12.5px;
+      font-weight: 500;
+      transition: background 0.14s, border-color 0.14s, color 0.14s;
+    }
+    button:hover { background: var(--bg-subtle); border-color: #94a3b8; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    button.primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+    button.soft-accent {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: #1d4ed8;
+      font-weight: 600;
+    }
+    button.soft-accent:hover { background: #dbeafe; }
+    button.ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-secondary);
+    }
+    button.ghost:hover { background: var(--bg-subtle); color: var(--text-primary); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .mono { font-family: var(--font-mono); }
+
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .tag.accent { background: var(--accent-soft); border-color: var(--accent-border); color: #1d4ed8; }
+    .tag.source { background: var(--source-fill); border-color: #99f6e4; color: #0f766e; }
+    .tag.build { background: #f8fafc; border-color: #cbd5e1; color: #1e293b; }
+    .tag.verify { background: var(--verify-fill); border-color: #bbf7d0; color: #15803d; }
+    .tag.impure { background: #fff1f2; border-color: #fecdd3; color: #be123c; }
+
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+    #app-root {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    /* Minimal Topbar */
+    .topbar {
+      height: 48px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-light);
+      z-index: 20;
+    }
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      position: relative;
+    }
+    .project-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+
+    .info-popover {
+      position: absolute;
+      top: 42px;
+      right: 0;
+      width: 310px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 12px 14px;
+      box-shadow: var(--shadow-lg);
+      z-index: 50;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Variant A: Split-Screen */
+    .variant-a-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      position: relative;
+    }
+    .rail-a {
+      width: 312px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-light);
+      display: flex;
+      flex-direction: column;
+      transition: width 0.18s ease;
+      z-index: 15;
+    }
+    .rail-a.collapsed { width: 44px; }
+    .rail-a-head {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-light);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .rail-a.collapsed .rail-a-head { justify-content: center; padding: 10px 4px; }
+    .rail-a-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px 76px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .rail-a.collapsed .rail-a-content { display: none; }
+    .rail-collapsed-strip {
+      display: none;
+      writing-mode: vertical-rl;
+      align-items: center;
+      padding-top: 16px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      letter-spacing: 0.12em;
+    }
+    .rail-a.collapsed .rail-collapsed-strip { display: flex; }
+
+    /* Single Current Slot compact banner */
+    .slot-banner {
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: background 0.14s;
+    }
+    .slot-banner:hover { background: #dbeafe; }
+
+    /* Clean 2-line Delivery Card */
+    .del-item {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-light);
+      border-radius: 8px;
+      padding: 9px 10px;
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.2s;
+    }
+    .del-item:hover { border-color: var(--border-strong); background: #f8fafc; }
+    .del-item.selected {
+      border-color: var(--accent);
+      background: #f8fbff;
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .del-item input[type="checkbox"] {
+      margin-top: 3px;
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .del-item-body { flex: 1; min-width: 0; }
+    .del-item-line1 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text-primary);
+    }
+    .del-item-line2 {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Quiet Milestone Chapter Divider */
+    .ms-note {
+      padding: 5px 8px;
+      border-left: 2px solid var(--border-strong);
+      margin: 2px 0;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+      border-radius: 0 6px 6px 0;
+      transition: background 0.14s, color 0.14s;
+    }
+    .ms-note:hover { background: var(--bg-subtle); color: var(--text-primary); }
+
+    .pulse-highlight {
+      animation: dayPulse 1.6s ease-out;
+      border-color: var(--accent) !important;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.28) !important;
+      background: #eff6ff !important;
+    }
+    @keyframes dayPulse {
+      0% { transform: scale(1.015); }
+      100% { transform: scale(1); }
+    }
+
+    /* Star-Map Stage (Daylight Dot Grid) */
+    .starmap-stage {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      position: relative;
+      background-color: var(--bg-app);
+      background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
+      background-size: 24px 24px;
+      overflow: hidden;
+      user-select: none;
+    }
+    .starmap-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+    .starmap-svg:active { cursor: grabbing; }
+
+    .starmap-toolbar {
+      position: absolute;
+      top: 12px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      pointer-events: none;
+      z-index: 10;
+    }
+    .toolbar-group {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border-light);
+      border-radius: 9px;
+      padding: 6px 10px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .zoom-controls {
+      position: absolute;
+      right: 14px;
+      bottom: 64px;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-light);
+      border-radius: 8px;
+      padding: 4px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Hover Path Highlight Classes */
+    .starmap-svg.hover-active .sm-edge { opacity: 0.18; transition: opacity 0.14s; }
+    .starmap-svg.hover-active .sm-edge.highlighted { opacity: 1; stroke: var(--accent); stroke-width: 2.6; }
+    .starmap-svg.hover-active .star-node { opacity: 0.35; transition: opacity 0.14s; }
+    .starmap-svg.hover-active .star-node.highlighted { opacity: 1; }
+
+    /* Inspector Drawer */
+    .inspector-drawer {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(480px, 92vw);
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-lg);
+      z-index: 25;
+      display: flex;
+      flex-direction: column;
+      transform: translateX(102%);
+      transition: transform 0.2s ease;
+    }
+    .inspector-drawer.open { transform: translateX(0); }
+    .inspector-head {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border-light);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .inspector-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--border-light);
+      background: var(--bg-subtle);
+    }
+    .inspector-tab {
+      padding: 9px 12px;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .inspector-tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      background: transparent;
+    }
+    .inspector-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 76px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .inspector-card {
+      background: var(--bg-app);
+      border: 1px solid var(--border-light);
+      border-radius: 8px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .inspector-card-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    pre.code-block {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 7px;
+      background: #f8fafc;
+      border: 1px solid var(--border-light);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-primary);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    iframe.verify-frame {
+      width: 100%;
+      height: 225px;
+      border: 1px solid var(--border-light);
+      border-radius: 7px;
+      background: #ffffff;
+    }
+    .png-preview-img {
+      width: 100%;
+      border-radius: 7px;
+      border: 1px solid var(--border-light);
+      cursor: zoom-in;
+      display: block;
+    }
+    .chip-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+    }
+    .chip-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Variant B: Timeline-First Landing + Separate Star-Map */
+    .variant-b-landing {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 20px 110px;
+      background: var(--bg-app);
+      position: relative;
+    }
+    .landing-container {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .slot-hero-banner {
+      background: var(--bg-surface);
+      border: 1px solid var(--accent-border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 14px 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .sticky-launch-bar {
+      position: sticky;
+      bottom: 66px;
+      background: var(--bg-surface);
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 10px 14px;
+      box-shadow: var(--shadow-lg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      z-index: 18;
+    }
+    .variant-b-starmap-wrap {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    .popover-picker {
+      position: absolute;
+      top: 58px;
+      left: 14px;
+      width: 320px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 12px;
+      box-shadow: var(--shadow-lg);
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    /* Variant C: Horizontal Timeline Ribbon */
+    .variant-c-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .ribbon-c {
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-light);
+      flex-shrink: 0;
+      z-index: 15;
+    }
+    .ribbon-c-head {
+      padding: 7px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px solid var(--border-light);
+    }
+    .ribbon-c-track {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+      padding: 10px 14px;
+      overflow-x: auto;
+    }
+    .ribbon-c.collapsed .ribbon-c-track { display: none; }
+    .ribbon-del {
+      min-width: 215px;
+      max-width: 230px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-light);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .ribbon-del:hover { border-color: var(--border-strong); }
+    .ribbon-del.selected {
+      border-color: var(--accent);
+      background: #f8fbff;
+      box-shadow: inset 0 3px 0 var(--accent);
+    }
+    .ribbon-ms {
+      min-width: 170px;
+      max-width: 185px;
+      flex-shrink: 0;
+      background: var(--bg-subtle);
+      border: 1px dashed var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 3px;
+    }
+    .ribbon-ms:hover { color: var(--text-primary); border-color: #94a3b8; }
+
+    /* Floating Bottom Prototype Switcher */
+    .proto-switcher {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: #0f172a;
+      color: #ffffff;
+      border: 2px solid var(--accent);
+      box-shadow: var(--shadow-lg);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .proto-switcher button {
+      background: #1e293b;
+      color: #ffffff;
+      border: 1px solid #334155;
+      border-radius: 999px;
+      padding: 3px 10px;
+    }
+    .proto-switcher button:hover { background: #334155; }
+    .proto-tag {
+      background: var(--accent);
+      color: #ffffff;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+    }
+
+    .toast {
+      position: fixed;
+      top: 58px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 80;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 8px 15px;
+      border-radius: 999px;
+      box-shadow: var(--shadow-lg);
+      font-size: 12.5px;
+      pointer-events: none;
+    }
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(15, 23, 42, 0.78);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .lightbox img {
+      max-width: 92vw;
+      max-height: 86vh;
+      border-radius: 10px;
+      background: #ffffff;
+      box-shadow: var(--shadow-lg);
+    }
+    table.ledger-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    table.ledger-table th, table.ledger-table td {
+      text-align: left;
+      padding: 6px;
+      border-bottom: 1px solid var(--border-light);
+      vertical-align: top;
+    }
+    table.ledger-table th { color: var(--text-secondary); font-weight: 600; }
+
+    /* Interactive Clickable Dispatch Hover Popover */
+    .dispatch-bubble {
+      position: fixed;
+      z-index: 75;
+      width: 364px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      box-shadow: var(--shadow-lg);
+      padding: 10px 12px;
+      pointer-events: auto;
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12.5px;
+      color: var(--text-primary);
+    }
+    .dispatch-bubble-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--border-light);
+      padding-bottom: 7px;
+    }
+    .dispatch-bubble-row {
+      background: var(--bg-app);
+      border: 1px solid var(--border-light);
+      border-radius: 7px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .dispatch-file-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 4px 7px;
+      border-radius: 6px;
+      background: #ffffff;
+      border: 1px solid var(--border-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-primary);
+      text-align: left;
+    }
+    .dispatch-file-btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #1d4ed8;
+    }
+    .dispatch-pruned {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .pin-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-light);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 500;
+    }
+    .pin-chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+  </style>
+</head>
+<body>
+  <div id="app-root"></div>
+  <div id="dispatch-bubble" class="dispatch-bubble" role="dialog" aria-label="外发明细与文件定位"></div>
+
+  <script>
+    // =========================================================================
+    // 1. PURE FIXTURE & DERIVATION ENGINE (DOM-free for deterministic Bun audit)
+    // =========================================================================
+    const KANGPING_FIXTURE = (() => {
+      const pkgs = [
+        // Case 1: 2026-10-06-kp-h150-d13-rediscount
+        {
+          pkg_id: "sha256:a10601aa91f04e1182001001",
+          slug: "kp-oct-raw-txt",
+          title: "10-06 原始风速时序",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "source",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-10-06T09:00:00+08:00",
+          created_host: "jzasus",
+          ingested_from: "F:/kp-meteodyn/10min-txt/",
+          summary: "26 机位 Meteodyn 10-min 原始风速时序 (52,560 行/机位)",
+          inputs: {},
+          revised_from: null,
+          out_files: [
+            { path: "GW-10-230/C02.txt", kind: "txt", size: "2.4 MB", note: "52,560 行 10-min 时序 (UTF-8-SIG)" },
+            { path: "GW-10-230/E03.txt", kind: "txt", size: "2.4 MB", note: "52,560 行 10-min 时序" },
+            { path: "CWT-8.5-220/P02.txt", kind: "txt", size: "2.3 MB", note: "52,560 行 10-min 时序" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: source\nslug: kp-oct-raw-txt\ningest:\n  kind: directory\n  files_count: 26`,
+          self_check: { status: "passed", checks: ["26 files readable", "row_count == 52560"] }
+        },
+        {
+          pkg_id: "sha256:b20602bb82c15f2293001002",
+          slug: "kp-profiles-ad",
+          title: "机型功率曲线",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "source",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-10-06T09:10:00+08:00",
+          created_host: "jzasus",
+          ingested_from: "jz-toolshed/turbine_hub.db (air-density corrected)",
+          summary: "空气密度修正机型功率曲线 (GW-10-230 & CWT-8.5-220)",
+          inputs: {},
+          revised_from: null,
+          out_files: [
+            { path: "GW-10-230.parquet", kind: "parquet", size: "48 KB", note: "turbine_profile.metadata JSON (AD=1.225)" },
+            { path: "CWT-8.5-220.parquet", kind: "parquet", size: "46 KB", note: "turbine_profile.metadata JSON (AD=1.225)" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: source\nslug: kp-profiles-ad\nparams:\n  air_density: 1.225`,
+          self_check: { status: "passed", checks: ["parquet footer JSON present"] }
+        },
+        {
+          pkg_id: "sha256:c30603cc73d26a33a4001003",
+          slug: "kp-turbines-gpkg",
+          title: "26点位坐标 GPKG",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "source",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-10-06T09:15:00+08:00",
+          created_host: "jzasus",
+          ingested_from: "kangping/2026-09-30/step-01-turbines-gpkg",
+          summary: "26 点位 CGCS2000 3度带高斯克吕格机位坐标 (EPSG:4529)",
+          inputs: {},
+          revised_from: null,
+          out_files: [
+            { path: "turbines_26pt.gpkg", kind: "gpkg", size: "136 KB", note: "CGCS2000 EPSG:4529" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: source\nslug: kp-turbines-gpkg\nparams:\n  crs: "EPSG:4529"\n  points: 26`,
+          self_check: { status: "passed", checks: ["26 features", "CRS=EPSG:4529"] }
+        },
+        {
+          pkg_id: "sha256:d40604dd64e37b44b5001004",
+          slug: "kp-ppu-convert",
+          title: "10-06 10min转Parquet",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "build",
+          depth: 1,
+          purity: "pure",
+          created_at: "2026-10-06T10:00:00+08:00",
+          created_host: "jzasus",
+          summary: "Hosted ppu-pipeline convert: 10-min TXT → 5列标准 Parquet 缓存",
+          inputs: { raw_txt: { pkg: "sha256:a10601aa91f04e1182001001" } },
+          revised_from: null,
+          out_files: [
+            { path: "GW-10-230/C02.parquet", kind: "parquet", size: "558 KB", note: "FileMetaData source_txt_sha256 pinned" },
+            { path: "GW-10-230/E03.parquet", kind: "parquet", size: "561 KB", note: "ZSTD compressed, 52,560 rows" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: kp-ppu-convert\ninputs:\n  raw_txt: { pkg: "sha256:a10601aa91f04e1182001001" }\nimpl:\n  mode: hosted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  commands: [["ppu-pipeline", "convert", "--timeseries-dir", "{inputs.raw_txt}", "--output-dir", "{out}"]]`,
+          self_check: { status: "passed", checks: ["26 parquets converted", "FileMetaData source_txt_sha256 verified"] }
+        },
+        {
+          pkg_id: "sha256:e50605ee55f48c55c6001005",
+          slug: "kp-oct-anchors-try1",
+          title: "24点旧版锚点 (试算)",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "build",
+          depth: 1,
+          purity: "pure",
+          created_at: "2026-10-06T10:25:00+08:00",
+          created_host: "jzasus",
+          summary: "[试算] 旧版折减锚点 (24点，未覆盖 N18 限制)",
+          inputs: { profiles: { pkg: "sha256:b20602bb82c15f2293001002" }, gpkg: { pkg: "sha256:c30603cc73d26a33a4001003" } },
+          revised_from: null,
+          out_files: [{ path: "anchors.csv", kind: "csv", size: "4 KB", note: "旧版 24 点锚点" }],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: kp-oct-anchors-try1\nparams:\n  anchor_points: 24`,
+          self_check: { status: "passed", checks: ["anchors.csv non-empty"] }
+        },
+        {
+          pkg_id: "sha256:f60606ff46a59d66d7001006",
+          slug: "kp-oct-anchors",
+          title: "10-06 功率表锚点",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "build",
+          depth: 1,
+          purity: "pure",
+          created_at: "2026-10-06T11:00:00+08:00",
+          created_host: "jzasus",
+          summary: "26 点功率表锚点与 7-stage pipeline 基线 TOML",
+          inputs: { profiles: { pkg: "sha256:b20602bb82c15f2293001002" }, gpkg: { pkg: "sha256:c30603cc73d26a33a4001003" } },
+          revised_from: "sha256:e50605ee55f48c55c6001005",
+          out_files: [
+            { path: "anchors.csv", kind: "csv", size: "5 KB", note: "26 point anchor hours" },
+            { path: "baseline-project.toml", kind: "toml", size: "2 KB", note: "ppu-pipeline base config" },
+            { path: "baseline-turbines.toml", kind: "toml", size: "11 KB", note: "26 turbine 7-stage pipelines" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: kp-oct-anchors\ninputs:\n  profiles: { pkg: "sha256:b20602bb82c15f2293001002" }\n  gpkg: { pkg: "sha256:c30603cc73d26a33a4001003" }\nparams:\n  anchor_points: 26\n  ramp_method: "3-stage"\nimpl:\n  mode: hosted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  commands: [["power-sheet-gen", "export", "--out", "{out}"]]`,
+          self_check: { status: "passed", checks: ["26 anchors matched", "0 missing turbines"] }
+        },
+        {
+          pkg_id: "sha256:f70607aa57b6ae77e8001007",
+          slug: "kp-oct-hourly-ppu",
+          title: "10-06 十月 8760h PPU",
+          case_id: "2026-10-06-kp-h150-d13-rediscount",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-10-06T14:20:00+08:00",
+          created_host: "jzasus",
+          summary: "十月基准 8,760h 逐时标幺 PPU (step-06-hourly-ppu)，供 11-24 填表与控制回归复用",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: null,
+          out_files: [
+            { path: "hourly-ppu.parquet", kind: "parquet", size: "12.12 MB", note: "十月全精度 8760h 标幺出力" },
+            { path: "summary.csv", kind: "csv", size: "6 KB", note: "十月各机型等效小时与折减汇总" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: kp-oct-hourly-ppu\ninputs:\n  convert: { pkg: "sha256:d40604dd64e37b44b5001004" }\n  anchors: { pkg: "sha256:f60606ff46a59d66d7001006" }\nparams:\n  horizon_hours: 8760\n  ramp_method: "7-stage"\nimpl:\n  mode: hosted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  commands: [["ppu-pipeline", "calculate", "--out", "{out}"]]`,
+          self_check: { status: "passed", checks: ["8760h complete", "153 MW control matched"] }
+        },
+
+        // Case 2: 2026-11-24-kp-hydrosim-uh20338
+        {
+          pkg_id: "sha256:112401aa11b22c33d4002001",
+          slug: "hydrosim-tpl-20338",
+          title: "HydraSim 模板与负荷",
+          case_id: "2026-11-24-kp-hydrosim-uh20338",
+          role: "source",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-11-24T09:00:00+08:00",
+          created_host: "jzasus",
+          ingested_from: "kangping/registry/assets/2026-11-24-template",
+          summary: "66 组白颗粒 20,338 产线小时提资模板 + 11 月 153 MW 控制基准",
+          inputs: {},
+          revised_from: null,
+          out_files: [
+            { path: "template_uh20338.xlsx", kind: "xlsx", size: "1.8 MB", note: "66-group white-pellet 20338h template" },
+            { path: "nov_153mw_control.csv", kind: "csv", size: "312 KB", note: "November 153MW control reference" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: source\nslug: hydrosim-tpl-20338\ningest:\n  kind: files\n  note: "20338h quota template"`,
+          self_check: { status: "passed", checks: ["template sheets intact", "8760 rows in control CSV"] }
+        },
+        {
+          pkg_id: "sha256:222402bb22c33d44e5002002",
+          slug: "nov-20338-ref-try1",
+          title: "11-24 17500h (试算)",
+          case_id: "2026-11-24-kp-hydrosim-uh20338",
+          role: "build",
+          depth: 3,
+          purity: "pure",
+          created_at: "2026-11-24T09:30:00+08:00",
+          created_host: "jzasus",
+          summary: "[试算] 旧 17,500h 白颗粒配额填表基线",
+          inputs: { tpl: { pkg: "sha256:112401aa11b22c33d4002001" }, oct_ppu: { pkg: "sha256:f70607aa57b6ae77e8001007" } },
+          revised_from: null,
+          out_files: [{ path: "hydrosim-template-17500.xlsx", kind: "xlsx", size: "1.8 MB", note: "旧 17,500h 配额" }],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: nov-20338-ref-try1\ninputs:\n  tpl: { pkg: "sha256:112401aa11b22c33d4002001" }\n  oct_ppu: { pkg: "sha256:f70607aa57b6ae77e8001007" }\nparams:\n  white_pellet_hours: 17500`,
+          self_check: { status: "passed", checks: ["17500h sum verified"] }
+        },
+        {
+          pkg_id: "sha256:332403cc33d44e55f6002003",
+          slug: "nov-20338-ref",
+          title: "11-24 20338h 提资包",
+          case_id: "2026-11-24-kp-hydrosim-uh20338",
+          role: "build",
+          depth: 3,
+          purity: "pure",
+          created_at: "2026-11-24T10:15:00+08:00",
+          created_host: "jzasus",
+          summary: "先基于 10-06 十月 8760h PPU，按 20,338h 白颗粒配额重排生成 66 本 HydraSim 提资表；后续 11-30 复用其模板样式、8h 排产脚本与回归锚",
+          inputs: { tpl: { pkg: "sha256:112401aa11b22c33d4002001" }, oct_ppu: { pkg: "sha256:f70607aa57b6ae77e8001007" } },
+          revised_from: "sha256:222402bb22c33d44e5002002",
+          out_files: [
+            { path: "hydrosim-template.xlsx", kind: "xlsx", size: "1.9 MB", note: "validated pinned 20338h template" },
+            { path: "nov-control-check.json", kind: "json", size: "8 KB", note: "control reference hashes" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: nov-20338-ref\ninputs:\n  tpl: { pkg: "sha256:112401aa11b22c33d4002001" }\n  oct_ppu: { pkg: "sha256:f70607aa57b6ae77e8001007" }\nparams:\n  white_pellet_hours: 20338\n  storage_mw: 65\n  storage_mwh: 130\nimpl:\n  mode: hosted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  commands: [["hydrosim-fill", "prepare", "--out", "{out}"]]`,
+          self_check: { status: "passed", checks: ["pellet_hours == 20338", "0 formula errors"] }
+        },
+        {
+          pkg_id: "sha256:442404dd44e55f66a7002004",
+          slug: "verify-uh20338",
+          title: "20338h 白颗粒核查",
+          case_id: "2026-11-24-kp-hydrosim-uh20338",
+          role: "verify",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-11-24T11:00:00+08:00",
+          created_host: "jzasus",
+          summary: "Verify: 20,338h 白颗粒排程与 17,500h 旧配额逐月核对报告",
+          inputs: { target: { pkg: "sha256:332403cc33d44e55f6002003" } },
+          revised_from: null,
+          out_files: [
+            { path: "index.html", kind: "html", size: "12.4 KB", note: "20,338h 配额调整核对看板" },
+            { path: "pellet_hours_check.png", kind: "png", size: "148 KB", note: "8760h 白颗粒8h分块分布图" },
+            { path: "verification.json", kind: "json", size: "4 KB", note: "machine audit receipt" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: verify\nslug: verify-uh20338\ninputs:\n  target: { pkg: "sha256:332403cc33d44e55f6002003" }\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/render_pellet_verify.py"`,
+          self_check: { status: "passed", checks: ["index.html < 5MB", "PNG rendered"] },
+          preview_chart_mode: "uh20338",
+          preview_html: `<div style="font-family:sans-serif;padding:12px;color:#0f172a;font-size:12.5px"><h3 style="margin:0 0 8px">20,338h 白颗粒提资基准核对</h3><p style="margin:0 0 8px;color:#334155">配额由 17,500h 调整至 20,338h；8h 分块与 153 MW 控制序列核对无异常。</p><table style="width:100%;border-collapse:collapse;font-size:12px"><tr style="background:#f1f5f9"><th style="padding:6px;border:1px solid #cbd5e1;text-align:left">校核项</th><th style="padding:6px;border:1px solid #cbd5e1">实测值</th><th style="padding:6px;border:1px solid #cbd5e1">状态</th></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">年白颗粒产线小时</td><td style="padding:6px;border:1px solid #cbd5e1">20,338 h</td><td style="padding:6px;border:1px solid #cbd5e1;color:#15803d;font-weight:700">PASS</td></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">非输入表 XML 一致性</td><td style="padding:6px;border:1px solid #cbd5e1">66/66 组一致</td><td style="padding:6px;border:1px solid #cbd5e1;color:#15803d;font-weight:700">PASS</td></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">Excel 公式错误单元格</td><td style="padding:6px;border:1px solid #cbd5e1">0</td><td style="padding:6px;border:1px solid #cbd5e1;color:#15803d;font-weight:700">PASS</td></tr></table></div>`
+        },
+
+        // Case 3: 2026-11-27-green-direct-0819-replay
+        {
+          pkg_id: "sha256:552701ee55f66a77b8003001",
+          slug: "gd-0819-filing-raw",
+          title: "0819 申报原件",
+          case_id: "2026-11-27-green-direct-0819-replay",
+          role: "source",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-11-27T09:10:00+08:00",
+          created_host: "jzasus",
+          ingested_from: "2026-11-27-green-direct-0819-replay/step-00-raw",
+          summary: "0819 绿电直连表 1.2-1 申报原件 + 远景 10×10 MW 逐时基线",
+          inputs: {},
+          revised_from: null,
+          out_files: [
+            { path: "table_1_2_1_0819_orig.xlsx", kind: "xlsx", size: "420 KB", note: "0819 申报原件" },
+            { path: "envision_10mw_8760h.parquet", kind: "parquet", size: "290 KB", note: "10×10 MW 逐时出力" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: source\nslug: gd-0819-filing-raw\ningest:\n  kind: files\n  note: "0819 filing raw baseline"`,
+          self_check: { status: "passed", checks: ["8760 rows verified"] }
+        },
+        {
+          pkg_id: "sha256:662702ff66a77b88c9003002",
+          slug: "gd-0819-replay-try1",
+          title: "0819 未重排 (试算)",
+          case_id: "2026-11-27-green-direct-0819-replay",
+          role: "build",
+          depth: 2,
+          purity: "assumed-pure",
+          created_at: "2026-11-27T11:20:00+08:00",
+          created_host: "jzasus",
+          summary: "[试算] 8.x 机型未重排白颗粒首轮复现",
+          inputs: {
+            filing: { pkg: "sha256:552701ee55f66a77b8003001" },
+            convert: { pkg: "sha256:d40604dd64e37b44b5001004" }
+          },
+          revised_from: null,
+          out_files: [{ path: "表1.2-1两机型逐项对照.xlsx", kind: "xlsx", size: "510 KB", note: "未重排白颗粒版本" }],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: gd-0819-replay-try1\nparams:\n  reschedule_pellets: false`,
+          self_check: { status: "passed", checks: ["100 MW net cap checked"] }
+        },
+        {
+          pkg_id: "sha256:772703aa77b88c99d0003003",
+          slug: "gd-0819-replay-final",
+          title: "11-27 0819三机型复现",
+          case_id: "2026-11-27-green-direct-0819-replay",
+          role: "build",
+          depth: 4,
+          purity: "assumed-pure",
+          created_at: "2026-11-27T15:40:00+08:00",
+          created_host: "jzasus",
+          summary: "0819 表 1.2-1 四列最终对照 (远景 10MW / 金风 8.34MW / CWT 8.5MW 白颗粒重排)",
+          inputs: {
+            filing: { pkg: "sha256:552701ee55f66a77b8003001" },
+            convert: { pkg: "sha256:d40604dd64e37b44b5001004" },
+            template_ref: { pkg: "sha256:332403cc33d44e55f6002003" }
+          },
+          revised_from: "sha256:662702ff66a77b88c9003002",
+          out_files: [
+            { path: "康平绿电直连-表1.2-1最终对照.xlsx", kind: "xlsx", size: "618 KB", note: "四列最终对照表" },
+            { path: "康平绿电直连-三机型8760小时.xlsx", kind: "xlsx", size: "3.4 MB", note: "三机型 8760h 明细" },
+            { path: "填报口径与变更说明.md", kind: "md", size: "6 KB", note: "铭牌容量与 100 MW 净出力上限分列说明" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: gd-0819-replay-final\ninputs:\n  filing: { pkg: "sha256:552701ee55f66a77b8003001" }\n  convert: { pkg: "sha256:d40604dd64e37b44b5001004" }\n  template_ref: { pkg: "sha256:332403cc33d44e55f6002003" }\nparams:\n  reschedule_pellets: true\n  net_cap_mw: 100\nimpl:\n  mode: scripted\n  purity: assumed-pure\n  runtime: { kind: repo, repo_id: hydrosim-v523 }\n  entrypoint: "scripts/replay_0819.py"`,
+          self_check: { status: "passed", checks: ["pellet_hours == 20338 for all 3", "net_export <= 100 MW"] }
+        },
+        {
+          pkg_id: "sha256:882704bb88c99d00e1003004",
+          slug: "verify-0819-3models",
+          title: "0819 复现核查",
+          case_id: "2026-11-27-green-direct-0819-replay",
+          role: "verify",
+          depth: 0,
+          purity: "pure",
+          created_at: "2026-11-27T16:15:00+08:00",
+          created_host: "jzasus",
+          summary: "Verify: 0819 三机型下网电与白颗粒移班对照报告",
+          inputs: { target: { pkg: "sha256:772703aa77b88c99d0003003" } },
+          revised_from: null,
+          out_files: [
+            { path: "index.html", kind: "html", size: "15.1 KB", note: "表 1.2-1 逐项对照与下网电核查" },
+            { path: "three_models_8760h.png", kind: "png", size: "194 KB", note: "三机型月度发电与下网电对照" },
+            { path: "table_1_2_1_diff.csv", kind: "csv", size: "9 KB", note: "24行口径差异表" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: verify\nslug: verify-0819-3models\ninputs:\n  target: { pkg: "sha256:772703aa77b88c99d0003003" }\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/verify_0819.py"`,
+          self_check: { status: "passed", checks: ["CSV diff consistent", "PNG generated"] },
+          preview_chart_mode: "replay0819",
+          preview_html: `<div style="font-family:sans-serif;padding:12px;color:#0f172a;font-size:12.5px"><h3 style="margin:0 0 8px">0819 绿电直连三机型复现对照</h3><table style="width:100%;border-collapse:collapse;font-size:12px"><tr style="background:#f1f5f9"><th style="padding:6px;border:1px solid #cbd5e1;text-align:left">方案</th><th style="padding:6px;border:1px solid #cbd5e1">装机 (MW)</th><th style="padding:6px;border:1px solid #cbd5e1">白颗粒小时</th><th style="padding:6px;border:1px solid #cbd5e1">年下网电变化</th></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">0819 原远景 (10×10)</td><td style="padding:6px;border:1px solid #cbd5e1">100.0</td><td style="padding:6px;border:1px solid #cbd5e1">20,338 h</td><td style="padding:6px;border:1px solid #cbd5e1">基线</td></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">金风 12×8.34 (重排)</td><td style="padding:6px;border:1px solid #cbd5e1">100.08</td><td style="padding:6px;border:1px solid #cbd5e1">20,338 h</td><td style="padding:6px;border:1px solid #cbd5e1">-1.8%</td></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">CWT 12×8.5 (重排)</td><td style="padding:6px;border:1px solid #cbd5e1">102.0 (限100)</td><td style="padding:6px;border:1px solid #cbd5e1">20,338 h</td><td style="padding:6px;border:1px solid #cbd5e1">-2.4%</td></tr></table></div>`
+        },
+
+        // Case 4: 2026-11-30-kp-land-risk-hybrid-v523
+        {
+          pkg_id: "sha256:993001cc99d00e11f2004001",
+          slug: "ppu-regional-98-94-try1",
+          title: "分区 PPU (试算 #1)",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-11-30T09:15:00+08:00",
+          created_host: "jzasus",
+          summary: "[试算 #1] 误含 C04/D02 不可用机位初版分区 PPU",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: null,
+          out_files: [{ path: "hourly-ppu.parquet", kind: "parquet", size: "12.1 MB", note: "含 C04/D02 (作废试算)" }],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: ppu-regional-98-94-try1\nparams:\n  south_discount: 0.98\n  north_discount: 0.94\n  excluded: []`,
+          self_check: { status: "passed", checks: ["8760h built"] }
+        },
+        {
+          pkg_id: "sha256:aa3002ddaad11f2203004002",
+          slug: "ppu-regional-98-94-try2",
+          title: "分区 PPU (试算 #2)",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-11-30T09:50:00+08:00",
+          created_host: "jzasus",
+          summary: "[试算 #2] 南区 97.5% / 北区 94% 敏感性试算 (剔除 C04/D02)",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: "sha256:993001cc99d00e11f2004001",
+          out_files: [{ path: "hourly-ppu.parquet", kind: "parquet", size: "12.1 MB", note: "南区 0.975 sensitivity" }],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: ppu-regional-98-94-try2\nparams:\n  south_discount: 0.975\n  north_discount: 0.94\n  excluded: ["C04", "D02"]`,
+          self_check: { status: "passed", checks: ["24 points active"] }
+        },
+        {
+          pkg_id: "sha256:bb3003eebbe22a3314004003",
+          slug: "ppu-regional-98-94",
+          title: "11-30 分区 8760h PPU",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-11-30T10:30:00+08:00",
+          created_host: "jzasus",
+          summary: "方案 A：分区折减 8760h PPU (南区 98% / 北区 94%，Scripted 渲染 TOMLs)",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: "sha256:aa3002ddaad11f2203004002",
+          out_files: [
+            { path: "hourly-ppu.parquet", kind: "parquet", size: "12.12 MB", note: "683,280 rows · 8 lineup cases" },
+            { path: "point_audit.csv", kind: "csv", size: "4 KB", note: "26 point uncertainty audit" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: ppu-regional-98-94\ninputs:\n  convert: { pkg: "sha256:d40604dd64e37b44b5001004" }\n  anchors: { pkg: "sha256:f60606ff46a59d66d7001006" }\nparams:\n  south_discount: 0.98\n  north_discount: 0.94\n  excluded: ["C04", "D02"]\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/build_regional_ppu.py"`,
+          self_check: { status: "passed", checks: ["8 lineup cases built", "C04/D02 excluded"] }
+        },
+        {
+          pkg_id: "sha256:cc3004ffccf33b4425004004",
+          slug: "gen-pack-regional",
+          title: "11-30 分区折减提资包",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 4,
+          purity: "pure",
+          created_at: "2026-11-30T11:15:00+08:00",
+          created_host: "jzasus",
+          summary: "方案 A 1-hop 发电提资包 (16 展开 XLSX + README，Store 零冗余 ZIP)",
+          inputs: { wind_ppu: { pkg: "sha256:bb3003eebbe22a3314004003" }, template_ref: { pkg: "sha256:332403cc33d44e55f6002003" } },
+          revised_from: null,
+          out_files: [
+            { path: "README.md", kind: "md", size: "4 KB", note: "提资口径说明" },
+            { path: "hydrosim-input/case01_GW10.xlsx", kind: "xlsx", size: "1.9 MB", note: "8 组 HydroSim 输入表之一" },
+            { path: "厂用电计算以及验证/case01_verify.xlsx", kind: "xlsx", size: "1.6 MB", note: "8 组厂用电核对表之一" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: gen-pack-regional\ninputs:\n  wind_ppu: { pkg: "sha256:bb3003eebbe22a3314004003" }\n  template_ref: { pkg: "sha256:332403cc33d44e55f6002003" }\nparams:\n  store_zip: false\n  workbooks_count: 16\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/build_package.py"`,
+          self_check: { status: "passed", checks: ["16 xlsx generated", "0 formula errors", "0 store ZIPs"] }
+        },
+        {
+          pkg_id: "sha256:dd3005aaddf44c5536004005",
+          slug: "ppu-uniform97",
+          title: "11-30 统一97% 8760h PPU",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-11-30T13:05:00+08:00",
+          created_host: "jzasus",
+          summary: "方案 B：统一 97% 折减 8760h PPU (--from --detach 独立分支)",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: null,
+          out_files: [
+            { path: "hourly-ppu.parquet", kind: "parquet", size: "12.12 MB", note: "uniform 0.97 uncertainty" },
+            { path: "point_audit.csv", kind: "csv", size: "4 KB", note: "26 point audit (detach branch)" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: ppu-uniform97\ninputs:\n  convert: { pkg: "sha256:d40604dd64e37b44b5001004" }\n  anchors: { pkg: "sha256:f60606ff46a59d66d7001006" }\nparams:\n  uniform_discount: 0.97\n  south_turbines: 10\n  excluded: ["D02", "C05"]\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/build_uniform_ppu.py"`,
+          self_check: { status: "passed", checks: ["uniform 0.97 verified", "D02/C05 excluded"] }
+        },
+        {
+          pkg_id: "sha256:ee3006bbeee55d6647004006",
+          slug: "gen-pack-uniform97",
+          title: "11-30 统一97%提资包",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 4,
+          purity: "pure",
+          created_at: "2026-11-30T13:45:00+08:00",
+          created_host: "jzasus",
+          summary: "方案 B 1-hop 发电提资包 (当前推荐基线)",
+          inputs: { wind_ppu: { pkg: "sha256:dd3005aaddf44c5536004005" }, template_ref: { pkg: "sha256:332403cc33d44e55f6002003" } },
+          revised_from: null,
+          out_files: [
+            { path: "README.md", kind: "md", size: "4 KB", note: "统一97%提资说明" },
+            { path: "hydrosim-input/case01_GW10.xlsx", kind: "xlsx", size: "1.9 MB", note: "8 组 HydroSim 输入" },
+            { path: "厂用电计算以及验证/case01_verify.xlsx", kind: "xlsx", size: "1.6 MB", note: "8 组厂用电验证" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: gen-pack-uniform97\ninputs:\n  wind_ppu: { pkg: "sha256:dd3005aaddf44c5536004005" }\n  template_ref: { pkg: "sha256:332403cc33d44e55f6002003" }\nparams:\n  store_zip: false\n  scheme: "uniform97"\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/build_package.py"`,
+          self_check: { status: "passed", checks: ["16 xlsx generated", "pellet_hours == 20338"] }
+        },
+        {
+          pkg_id: "sha256:ff3007ccfff66e7758004007",
+          slug: "ppu-trial-c05",
+          title: "11-30 C05替换 8760h PPU",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-11-30T15:10:00+08:00",
+          created_host: "jzasus",
+          summary: "方案 C：C05 替换 E07 敏感性试算 8760h PPU (--from ppu-uniform97)",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: "sha256:dd3005aaddf44c5536004005",
+          out_files: [
+            { path: "hourly-ppu.parquet", kind: "parquet", size: "12.12 MB", note: "C05 substituted for E07" },
+            { path: "point_audit.csv", kind: "csv", size: "4 KB", note: "26 point audit (C05 active)" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: ppu-trial-c05\ninputs:\n  convert: { pkg: "sha256:d40604dd64e37b44b5001004" }\n  anchors: { pkg: "sha256:f60606ff46a59d66d7001006" }\nparams:\n  uniform_discount: 0.97\n  swap: "E07 -> C05"\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/build_uniform_ppu.py"`,
+          self_check: { status: "passed", checks: ["C05 present", "E07 excluded"] }
+        },
+        {
+          pkg_id: "sha256:103008dd00077f8869004008",
+          slug: "gen-pack-trial-c05",
+          title: "11-30 C05替换提资包",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 4,
+          purity: "pure",
+          created_at: "2026-11-30T15:50:00+08:00",
+          created_host: "jzasus",
+          summary: "方案 C 1-hop 发电提资包 (C05 替换机位交付)",
+          inputs: { wind_ppu: { pkg: "sha256:ff3007ccfff66e7758004007" }, template_ref: { pkg: "sha256:332403cc33d44e55f6002003" } },
+          revised_from: null,
+          out_files: [
+            { path: "README.md", kind: "md", size: "4 KB", note: "C05替换提资说明" },
+            { path: "hydrosim-input/case01_GW10.xlsx", kind: "xlsx", size: "1.9 MB", note: "8 组 HydroSim 输入" },
+            { path: "厂用电计算以及验证/case01_verify.xlsx", kind: "xlsx", size: "1.6 MB", note: "8 组厂用电验证" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: gen-pack-trial-c05\ninputs:\n  wind_ppu: { pkg: "sha256:ff3007ccfff66e7758004007" }\n  template_ref: { pkg: "sha256:332403cc33d44e55f6002003" }\nparams:\n  store_zip: false\n  scheme: "trial-c05"\nimpl:\n  mode: scripted\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/build_package.py"`,
+          self_check: { status: "passed", checks: ["16 xlsx generated", "0 formula errors"] }
+        },
+        {
+          pkg_id: "sha256:203009ee11188a997a004009",
+          slug: "verify-3scheme-compare",
+          title: "三方案对比核查",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "verify",
+          depth: 0,
+          purity: "impure",
+          created_at: "2026-11-30T16:40:00+08:00",
+          created_host: "jzasus",
+          summary: "Verify: 11-30 三方案 AEP/弃风比选 + Excel COM 实显抽检 (impure)",
+          inputs: {
+            regional: { pkg: "sha256:cc3004ffccf33b4425004004" },
+            uniform97: { pkg: "sha256:ee3006bbeee55d6647004006" },
+            trial_c05: { pkg: "sha256:103008dd00077f8869004008" }
+          },
+          revised_from: null,
+          out_files: [
+            { path: "index.html", kind: "html", size: "18.6 KB", note: "三方案发电量/弃风率/Excel COM 对比报告" },
+            { path: "scheme_aep_curtailment.png", kind: "png", size: "212 KB", note: "三方案 AEP 与弃风率对比图" },
+            { path: "excel-display.json", kind: "json", size: "6 KB", note: "Excel COM .Text 0 error receipt" }
+          ],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: verify\nslug: verify-3scheme-compare\ninputs:\n  regional: { pkg: "sha256:cc3004ffccf33b4425004004" }\n  uniform97: { pkg: "sha256:ee3006bbeee55d6647004006" }\n  trial_c05: { pkg: "sha256:103008dd00077f8869004008" }\nimpl:\n  mode: scripted\n  purity: impure\n  externals: ["Excel.Application COM"]\n  runtime: { kind: uv, repo_id: jz-toolshed }\n  entrypoint: "scripts/verify_3scheme_compare.py"`,
+          self_check: { status: "passed", checks: ["Excel COM 0 #REF!/#VALUE!", "3 schemes aligned"] },
+          preview_chart_mode: "compare3",
+          preview_html: `<div style="font-family:sans-serif;padding:12px;color:#0f172a;font-size:12.5px"><h3 style="margin:0 0 6px">11-30 用地敏感性三方案综合比选</h3><p style="margin:0 0 8px;color:#334155">均绑定 20,338h 白颗粒模板；Excel COM 抽检 4 份工作簿显示公式全部正常。</p><table style="width:100%;border-collapse:collapse;font-size:12px"><tr style="background:#f1f5f9"><th style="padding:6px;border:1px solid #cbd5e1;text-align:left">交付方案</th><th style="padding:6px;border:1px solid #cbd5e1">年上网电量</th><th style="padding:6px;border:1px solid #cbd5e1">综合折减</th><th style="padding:6px;border:1px solid #cbd5e1">Excel COM</th></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">分区折减 (南98/北94)</td><td style="padding:6px;border:1px solid #cbd5e1">428.6 GWh</td><td style="padding:6px;border:1px solid #cbd5e1">95.6%</td><td style="padding:6px;border:1px solid #cbd5e1;color:#15803d;font-weight:700">0 Errors</td></tr><tr><td style="padding:6px;border:1px solid #cbd5e1"><b>统一 97% (当前基线)</b></td><td style="padding:6px;border:1px solid #cbd5e1">434.2 GWh</td><td style="padding:6px;border:1px solid #cbd5e1">97.0%</td><td style="padding:6px;border:1px solid #cbd5e1;color:#15803d;font-weight:700">0 Errors</td></tr><tr><td style="padding:6px;border:1px solid #cbd5e1">C05 替换 E07</td><td style="padding:6px;border:1px solid #cbd5e1">431.9 GWh</td><td style="padding:6px;border:1px solid #cbd5e1">97.0%</td><td style="padding:6px;border:1px solid #cbd5e1;color:#15803d;font-weight:700">0 Errors</td></tr></table></div>`
+        },
+        {
+          pkg_id: "sha256:303010ff22299b008b004010",
+          slug: "exp-south-92-sensitivity",
+          title: "南92%探索 (孤立试算)",
+          case_id: "2026-11-30-kp-land-risk-hybrid-v523",
+          role: "build",
+          depth: 2,
+          purity: "pure",
+          created_at: "2026-11-30T17:10:00+08:00",
+          created_host: "jzasus",
+          summary: "[孤立探索试算] 南区极端 92% 折减灵敏度测试 (未引用/未交付)",
+          inputs: { convert: { pkg: "sha256:d40604dd64e37b44b5001004" }, anchors: { pkg: "sha256:f60606ff46a59d66d7001006" } },
+          revised_from: null,
+          out_files: [{ path: "hourly-ppu.parquet", kind: "parquet", size: "12.1 MB", note: "unreferenced exploration" }],
+          spec_yaml: `schema: "workdir-pkg/v5"\nrole: build\nslug: exp-south-92-sensitivity\nparams:\n  south_discount: 0.92`,
+          self_check: { status: "passed", checks: ["8760h completed"] }
+        }
+      ];
+
+      const deliveries = [
+        {
+          id: "2026-11-30-trial-c05",
+          title: "C05 替换提资包",
+          date: "2026-11-30",
+          created_at: "2026-11-30T16:05:00+08:00",
+          build_pkg: "sha256:103008dd00077f8869004008",
+          verify_pkgs: ["sha256:203009ee11188a997a004009"],
+          dispatches: [
+            {
+              id: "d01",
+              sent_at: "2026-11-30T16:50:00+08:00",
+              channel: "wechat",
+              recipient: "化工专业-张工",
+              operator: "zhu_j",
+              note: "C05 替换 E07 灵敏度 16 表",
+              bundle_file: "outbound/2026-11-30-trial-c05-103008dd.zip",
+              bundle_sha256: "sha256:c05f991a7b320891e1a0c05f",
+              included_verify: false
+            }
+          ]
+        },
+        {
+          id: "2026-11-30-uniform97",
+          title: "统一 97% 提资包",
+          date: "2026-11-30",
+          created_at: "2026-11-30T14:00:00+08:00",
+          build_pkg: "sha256:ee3006bbeee55d6647004006",
+          verify_pkgs: ["sha256:203009ee11188a997a004009"],
+          dispatches: [
+            {
+              id: "d01",
+              sent_at: "2026-11-30T14:15:00+08:00",
+              channel: "wechat",
+              recipient: "化工专业-张工",
+              operator: "zhu_j",
+              note: "南10统一97% 16份工作簿",
+              bundle_file: "outbound/2026-11-30-uniform97-ee3006bb.zip",
+              bundle_sha256: "sha256:9711aa22bb33cc44dd55ee66",
+              included_verify: false
+            },
+            {
+              id: "d02",
+              sent_at: "2026-11-30T17:05:00+08:00",
+              channel: "email",
+              recipient: "总院评审组",
+              operator: "zhu_j",
+              note: "附带三方案比选 Verify 报告",
+              bundle_file: "outbound/2026-11-30-uniform97-ee3006bb+verify.zip",
+              bundle_sha256: "sha256:9711ff99ee88dd77cc66bb55",
+              included_verify: true
+            }
+          ]
+        },
+        {
+          id: "2026-11-30-regional-wind",
+          title: "分区折减提资包 (98/94)",
+          date: "2026-11-30",
+          created_at: "2026-11-30T11:30:00+08:00",
+          build_pkg: "sha256:cc3004ffccf33b4425004004",
+          verify_pkgs: ["sha256:203009ee11188a997a004009"],
+          dispatches: [
+            {
+              id: "d01",
+              sent_at: "2026-11-30T11:45:00+08:00",
+              channel: "wechat",
+              recipient: "发电组-李工",
+              operator: "zhu_j",
+              note: "剔除 C04/D02 分区折减首版提资",
+              bundle_file: "outbound/2026-11-30-regional-wind-cc3004ff.zip",
+              bundle_sha256: "sha256:aa88cc11dd22ee33ff440011",
+              included_verify: false
+            }
+          ]
+        },
+        {
+          id: "2026-11-27-gd-0819-replay",
+          title: "0819 绿电直连三机型复现",
+          date: "2026-11-27",
+          created_at: "2026-11-27T16:30:00+08:00",
+          build_pkg: "sha256:772703aa77b88c99d0003003",
+          verify_pkgs: ["sha256:882704bb88c99d00e1003004"],
+          dispatches: [
+            {
+              id: "d01",
+              sent_at: "2026-11-27T16:45:00+08:00",
+              channel: "email",
+              recipient: "绿电直连申报专班",
+              operator: "zhu_j",
+              note: "表1.2-1四列最终对照 + 8760h 明细",
+              bundle_file: "outbound/2026-11-27-gd-0819-replay-772703aa.zip",
+              bundle_sha256: "sha256:0819aa11bb22cc33dd44ee55",
+              included_verify: true
+            }
+          ]
+        },
+        {
+          id: "2026-11-24-hydrosim-uh20338",
+          title: "11-24 20338h 提资包",
+          date: "2026-11-24",
+          created_at: "2026-11-24T11:15:00+08:00",
+          build_pkg: "sha256:332403cc33d44e55f6002003",
+          verify_pkgs: ["sha256:442404dd44e55f66a7002004"],
+          dispatches: [
+            {
+              id: "d01",
+              sent_at: "2026-11-24T14:20:00+08:00",
+              channel: "wechat",
+              recipient: "化工专业-张工",
+              operator: "zhu_j",
+              note: "66组白颗粒20338产线小时输入",
+              bundle_file: "outbound/2026-11-24-hydrosim-uh20338-332403cc.zip",
+              bundle_sha256: "sha256:20338aa11bb22cc33dd44ee",
+              included_verify: false,
+              pruned: true
+            },
+            {
+              id: "d02",
+              sent_at: "2026-11-24T15:05:00+08:00",
+              channel: "email",
+              recipient: "电力平衡校核人",
+              operator: "zhu_j",
+              note: "同步发送 20338h Verify 核对报表",
+              bundle_file: "outbound/2026-11-24-hydrosim-uh20338-332403cc+verify.zip",
+              bundle_sha256: "sha256:20338ff99ee88dd77cc66bb",
+              included_verify: true
+            }
+          ]
+        }
+      ];
+
+      // Single Current Slot (1 slot -> 1 Store Package; upstream hydrosim-baseline is already in its inputs)
+      const currentSlots = [
+        {
+          slot: "baseline",
+          label: "当前推荐基线",
+          pkg_id: "sha256:ee3006bbeee55d6647004006",
+          updated_at: "2026-11-30T17:10:00+08:00",
+          note: "11-30 推荐发电提资基线：统一 97% 折减 + 20,338h 白颗粒模板，16 表已核",
+          previous_pkg_id: "sha256:cc3004ffccf33b4425004004"
+        }
+      ];
+
+      const milestones = [
+        {
+          id: "ms-2026-11-30",
+          date: "2026-11-30",
+          heading: "## 2026-11-30 — 用地敏感与折减口径三方案并行比选",
+          short_label: "11-30 · 林地避让与折减口径三方案并行比选",
+          title: "用地敏感与折减口径三方案并行比选",
+          body_md: "围绕林地避让与南/北区折减争议，同日交付分区 98/94%、统一 97% 与 C05 替换三套 16-表提资包，均复用 10-06 转换结果与 11-24 白颗粒基准。",
+          linked_deliveries: ["2026-11-30-regional-wind", "2026-11-30-uniform97", "2026-11-30-trial-c05"]
+        },
+        {
+          id: "ms-2026-11-27",
+          date: "2026-11-27",
+          heading: "## 2026-11-27 — 可研修编 r01 登记与 0819 绿电直连复现",
+          short_label: "11-27 · 可研修编 r01 登记与 0819 复现",
+          title: "可研修编 r01 登记与 0819 绿电直连复现",
+          body_md: "登记可研修编优先口径；同步完成 0819 绿电直连表 1.2-1 远景 10MW / 金风 8.34MW / CWT 8.5MW 在 20,338h 白颗粒重排下的复现对比。",
+          linked_deliveries: ["2026-11-27-gd-0819-replay"]
+        },
+        {
+          id: "ms-2026-11-24",
+          date: "2026-11-24",
+          heading: "## 2026-11-24 — 发改委/白颗粒配额调整（17,500 → 20,338 产线小时）",
+          short_label: "11-24 · 白颗粒配额调至 20,338h",
+          title: "发改委/白颗粒配额调整（17,500 → 20,338 产线小时）",
+          body_md: "全年白颗粒配额由 17,500h 上调至 20,338h；保留上一批次风电标幺序列与 8h 分块，重新排产输出 66 组 HydroSim 输入基准。",
+          linked_deliveries: ["2026-11-24-hydrosim-uh20338"]
+        },
+        {
+          id: "ms-2026-10-28",
+          date: "2026-10-28",
+          heading: "## 2026-10-28 — 特别国债补贴与可研推荐配置确认（153 MW + 130 MWh）",
+          short_label: "10-28 · 国债补贴确认 153MW + 130MWh",
+          title: "特别国债补贴与可研推荐配置确认（153 MW + 130 MWh）",
+          body_md: "取得特别国债补贴后，为满足补贴要求调整化工方案，确认 153 MW 风电 + 65 MW / 130 MWh 储能推荐配置（宏观外部里程碑，无直接打包交付）。",
+          linked_deliveries: []
+        }
+      ];
+
+      const timeline = [
+        { id: "tl-ms-11-30", kind: "milestone", date: "2026-11-30", refId: "ms-2026-11-30" },
+        { id: "tl-del-trial-c05", kind: "delivery", date: "2026-11-30", refId: "2026-11-30-trial-c05" },
+        { id: "tl-del-uniform97", kind: "delivery", date: "2026-11-30", refId: "2026-11-30-uniform97" },
+        { id: "tl-del-regional", kind: "delivery", date: "2026-11-30", refId: "2026-11-30-regional-wind" },
+        { id: "tl-ms-11-27", kind: "milestone", date: "2026-11-27", refId: "ms-2026-11-27" },
+        { id: "tl-del-0819", kind: "delivery", date: "2026-11-27", refId: "2026-11-27-gd-0819-replay" },
+        { id: "tl-ms-11-24", kind: "milestone", date: "2026-11-24", refId: "ms-2026-11-24" },
+        { id: "tl-del-uh20338", kind: "delivery", date: "2026-11-24", refId: "2026-11-24-hydrosim-uh20338" },
+        { id: "tl-ms-10-28", kind: "milestone", date: "2026-10-28", refId: "ms-2026-10-28" }
+      ];
+
+      const pkgMap = Object.fromEntries(pkgs.map(p => [p.pkg_id, p]));
+      const delMap = Object.fromEntries(deliveries.map(d => [d.id, d]));
+      const msMap = Object.fromEntries(milestones.map(m => [m.id, m]));
+      const tlByDeliveryId = Object.fromEntries(
+        timeline.filter(t => t.kind === "delivery").map(t => [t.refId, t.id])
+      );
+      const tlByMilestoneId = Object.fromEntries(
+        timeline.filter(t => t.kind === "milestone").map(t => [t.refId, t.id])
+      );
+
+      return {
+        project: "kangping",
+        v5CasesCount: 4,
+        ignoredLegacyDirs: 21,
+        pkgs,
+        pkgMap,
+        deliveries,
+        delMap,
+        currentSlots,
+        milestones,
+        msMap,
+        timeline,
+        tlByDeliveryId,
+        tlByMilestoneId
+      };
+    })();
+
+    function short8(pkgId) {
+      return pkgId.replace(/^sha256:/, "").slice(0, 8);
+    }
+
+    function deriveStarMapGraph(fixture, selectedDeliveryIds, expandedTrialPkgIds, showAllTrials) {
+      const activeDelIds = selectedDeliveryIds.length > 0
+        ? selectedDeliveryIds.filter(id => fixture.delMap[id])
+        : ["2026-11-30-uniform97"];
+
+      const nodeOwnership = new Map();
+      const deliveryBuildSet = new Set();
+      const deliveryVerifySet = new Set();
+
+      function traceInputs(pkgId, delId) {
+        if (!fixture.pkgMap[pkgId]) return;
+        if (!nodeOwnership.has(pkgId)) nodeOwnership.set(pkgId, new Set());
+        const set = nodeOwnership.get(pkgId);
+        const already = set.has(delId);
+        set.add(delId);
+        if (already) return;
+        const pkg = fixture.pkgMap[pkgId];
+        for (const slot of Object.values(pkg.inputs || {})) {
+          traceInputs(slot.pkg, delId);
+        }
+      }
+
+      for (const delId of activeDelIds) {
+        const del = fixture.delMap[delId];
+        deliveryBuildSet.add(del.build_pkg);
+        traceInputs(del.build_pkg, delId);
+        for (const vId of del.verify_pkgs || []) {
+          deliveryVerifySet.add(vId);
+          if (!nodeOwnership.has(vId)) nodeOwnership.set(vId, new Set());
+          nodeOwnership.get(vId).add(delId);
+        }
+      }
+
+      const activeLineageSet = new Set(nodeOwnership.keys());
+      const hiddenPriorCount = new Map();
+      const visiblePkgSet = new Set(activeLineageSet);
+      const trialPkgSet = new Set();
+
+      function collectFoldedChain(pkgId) {
+        const chain = [];
+        let cur = fixture.pkgMap[pkgId] ? fixture.pkgMap[pkgId].revised_from : null;
+        const guard = new Set();
+        while (cur && fixture.pkgMap[cur] && !guard.has(cur)) {
+          guard.add(cur);
+          if (!activeLineageSet.has(cur)) chain.push(cur);
+          cur = fixture.pkgMap[cur].revised_from;
+        }
+        return chain;
+      }
+
+      for (const pkgId of activeLineageSet) {
+        const chain = collectFoldedChain(pkgId);
+        if (chain.length > 0) {
+          hiddenPriorCount.set(pkgId, chain.length);
+          if (showAllTrials || expandedTrialPkgIds.has(pkgId)) {
+            for (const tid of chain) {
+              visiblePkgSet.add(tid);
+              trialPkgSet.add(tid);
+            }
+          }
+        }
+      }
+
+      if (showAllTrials) {
+        for (const p of fixture.pkgs) {
+          if (!visiblePkgSet.has(p.pkg_id)) {
+            visiblePkgSet.add(p.pkg_id);
+            trialPkgSet.add(p.pkg_id);
+          }
+        }
+      }
+
+      const slotByPkg = new Map();
+      for (const s of fixture.currentSlots) slotByPkg.set(s.pkg_id, s);
+
+      const nodes = [];
+      const colBuckets = { 0: [], 1: [], 2: [], 3: [], 4: [], 5: [] };
+
+      for (const pkgId of visiblePkgSet) {
+        const pkg = fixture.pkgMap[pkgId];
+        const owners = Array.from(nodeOwnership.get(pkgId) || []);
+        const col = pkg.role === "verify" ? 5 : Math.min(4, pkg.depth);
+
+        // Minimal Timeline jump badge only on Delivery anchors or key Case milestones
+        const tlBadges = [];
+        const del = fixture.deliveries.find(d => d.build_pkg === pkgId);
+        if (del) {
+          tlBadges.push({
+            label: `↗ ${del.date.slice(5)}`,
+            tlId: fixture.tlByDeliveryId[del.id]
+          });
+        } else if (pkgId === "sha256:332403cc33d44e55f6002003") {
+          tlBadges.push({ label: "↗ 11-24", tlId: "tl-ms-11-24" });
+        } else if (pkgId === "sha256:772703aa77b88c99d0003003") {
+          tlBadges.push({ label: "↗ 11-27", tlId: "tl-ms-11-27" });
+        }
+
+        const node = {
+          id: pkgId,
+          pkg,
+          col,
+          owners,
+          sharedBy: owners,
+          isTrial: trialPkgSet.has(pkgId),
+          isDeliveryTarget: deliveryBuildSet.has(pkgId),
+          isVerifyTarget: deliveryVerifySet.has(pkgId),
+          priorTriesCount: hiddenPriorCount.get(pkgId) || 0,
+          trialsExpanded: showAllTrials || expandedTrialPkgIds.has(pkgId),
+          slot: slotByPkg.get(pkgId) || null,
+          tlBadges
+        };
+        nodes.push(node);
+        colBuckets[col].push(node);
+      }
+
+      const colX = { 0: 130, 1: 380, 2: 640, 3: 900, 4: 1160, 5: 1410 };
+      const nodeMap = new Map(nodes.map(n => [n.id, n]));
+
+      for (const c of [0, 1, 2, 3, 4, 5]) {
+        const list = colBuckets[c];
+        list.sort((a, b) => {
+          if (a.isTrial !== b.isTrial) return a.isTrial ? 1 : -1;
+          if (b.owners.length !== a.owners.length) return b.owners.length - a.owners.length;
+          return a.pkg.created_at.localeCompare(b.pkg.created_at);
+        });
+        const gap = list.length > 5 ? 96 : 112;
+        const totalH = (list.length - 1) * gap;
+        const startY = 300 - totalH / 2;
+        list.forEach((n, idx) => {
+          n.x = colX[c];
+          n.y = Math.round(startY + idx * gap);
+        });
+      }
+
+      const edges = [];
+      for (const n of nodes) {
+        for (const [slotName, slot] of Object.entries(n.pkg.inputs || {})) {
+          if (nodeMap.has(slot.pkg)) {
+            edges.push({
+              id: `${slot.pkg}->${n.id}:${slotName}`,
+              from: slot.pkg,
+              to: n.id,
+              kind: "input",
+              slotName,
+              owners: n.owners
+            });
+          }
+        }
+        if (n.pkg.revised_from && nodeMap.has(n.pkg.revised_from)) {
+          edges.push({
+            id: `${n.pkg.revised_from}~>${n.id}:revised`,
+            from: n.pkg.revised_from,
+            to: n.id,
+            kind: "revised_from",
+            slotName: "revised_from",
+            owners: []
+          });
+        }
+      }
+
+      return {
+        activeDelIds,
+        nodes,
+        nodeMap,
+        edges,
+        sharedCount: nodes.filter(n => n.sharedBy.length >= 2).length
+      };
+    }
+
+    // =========================================================================
+    // 2. BROWSER RUNTIME (Skipped when eval'd in Bun)
+    // =========================================================================
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
+      const VARIANT_META = {
+        A: { key: "A", label: "左侧时间线 + Star-Map" },
+        B: { key: "B", label: "时间线首页 → Star-Map 独立页" },
+        C: { key: "C", label: "顶部时间轴丝带 + Star-Map" }
+      };
+
+      function readInitialVariant() {
+        try {
+          const sp = new URLSearchParams(window.location.search);
+          const v = (sp.get("variant") || "").toUpperCase();
+          if (VARIANT_META[v]) return v;
+        } catch (_) {}
+        try {
+          const h = (window.location.hash || "").replace(/^#/, "").toUpperCase();
+          if (VARIANT_META[h]) return h;
+        } catch (_) {}
+        return "A";
+      }
+
+      const state = {
+        variant: readInitialVariant(),
+        selectedDeliveries: ["2026-11-30-uniform97"], // Calm default: 1 delivery!
+        expandedTrials: new Set(),
+        showAllTrials: false,
+        selectedNodeId: null,
+        selectedMilestoneId: null,
+        inspectorTab: "overview",
+        railCollapsedA: false,
+        ribbonCollapsedC: false,
+        bSubView: "landing",
+        bPickerOpen: false,
+        bReturnPill: false,
+        infoOpen: false,
+        highlightedTimelineId: null,
+        pinnedBubbleDelId: null,
+        lightboxSrc: null,
+        toastMsg: null,
+        cam: { x: 40, y: 20, s: 0.92 }
+      };
+
+      let toastTimer = null;
+      let pulseTimer = null;
+      const chartDataUrlCache = {};
+
+      function getChartPngDataUrl(mode) {
+        if (chartDataUrlCache[mode]) return chartDataUrlCache[mode];
+        const canvas = document.createElement("canvas");
+        canvas.width = 720;
+        canvas.height = 360;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, 720, 360);
+
+        ctx.strokeStyle = "#e2e8f0";
+        ctx.lineWidth = 1;
+        for (let y = 74; y <= 290; y += 54) {
+          ctx.beginPath();
+          ctx.moveTo(56, y);
+          ctx.lineTo(688, y);
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = "#0f172a";
+        ctx.font = "bold 16px Segoe UI, Microsoft YaHei, sans-serif";
+        const title = mode === "compare3"
+          ? "11-30 三方案年上网电量 (GWh) 与综合折减对比"
+          : mode === "replay0819"
+          ? "0819 绿电直连三机型年电量与下网电对比 (20,338h)"
+          : "11-24 白颗粒配额调整 (17,500h → 20,338h) 产线工时核查";
+        ctx.fillText(title, 26, 38);
+
+        const bars = mode === "compare3"
+          ? [
+              { label: "分区折减 (98/94)", val: 428.6, unit: "428.6 GWh", sub: "95.6%", color: "#64748b" },
+              { label: "统一 97% (当前基线)", val: 434.2, unit: "434.2 GWh", sub: "97.0%", color: "#2563eb" },
+              { label: "C05 替换 E07", val: 431.9, unit: "431.9 GWh", sub: "97.0%", color: "#475569" }
+            ]
+          : mode === "replay0819"
+          ? [
+              { label: "远景 10×10 MW (原)", val: 382.4, unit: "382.4 GWh", sub: "基线", color: "#64748b" },
+              { label: "金风 12×8.34 MW", val: 391.0, unit: "391.0 GWh", sub: "-1.8%下网", color: "#2563eb" },
+              { label: "CWT 12×8.5 MW", val: 394.6, unit: "394.6 GWh", sub: "-2.4%下网", color: "#0f766e" }
+            ]
+          : [
+              { label: "旧配额 (try1)", val: 175.0, unit: "17,500 h", sub: "旧模板", color: "#94a3b8" },
+              { label: "现行基准 (20338)", val: 203.38, unit: "20,338 h", sub: "+16.2%", color: "#2563eb" }
+            ];
+
+        const maxVal = Math.max(...bars.map(b => b.val)) * 1.16;
+        const slotW = Math.floor(580 / bars.length);
+        bars.forEach((b, i) => {
+          const bx = 86 + i * slotW + 24;
+          const bw = Math.min(110, slotW - 54);
+          const bh = Math.round((b.val / maxVal) * 200);
+          const by = 290 - bh;
+
+          ctx.fillStyle = b.color;
+          ctx.fillRect(bx, by, bw, bh);
+
+          ctx.fillStyle = "#0f172a";
+          ctx.font = "bold 13px Consolas, sans-serif";
+          ctx.fillText(b.unit, bx, by - 10);
+
+          ctx.fillStyle = "#334155";
+          ctx.font = "12.5px Segoe UI, Microsoft YaHei, sans-serif";
+          ctx.fillText(b.label, bx - 8, 316);
+          ctx.fillStyle = "#475569";
+          ctx.fillText(b.sub, bx, 336);
+        });
+
+        const url = canvas.toDataURL("image/png");
+        chartDataUrlCache[mode] = url;
+        return url;
+      }
+
+      function showToast(msg) {
+        state.toastMsg = msg;
+        render();
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { state.toastMsg = null; render(); }, 2500);
+      }
+
+      function copyText(text, label) {
+        try { navigator.clipboard && navigator.clipboard.writeText(text); } catch (_) {}
+        showToast(`已复制 ${label}: ${text}`);
+      }
+
+      function setVariant(next) {
+        if (!VARIANT_META[next]) return;
+        state.variant = next;
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.set("variant", next);
+          window.history.replaceState({}, "", url.toString());
+        } catch (_) {
+          try { window.location.hash = next; } catch (__) {}
+        }
+        render();
+        fitStarMapSoon();
+      }
+
+      function cycleVariant(dir) {
+        const order = ["A", "B", "C"];
+        setVariant(order[(order.indexOf(state.variant) + dir + 3) % 3]);
+      }
+
+      function toggleDelivery(delId) {
+        const idx = state.selectedDeliveries.indexOf(delId);
+        if (idx >= 0) {
+          if (state.selectedDeliveries.length === 1 && state.variant !== "B") {
+            showToast("Star-Map 至少保留 1 项交付");
+            return;
+          }
+          state.selectedDeliveries.splice(idx, 1);
+        } else {
+          state.selectedDeliveries.push(delId);
+        }
+        render();
+        fitStarMapSoon();
+      }
+
+      function focusSingleDelivery(delId, openMapInB = true) {
+        state.selectedDeliveries = [delId];
+        state.selectedMilestoneId = null;
+        if (state.variant === "B" && openMapInB) state.bSubView = "starmap";
+        state.bReturnPill = false;
+        render();
+        fitStarMapSoon();
+      }
+
+      function selectOverlay1130(openMapInB = false) {
+        state.selectedDeliveries = [
+          "2026-11-30-regional-wind",
+          "2026-11-30-uniform97",
+          "2026-11-30-trial-c05"
+        ];
+        state.selectedMilestoneId = null;
+        if (state.variant === "B" && openMapInB) state.bSubView = "starmap";
+        state.bReturnPill = false;
+        render();
+        fitStarMapSoon();
+      }
+
+      function jumpToTimeline(tlId) {
+        state.highlightedTimelineId = tlId;
+        if (state.variant === "A") state.railCollapsedA = false;
+        else if (state.variant === "B") {
+          state.bSubView = "landing";
+          state.bReturnPill = true;
+        } else if (state.variant === "C") state.ribbonCollapsedC = false;
+        render();
+        requestAnimationFrame(() => {
+          const el = document.querySelector(`[data-tl-id="${tlId}"]`);
+          if (el) el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+        });
+        clearTimeout(pulseTimer);
+        pulseTimer = setTimeout(() => { state.highlightedTimelineId = null; render(); }, 2200);
+      }
+
+      function fitStarMapSoon() {
+        requestAnimationFrame(() => fitStarMap());
+      }
+
+      function fitStarMap() {
+        const svg = document.getElementById("starmap-svg");
+        if (!svg) return;
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const graph = deriveStarMapGraph(
+          KANGPING_FIXTURE,
+          state.selectedDeliveries,
+          state.expandedTrials,
+          state.showAllTrials
+        );
+        if (graph.nodes.length === 0) return;
+        const xs = graph.nodes.map(n => n.x);
+        const ys = graph.nodes.map(n => n.y);
+        const minX = Math.min(...xs) - 105;
+        const maxX = Math.max(...xs) + 135;
+        const minY = Math.min(...ys) - 70;
+        const maxY = Math.max(...ys) + 85;
+        const gw = Math.max(400, maxX - minX);
+        const gh = Math.max(260, maxY - minY);
+        const s = Math.max(0.5, Math.min(1.1, Math.min((rect.width - 40) / gw, (rect.height - 96) / gh)));
+        state.cam.s = Number(s.toFixed(2));
+        state.cam.x = Math.round((rect.width - gw * s) / 2 - minX * s);
+        state.cam.y = Math.round((rect.height - gh * s) / 2 - minY * s + 18);
+        updateSvgTransform();
+      }
+
+      function updateSvgTransform() {
+        const g = document.getElementById("starmap-world");
+        if (g) g.setAttribute("transform", `translate(${state.cam.x},${state.cam.y}) scale(${state.cam.s})`);
+        const z = document.getElementById("zoom-readout");
+        if (z) z.textContent = `${Math.round(state.cam.s * 100)}%`;
+      }
+
+      // Smooth DOM-only hover lineage highlight without re-rendering
+      function applyHoverDeliveryHighlight(delId) {
+        const svg = document.getElementById("starmap-svg");
+        if (!svg) return;
+        if (!delId) {
+          svg.classList.remove("hover-active");
+          svg.querySelectorAll(".highlighted").forEach(el => el.classList.remove("highlighted"));
+          return;
+        }
+        svg.classList.add("hover-active");
+        svg.querySelectorAll("[data-owners]").forEach(el => {
+          const owners = (el.getAttribute("data-owners") || "").split(",").filter(Boolean);
+          if (owners.includes(delId)) el.classList.add("highlighted");
+          else el.classList.remove("highlighted");
+        });
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function buildStarMapHtml(graph) {
+        const svgEdges = graph.edges.map(e => {
+          const from = graph.nodeMap.get(e.from);
+          const to = graph.nodeMap.get(e.to);
+          if (!from || !to) return "";
+          const tip = `${escapeHtml(e.slotName)}: ${escapeHtml(from.pkg.title)} → ${escapeHtml(to.pkg.title)}`;
+          if (e.kind === "revised_from") {
+            const dy = to.y - from.y;
+            const arcOffset = Math.abs(dy) < 20 ? -50 : 0;
+            const mx = (from.x + to.x) / 2;
+            const pathD = `M ${from.x} ${from.y} Q ${mx} ${(from.y + to.y) / 2 + arcOffset}, ${to.x} ${to.y}`;
+            return `<path class="sm-edge" data-owners="" d="${pathD}" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 5"><title>${tip}</title></path>`;
+          }
+          const x1 = from.x + 18;
+          const y1 = from.y;
+          const x2 = to.x - 18;
+          const y2 = to.y;
+          const mx = (x1 + x2) / 2;
+          const pathD = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+          return `<path class="sm-edge" data-owners="${e.owners.join(",")}" d="${pathD}" fill="none" stroke="#64748b" stroke-width="1.9" stroke-opacity="0.72"><title>${tip}</title></path>`;
+        }).join("");
+
+        const hideLabels = state.cam.s < 0.48;
+        const svgNodes = graph.nodes.map(n => {
+          const isSelected = state.selectedNodeId === n.id;
+          const isShared = n.sharedBy.length >= 2;
+          const op = n.isTrial ? 0.55 : 1;
+          const stroke = isSelected
+            ? "#2563eb"
+            : n.isTrial
+            ? "#94a3b8"
+            : n.pkg.role === "source"
+            ? "#0f766e"
+            : n.pkg.role === "verify"
+            ? "#15803d"
+            : "#1e293b";
+          const fill = n.pkg.role === "source"
+            ? "#f0fdfa"
+            : n.pkg.role === "verify"
+            ? "#f0fdf4"
+            : "#ffffff";
+          const sw = isSelected ? 3 : n.isDeliveryTarget ? 2.6 : 2;
+          const dash = n.isTrial ? `stroke-dasharray="4 3"` : "";
+
+          let shapeSvg = "";
+          if (n.pkg.role === "source") {
+            shapeSvg = `<rect x="-15" y="-15" width="30" height="30" rx="7" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash} />`;
+          } else if (n.pkg.role === "verify") {
+            shapeSvg = `<polygon points="0,-18 18,0 0,18 -18,0" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash} />`;
+          } else {
+            shapeSvg = `<circle r="15" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash} />`;
+          }
+
+          const sharedHalo = isShared
+            ? `<circle r="22" fill="none" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4 3" opacity="0.75" />`
+            : "";
+          const selectedHalo = isSelected
+            ? `<circle r="26" fill="none" stroke="#2563eb" stroke-width="2" opacity="0.35" />`
+            : "";
+
+          const priorPill = n.priorTriesCount > 0
+            ? `<g class="svg-pill" data-action="toggle-trial" data-pkg-id="${n.id}" transform="translate(-52, -28)" style="cursor:pointer">
+                 <rect x="0" y="-10" width="54" height="19" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1" />
+                 <text x="27" y="3" text-anchor="middle" fill="#334155" font-size="11" font-weight="600">${n.trialsExpanded ? "−" : "+"}${n.priorTriesCount} 试算</text>
+               </g>`
+            : "";
+
+          const tlBadge = n.tlBadges[0]
+            ? `<g class="svg-pill" data-action="jump-tl" data-tl-id="${n.tlBadges[0].tlId}" transform="translate(-31, 40)" style="cursor:pointer">
+                 <rect x="0" y="0" width="62" height="19" rx="9" fill="#eff6ff" stroke="#93c5fd" stroke-width="1" />
+                 <text x="31" y="13" text-anchor="middle" fill="#1d4ed8" font-size="11" font-weight="600">${escapeHtml(n.tlBadges[0].label)}</text>
+               </g>`
+            : "";
+
+          const slotStar = n.slot
+            ? `<text x="19" y="-12" fill="#2563eb" font-size="13" font-weight="700" title="当前基线">★</text>`
+            : "";
+
+          const label = hideLabels
+            ? ""
+            : `<text y="32" text-anchor="middle" fill="#0f172a" font-size="13" font-weight="600" style="paint-order: stroke; stroke: #f8fafc; stroke-width: 6px; stroke-linejoin: round;">${escapeHtml(n.pkg.title)}</text>`;
+
+          return `<g class="star-node" data-pkg-id="${n.id}" data-owners="${n.owners.join(",")}" data-del-hover="${n.isDeliveryTarget && n.owners.length === 1 ? n.owners[0] : ""}" transform="translate(${n.x},${n.y})" opacity="${op}" style="cursor:pointer">
+            ${selectedHalo}
+            ${sharedHalo}
+            ${shapeSvg}
+            ${slotStar}
+            ${priorPill}
+            ${label}
+            ${tlBadge}
+          </g>`;
+        }).join("");
+
+        const colHeaders = [
+          { x: 130, text: "原始输入 (d0)" },
+          { x: 380, text: "第 1 层 (d1)" },
+          { x: 640, text: "第 2 层 (d2)" },
+          { x: 900, text: "第 3 层 (d3)" },
+          { x: 1160, text: "第 4 层 (d4)" },
+          { x: 1410, text: "核查 (Verify)" }
+        ].map(c => `<text x="${c.x}" y="34" text-anchor="middle" fill="#475569" font-size="12" font-weight="600">${c.text}</text>`).join("");
+
+        const activeTitles = graph.activeDelIds.map(id => KANGPING_FIXTURE.delMap[id].title);
+        const overlayBtn = graph.activeDelIds.length < 3
+          ? `<button class="soft-accent" data-action="overlay-1130">叠加对比 11-30 三方案</button>`
+          : `<button data-action="focus-del" data-del-id="2026-11-30-uniform97">仅看当前基线</button>`;
+
+        return `
+          <div class="starmap-stage" id="starmap-stage">
+            <svg class="starmap-svg" id="starmap-svg">
+              <g id="starmap-world" transform="translate(${state.cam.x},${state.cam.y}) scale(${state.cam.s})">
+                ${colHeaders}
+                ${svgEdges}
+                ${svgNodes}
+              </g>
+            </svg>
+
+            <div class="starmap-toolbar">
+              <div class="toolbar-group">
+                ${state.variant === "B" ? `<button data-action="b-back-timeline">← 返回时间线</button>` : ""}
+                <span style="font-weight:600;color:var(--text-primary)">
+                  ${graph.activeDelIds.length === 1 ? escapeHtml(activeTitles[0]) : `正在对比 ${graph.activeDelIds.length} 项交付`}
+                </span>
+                ${state.variant === "B" ? `<button data-action="b-toggle-picker">增减对比</button>` : ""}
+                ${overlayBtn}
+                ${graph.sharedCount > 0 ? `<span class="tag accent">虚线环 = 共享节点 (${graph.sharedCount})</span>` : ""}
+              </div>
+              <div class="toolbar-group">
+                <button data-action="toggle-all-trials" class="${state.showAllTrials ? "soft-accent" : ""}">
+                  ${state.showAllTrials ? "✓ 已显示隐藏试算" : "显示隐藏试算"}
+                </button>
+              </div>
+            </div>
+
+            ${state.variant === "B" && state.bPickerOpen ? buildVariantBPickerPopover() : ""}
+
+            <div class="zoom-controls">
+              <button class="ghost" data-action="zoom-out" title="缩小">−</button>
+              <span id="zoom-readout" class="mono" style="padding:0 6px;font-size:12px;color:var(--text-secondary)">${Math.round(state.cam.s * 100)}%</span>
+              <button class="ghost" data-action="zoom-in" title="放大">+</button>
+              <button class="ghost" data-action="zoom-fit">适应</button>
+            </div>
+
+            ${buildInspectorDrawer(graph)}
+          </div>
+        `;
+      }
+
+      function buildVariantBPickerPopover() {
+        const items = KANGPING_FIXTURE.deliveries.map(d => {
+          const checked = state.selectedDeliveries.includes(d.id) ? "checked" : "";
+          return `<label style="display:flex;align-items:center;gap:8px;padding:5px 7px;border-radius:6px;cursor:pointer">
+            <input type="checkbox" data-action="toggle-del" data-del-id="${d.id}" ${checked} style="accent-color:var(--accent)" />
+            <span style="font-size:13px">${escapeHtml(d.title)}</span>
+          </label>`;
+        }).join("");
+        return `<div class="popover-picker">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13px">勾选要叠加对比的交付</strong>
+            <button class="ghost" data-action="b-toggle-picker">✕</button>
+          </div>
+          ${items}
+        </div>`;
+      }
+
+      function buildInspectorDrawer(graph) {
+        if (state.selectedMilestoneId && KANGPING_FIXTURE.msMap[state.selectedMilestoneId]) {
+          const ms = KANGPING_FIXTURE.msMap[state.selectedMilestoneId];
+          const linkedBtns = ms.linked_deliveries.map(did => {
+            const d = KANGPING_FIXTURE.delMap[did];
+            return `<button class="chip-btn" data-action="focus-del" data-del-id="${did}">↗ 在 Star-Map 查看「${escapeHtml(d.title)}」</button>`;
+          }).join("");
+          return `
+            <aside class="inspector-drawer open">
+              <div class="inspector-head">
+                <div style="display:flex;align-items:center;justify-content:space-between">
+                  <span class="tag">外部背景记录 · registry/timeline.md</span>
+                  <button class="ghost" data-action="close-inspector">✕</button>
+                </div>
+                <strong style="font-size:16px">${escapeHtml(ms.title)}</strong>
+                <div style="font-size:12.5px;color:var(--text-muted)">日期：${escapeHtml(ms.date)}（人工口述登记，不改动 Store 计算包）</div>
+              </div>
+              <div class="inspector-body">
+                <div class="inspector-card">
+                  <div class="inspector-card-title"><span>背景说明</span></div>
+                  <div style="font-size:13.5px;color:var(--text-primary)">${escapeHtml(ms.body_md)}</div>
+                </div>
+                ${linkedBtns ? `<div class="inspector-card">
+                  <div class="inspector-card-title"><span>关联的交付记录 (${ms.linked_deliveries.length})</span></div>
+                  <div style="display:flex;flex-direction:column;gap:6px">${linkedBtns}</div>
+                </div>` : ""}
+              </div>
+            </aside>
+          `;
+        }
+
+        if (!state.selectedNodeId || !KANGPING_FIXTURE.pkgMap[state.selectedNodeId]) {
+          return `<aside class="inspector-drawer"></aside>`;
+        }
+        const pkg = KANGPING_FIXTURE.pkgMap[state.selectedNodeId];
+        const node = graph.nodeMap.get(pkg.pkg_id);
+        const relatedDels = KANGPING_FIXTURE.deliveries.filter(
+          d => d.build_pkg === pkg.pkg_id || (d.verify_pkgs || []).includes(pkg.pkg_id)
+        );
+        const downstreamPkgs = KANGPING_FIXTURE.pkgs.filter(p =>
+          Object.values(p.inputs || {}).some(s => s.pkg === pkg.pkg_id)
+        );
+        const slot = KANGPING_FIXTURE.currentSlots.find(s => s.pkg_id === pkg.pkg_id);
+        const explorerPath = relatedDels.length > 0 && pkg.role === "build"
+          ? `kangping\\deliveries\\${relatedDels[0].id}\\deliverable\\`
+          : `kangping\\${pkg.case_id}\\store\\${pkg.slug}-${short8(pkg.pkg_id)}\\out\\`;
+        const readmePath = `kangping\\${pkg.case_id}\\store\\${pkg.slug}-${short8(pkg.pkg_id)}\\README.md`;
+        const diffTarget = pkg.revised_from
+          ? pkg.revised_from
+          : (graph.activeDelIds.length >= 2 ? KANGPING_FIXTURE.delMap[graph.activeDelIds[0]].build_pkg : null);
+
+        let bodyHtml = "";
+        if (state.inspectorTab === "overview") {
+          const inputPills = Object.entries(pkg.inputs || {}).map(([k, v]) => {
+            const up = KANGPING_FIXTURE.pkgMap[v.pkg];
+            return `<button class="chip-btn" data-action="select-node" data-pkg-id="${v.pkg}">
+              ← ${escapeHtml(k)}: <strong>${escapeHtml(up ? up.title : short8(v.pkg))}</strong>
+            </button>`;
+          }).join("") || `<span style="color:var(--text-muted)">无上游输入（原始数据根节点）</span>`;
+
+          const downPills = downstreamPkgs.map(dp => `
+            <button class="chip-btn" data-action="select-node" data-pkg-id="${dp.pkg_id}">
+              → ${escapeHtml(dp.title)}
+            </button>
+          `).join("") || `<span style="color:var(--text-muted)">无下游消费（末端节点）</span>`;
+
+          const dispatchHtml = relatedDels.map(del => {
+            const rows = del.dispatches.map(r => `<tr>
+              <td class="mono">${escapeHtml(r.sent_at.slice(5, 16).replace("T", " "))}</td>
+              <td>${escapeHtml(r.channel)}</td>
+              <td>${escapeHtml(r.recipient)}</td>
+              <td class="mono">${escapeHtml(r.bundle_file)}</td>
+            </tr>`).join("");
+            return `<div class="inspector-card">
+              <div class="inspector-card-title">
+                <span>交付台账：${escapeHtml(del.id)}</span>
+                <span>共 ${del.dispatches.length} 次发送</span>
+              </div>
+              <table class="ledger-table">
+                <thead><tr><th>时间</th><th>渠道</th><th>接收方</th><th>外发包</th></tr></thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </div>`;
+          }).join("");
+
+          bodyHtml = `
+            <div class="inspector-card">
+              <div class="inspector-card-title"><span>包摘要与技术标识</span><span class="mono">${short8(pkg.pkg_id)}</span></div>
+              <div style="font-size:13.5px;color:var(--text-primary)">${escapeHtml(pkg.summary)}</div>
+              <div class="mono" style="font-size:12px;color:var(--text-muted)">slug: ${escapeHtml(pkg.slug)} · Case: ${escapeHtml(pkg.case_id)}</div>
+              ${pkg.ingested_from ? `<div class="mono" style="font-size:12px;color:var(--text-muted)">来源: ${escapeHtml(pkg.ingested_from)}</div>` : ""}
+              ${slot ? `<div><span class="tag accent">★ ${escapeHtml(slot.label)}</span> <span style="font-size:12.5px;color:var(--text-secondary)">${escapeHtml(slot.note)}</span></div>` : ""}
+              ${node && node.tlBadges[0] ? `<div><button class="chip-btn" data-action="jump-tl" data-tl-id="${node.tlBadges[0].tlId}">${escapeHtml(node.tlBadges[0].label)} 跳转到时间线对应条目</button></div>` : ""}
+            </div>
+            <div class="inspector-card">
+              <div class="inspector-card-title"><span>上游输入 (${Object.keys(pkg.inputs || {}).length})</span><span>depth=${pkg.depth}</span></div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px">${inputPills}</div>
+            </div>
+            <div class="inspector-card">
+              <div class="inspector-card-title"><span>下游消费与核查 (${downstreamPkgs.length})</span></div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px">${downPills}</div>
+            </div>
+            ${dispatchHtml}
+          `;
+        } else if (state.inspectorTab === "verify") {
+          const verifyPkg = pkg.role === "verify"
+            ? pkg
+            : KANGPING_FIXTURE.pkgs.find(p => p.role === "verify" && Object.values(p.inputs || {}).some(s => s.pkg === pkg.pkg_id));
+          const previewSource = verifyPkg || pkg;
+
+          const htmlSection = previewSource.preview_html
+            ? `<div class="inspector-card">
+                <div class="inspector-card-title">
+                  <span>HTML 核查表 (${escapeHtml(previewSource.title)})</span>
+                  <span class="tag">sandbox=""</span>
+                </div>
+                <iframe class="verify-frame" sandbox="" srcdoc="${escapeHtml(previewSource.preview_html)}"></iframe>
+              </div>`
+            : `<div class="inspector-card"><div style="color:var(--text-muted)">当前节点无内嵌 HTML 报表，可点击下游「核查」节点查看完整对比报告。</div></div>`;
+
+          const pngSection = previewSource.preview_chart_mode
+            ? `<div class="inspector-card">
+                <div class="inspector-card-title"><span>PNG 图表预览（点击放大）</span></div>
+                <img class="png-preview-img" data-action="open-lightbox" src="${getChartPngDataUrl(previewSource.preview_chart_mode)}" alt="Verify Chart" />
+              </div>`
+            : "";
+
+          const outListHtml = pkg.out_files.map(f => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:var(--bg-surface);border:1px solid var(--border-light)">
+              <div>
+                <span class="tag">${escapeHtml(f.kind.toUpperCase())}</span>
+                <span class="mono" style="margin-left:6px;font-size:12.5px">${escapeHtml(f.path)}</span>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:2px">${escapeHtml(f.note)}</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <span class="mono" style="font-size:12px;color:var(--text-muted)">${escapeHtml(f.size)}</span>
+                ${f.kind === "xlsx" || f.kind === "gpkg" ? `<button data-action="open-explorer" data-path="${escapeHtml(explorerPath + f.path)}">打开</button>` : ""}
+              </div>
+            </div>
+          `).join("");
+
+          bodyHtml = `${htmlSection}${pngSection}<div class="inspector-card"><div class="inspector-card-title"><span>out/ 产物列表</span><span>${pkg.out_files.length} 项</span></div>${outListHtml}</div>`;
+        } else {
+          const manifestObj = {
+            schema: "workdir-manifest/v5",
+            pkg_id: pkg.pkg_id,
+            slug: pkg.slug,
+            role: pkg.role,
+            depth: pkg.depth,
+            meta: { created_at: pkg.created_at, created_host: pkg.created_host, origin_case: pkg.case_id, revised_from: pkg.revised_from || undefined },
+            self_check: pkg.self_check
+          };
+          bodyHtml = `
+            <div class="inspector-card">
+              <div class="inspector-card-title"><span>spec.yaml（计算配方）</span><span class="tag">只读不可变</span></div>
+              <pre class="code-block">${escapeHtml(pkg.spec_yaml)}</pre>
+            </div>
+            <div class="inspector-card">
+              <div class="inspector-card-title"><span>manifest.json（封包快照与自检）</span></div>
+              <pre class="code-block">${escapeHtml(JSON.stringify(manifestObj, null, 2))}</pre>
+            </div>
+          `;
+        }
+
+        return `
+          <aside class="inspector-drawer open">
+            <div class="inspector-head">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="tag ${pkg.role}">${pkg.role.toUpperCase()}</span>
+                  <strong style="font-size:16px">${escapeHtml(pkg.title)}</strong>
+                </div>
+                <button class="ghost" data-action="close-inspector">✕</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="tag mono">${short8(pkg.pkg_id)}</span>
+                <span class="tag">depth ${pkg.depth} ≤ 4</span>
+                ${pkg.purity === "impure" ? `<span class="tag impure">impure (Excel COM)</span>` : ""}
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button data-action="open-explorer" data-path="${escapeHtml(explorerPath)}">📂 在 Explorer 打开</button>
+                <button data-action="open-readme" data-path="${escapeHtml(readmePath)}">📝 打开 README.md</button>
+                <button data-action="copy-retitle" data-pkg-id="${pkg.pkg_id}" data-title="${escapeHtml(pkg.title)}">✏️ 复制 retitle 命令</button>
+                <button data-action="copy-pkg" data-pkg-id="${pkg.pkg_id}">📋 复制 pkg_id</button>
+                ${diffTarget ? `<button data-action="copy-diff" data-a="${diffTarget}" data-b="${pkg.pkg_id}">⚖ 复制 Diff 命令</button>` : ""}
+              </div>
+            </div>
+            <div class="inspector-tabs">
+              <button class="inspector-tab ${state.inspectorTab === "overview" ? "active" : ""}" data-action="inspector-tab" data-tab="overview">概览与血缘</button>
+              <button class="inspector-tab ${state.inspectorTab === "verify" ? "active" : ""}" data-action="inspector-tab" data-tab="verify">核查与产物</button>
+              <button class="inspector-tab ${state.inspectorTab === "spec" ? "active" : ""}" data-action="inspector-tab" data-tab="spec">配方 spec.yaml</button>
+            </div>
+            <div class="inspector-body">${bodyHtml}</div>
+          </aside>
+        `;
+      }
+
+      function buildTimelineItem(item, mode) {
+        const isHighlighted = state.highlightedTimelineId === item.id;
+        const clsPulse = isHighlighted ? "pulse-highlight" : "";
+
+        if (item.kind === "milestone") {
+          const ms = KANGPING_FIXTURE.msMap[item.refId];
+          if (mode === "ribbon") {
+            return `<div class="ribbon-ms ${clsPulse}" data-tl-id="${item.id}" data-action="inspect-ms" data-ms-id="${ms.id}" title="点击查看外部背景记录">
+              <div style="font-weight:600;color:var(--text-secondary)">◇ ${ms.date.slice(5)} 背景记录</div>
+              <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(ms.title)}</div>
+            </div>`;
+          }
+          return `<div class="ms-note ${clsPulse}" data-tl-id="${item.id}" data-action="inspect-ms" data-ms-id="${ms.id}" title="点击右侧展开完整背景记录">
+            ◇ ${escapeHtml(ms.short_label)}
+          </div>`;
+        }
+
+        const del = KANGPING_FIXTURE.delMap[item.refId];
+        const isChecked = state.selectedDeliveries.includes(del.id);
+        const isCurrent = KANGPING_FIXTURE.currentSlots.some(s => s.pkg_id === del.build_pkg);
+        const hasVerify = (del.verify_pkgs || []).length > 0;
+        const pinChip = `<button class="pin-chip" data-action="pin-dispatch-bubble" data-del-id="${del.id}" title="悬停或点击钉住查看外发记录与文件定位">已发 ${del.dispatches.length} 次 ▾</button>`;
+        const summaryLine = `<span>${del.date.slice(5)}</span> · ${pinChip}${hasVerify ? " · 含核查" : ""}`;
+
+        if (mode === "ribbon") {
+          return `<div class="ribbon-del ${isChecked ? "selected" : ""} ${clsPulse}" data-tl-id="${item.id}" data-del-hover="${del.id}" data-dispatch-bubble="${del.id}" data-action="focus-del" data-del-id="${del.id}">
+            <div style="display:flex;align-items:center;gap:7px">
+              <input type="checkbox" data-action="toggle-del" data-del-id="${del.id}" ${isChecked ? "checked" : ""} />
+              <strong style="font-size:13px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(del.title)}</strong>
+              ${isCurrent ? `<span class="tag accent" style="padding:0 6px">基线</span>` : ""}
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);padding-left:22px">${summaryLine}</div>
+          </div>`;
+        }
+
+        return `<div class="del-item ${isChecked ? "selected" : ""} ${clsPulse}" data-tl-id="${item.id}" data-del-hover="${del.id}" data-dispatch-bubble="${del.id}" data-action="focus-del" data-del-id="${del.id}">
+          <input type="checkbox" data-action="toggle-del" data-del-id="${del.id}" ${isChecked ? "checked" : ""} title="勾选用于多方案叠加对比" />
+          <div class="del-item-body">
+            <div class="del-item-line1">
+              <span>${escapeHtml(del.title)}</span>
+              ${isCurrent ? `<span class="tag accent">当前基线</span>` : ""}
+            </div>
+            <div class="del-item-line2">${summaryLine}</div>
+          </div>
+        </div>`;
+      }
+
+      // -----------------------------------------------------------------------
+      // Layout Renderers (Variant A, Variant B, Variant C)
+      // -----------------------------------------------------------------------
+      function renderVariantA(graph) {
+        const slot = KANGPING_FIXTURE.currentSlots[0];
+        const slotPkg = KANGPING_FIXTURE.pkgMap[slot.pkg_id];
+        const listHtml = KANGPING_FIXTURE.timeline.map(it => buildTimelineItem(it, "rail")).join("");
+        return `
+          <div class="variant-a-body">
+            <aside class="rail-a ${state.railCollapsedA ? "collapsed" : ""}">
+              <div class="rail-a-head">
+                ${state.railCollapsedA ? "" : `<strong style="font-size:13.5px">交付时间线</strong>`}
+                <button class="ghost" data-action="toggle-rail-a" title="折叠/展开 ([ 键)">${state.railCollapsedA ? "»" : "«"}</button>
+              </div>
+              <div class="rail-collapsed-strip">时间线 · [ 展开</div>
+              <div class="rail-a-scroll rail-a-content">
+                <div class="slot-banner" data-action="focus-slot" data-pkg-id="${slot.pkg_id}">
+                  <div style="font-size:12px;font-weight:700;color:#1d4ed8">★ ${escapeHtml(slot.label)}</div>
+                  <div style="font-size:13.5px;font-weight:700">${escapeHtml(slotPkg.title)}</div>
+                  <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(slot.note)}</div>
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);margin:4px 0 0">点击条目聚焦，勾选框叠加多方案</div>
+                ${listHtml}
+              </div>
+            </aside>
+            ${buildStarMapHtml(graph)}
+          </div>
+        `;
+      }
+
+      function renderVariantB(graph) {
+        if (state.bSubView === "starmap") {
+          return `<div class="variant-b-starmap-wrap">${buildStarMapHtml(graph)}</div>`;
+        }
+        const slot = KANGPING_FIXTURE.currentSlots[0];
+        const slotPkg = KANGPING_FIXTURE.pkgMap[slot.pkg_id];
+        const listHtml = KANGPING_FIXTURE.timeline.map(it => buildTimelineItem(it, "landing")).join("");
+
+        return `
+          <div class="variant-b-landing">
+            <div class="landing-container">
+              ${state.bReturnPill ? `<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-radius:9px;background:var(--accent-soft);border:1px solid var(--accent-border)">
+                <span>已从血缘图跳回，保留所选对比项。</span>
+                <button class="primary" data-action="b-open-starmap">← 返回血缘图</button>
+              </div>` : ""}
+
+              <div class="slot-hero-banner">
+                <div>
+                  <div style="font-size:12px;font-weight:700;color:#1d4ed8">★ ${escapeHtml(slot.label)}（唯一主指针）</div>
+                  <div style="font-size:16px;font-weight:700;margin-top:2px">${escapeHtml(slotPkg.title)}</div>
+                  <div style="font-size:13px;color:var(--text-secondary);margin-top:2px">${escapeHtml(slot.note)}</div>
+                </div>
+                <div style="display:flex;gap:8px">
+                  <button class="soft-accent" data-action="focus-slot" data-pkg-id="${slot.pkg_id}">查看血缘 →</button>
+                  <button data-action="open-explorer" data-path="kangping\\registry\\current\\${slot.slot}\\out\\">📂 Explorer</button>
+                </div>
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px">
+                <strong style="font-size:14px">交付时间线与项目背景记录</strong>
+                <button class="soft-accent" data-action="b-compare-1130">一键对比 11-30 三方案 →</button>
+              </div>
+
+              ${listHtml}
+
+              <div class="sticky-launch-bar">
+                <div style="font-size:13px">
+                  已选 <strong>${state.selectedDeliveries.length}</strong> 项交付
+                  <span style="color:var(--text-muted);margin-left:8px">${state.selectedDeliveries.map(id => KANGPING_FIXTURE.delMap[id].title).join(" + ") || "请勾选至少 1 项"}</span>
+                </div>
+                <button class="primary" data-action="b-open-starmap" ${state.selectedDeliveries.length === 0 ? "disabled" : ""}>
+                  打开 Star-Map 血缘图 (${state.selectedDeliveries.length}) →
+                </button>
+              </div>
+            </div>
+            ${buildInspectorDrawer(graph)}
+          </div>
+        `;
+      }
+
+      function renderVariantC(graph) {
+        const slot = KANGPING_FIXTURE.currentSlots[0];
+        const itemsHtml = KANGPING_FIXTURE.timeline.slice().reverse().map(it => buildTimelineItem(it, "ribbon")).join("");
+        return `
+          <div class="variant-c-body">
+            <section class="ribbon-c ${state.ribbonCollapsedC ? "collapsed" : ""}">
+              <div class="ribbon-c-head">
+                <div style="display:flex;align-items:center;gap:10px">
+                  <strong style="font-size:13px">时间轴（旧 → 新）</strong>
+                  <span style="font-size:12px;color:var(--text-muted)">点击切换 · 勾选框叠加对比</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <button class="soft-accent" data-action="focus-slot" data-pkg-id="${slot.pkg_id}">★ 当前基线</button>
+                  <button class="ghost" data-action="toggle-ribbon-c">${state.ribbonCollapsedC ? "▼ 展开时间轴" : "▲ 收起时间轴"}</button>
+                </div>
+              </div>
+              <div class="ribbon-c-track">${itemsHtml}</div>
+            </section>
+            ${buildStarMapHtml(graph)}
+          </div>
+        `;
+      }
+
+      function render() {
+        const graph = deriveStarMapGraph(
+          KANGPING_FIXTURE,
+          state.selectedDeliveries,
+          state.expandedTrials,
+          state.showAllTrials
+        );
+
+        let bodyHtml = "";
+        if (state.variant === "A") bodyHtml = renderVariantA(graph);
+        else if (state.variant === "B") bodyHtml = renderVariantB(graph);
+        else bodyHtml = renderVariantC(graph);
+
+        document.getElementById("app-root").innerHTML = `
+          <header class="topbar">
+            <div class="topbar-left">
+              <span class="project-name">kangping</span>
+              <span class="tag">只读视图</span>
+            </div>
+            <div class="topbar-right">
+              <button class="ghost" data-action="toggle-info">? 图例与说明</button>
+              ${state.infoOpen ? `<div class="info-popover">
+                <strong>图例说明</strong>
+                <div>□ <b>原始输入 (Source)</b> · ○ <b>计算包 (Build)</b> · ◇ <b>核查报告 (Verify)</b></div>
+                <div>虚线外环 = 多方案<b>共享祖先</b>；悬停交付项可高亮单条链路。</div>
+                <div style="color:var(--text-muted)">本视图严格只读，已自动忽略 ${KANGPING_FIXTURE.ignoredLegacyDirs} 个历史冻结目录。</div>
+              </div>` : ""}
+            </div>
+          </header>
+
+          ${bodyHtml}
+
+          <div class="proto-switcher" role="navigation" aria-label="Prototype Switcher">
+            <span class="proto-tag">PROTOTYPE</span>
+            <button data-action="prev-variant" title="上一方案 (←)">←</button>
+            <span>${state.variant} · ${VARIANT_META[state.variant].label}</span>
+            <button data-action="next-variant" title="下一方案 (→)">→</button>
+          </div>
+
+          ${state.toastMsg ? `<div class="toast">${escapeHtml(state.toastMsg)}</div>` : ""}
+          ${state.lightboxSrc ? `<div class="lightbox" data-action="close-lightbox"><img src="${state.lightboxSrc}" alt="Verify Chart" /></div>` : ""}
+        `;
+
+        wireStarMapInteractions();
+      }
+
+      function wireStarMapInteractions() {
+        const svg = document.getElementById("starmap-svg");
+        if (!svg) return;
+        let dragging = false;
+        let startX = 0;
+        let startY = 0;
+        let origX = 0;
+        let origY = 0;
+
+        svg.onmousedown = (e) => {
+          if (e.target.closest(".svg-pill") || e.target.closest(".star-node")) return;
+          dragging = true;
+          startX = e.clientX;
+          startY = e.clientY;
+          origX = state.cam.x;
+          origY = state.cam.y;
+        };
+        window.onmousemove = (e) => {
+          if (!dragging) return;
+          state.cam.x = origX + (e.clientX - startX);
+          state.cam.y = origY + (e.clientY - startY);
+          updateSvgTransform();
+        };
+        window.onmouseup = () => { dragging = false; };
+
+        svg.onwheel = (e) => {
+          e.preventDefault();
+          const rect = svg.getBoundingClientRect();
+          const mx = e.clientX - rect.left;
+          const my = e.clientY - rect.top;
+          const factor = e.deltaY < 0 ? 1.12 : 0.89;
+          const nextS = Math.max(0.42, Math.min(2.2, Number((state.cam.s * factor).toFixed(2))));
+          const ratio = nextS / state.cam.s;
+          state.cam.x = Math.round(mx - (mx - state.cam.x) * ratio);
+          state.cam.y = Math.round(my - (my - state.cam.y) * ratio);
+          state.cam.s = nextS;
+          updateSvgTransform();
+          if ((nextS < 0.48) !== (nextS / ratio < 0.48)) render();
+        };
+      }
+
+      let bubbleHideTimer = null;
+
+      function showDispatchBubble(delId, anchorEl, pinned = false) {
+        clearTimeout(bubbleHideTimer);
+        const bubble = document.getElementById("dispatch-bubble");
+        const del = KANGPING_FIXTURE.delMap[delId];
+        if (!bubble || !del || !anchorEl) return;
+
+        const deliverableDir = `kangping\\deliveries\\${del.id}\\deliverable\\`;
+        const rowsHtml = del.dispatches.map(r => {
+          const chLabel = r.channel === "wechat" ? "微信" : r.channel === "email" ? "邮件" : r.channel;
+          const fileName = (r.bundle_file || "").split("/").pop();
+          const fullBundlePath = `kangping\\deliveries\\${del.id}\\${(r.bundle_file || "").replace(/\//g, "\\")}`;
+          const fileBlock = !fileName
+            ? ""
+            : r.pruned
+            ? `<div class="dispatch-pruned">
+                 <span class="mono" style="text-decoration:line-through">${escapeHtml(fileName)} (已清理 pruned)</span>
+                 <button class="pin-chip" data-action="open-explorer" data-path="${escapeHtml(deliverableDir)}">📂 改开 deliverable/</button>
+               </div>`
+            : `<button class="dispatch-file-btn" data-action="select-explorer-file" data-path="${escapeHtml(fullBundlePath)}" title="点击调用 Explorer 定位选中此文件">
+                 <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📦 ${escapeHtml(fileName)}${r.included_verify ? " (+核查)" : ""}</span>
+                 <span style="flex-shrink:0;color:var(--accent);font-family:var(--font-sans);font-weight:600">定位 ↗</span>
+               </button>`;
+
+          return `<div class="dispatch-bubble-row">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <strong>${escapeHtml(r.recipient)}</strong>
+              <span class="tag" style="padding:1px 6px;font-size:11px">${escapeHtml(chLabel)} · ${escapeHtml(r.sent_at.slice(5, 16).replace("T", " "))}</span>
+            </div>
+            ${r.note ? `<div style="color:var(--text-secondary);font-size:12px">${escapeHtml(r.note)}</div>` : ""}
+            ${fileBlock}
+          </div>`;
+        }).join("");
+
+        bubble.innerHTML = `
+          <div class="dispatch-bubble-head">
+            <strong style="font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(del.title)}</strong>
+            <button class="pin-chip" data-action="open-explorer" data-path="${escapeHtml(deliverableDir)}">📂 deliverable/</button>
+            ${pinned ? `<button class="ghost" style="padding:2px 6px" data-action="close-dispatch-bubble" title="关闭">✕</button>` : ""}
+          </div>
+          ${rowsHtml}
+        `;
+        bubble.style.display = "flex";
+
+        const rect = anchorEl.getBoundingClientRect();
+        const bw = 364;
+        const bh = bubble.offsetHeight || 180;
+        let left = rect.right + 6;
+        let top = rect.top;
+
+        if (state.variant === "C" || (rect.top < 220 && rect.width < 260)) {
+          top = rect.bottom + 6;
+          left = Math.max(12, Math.min(rect.left, window.innerWidth - bw - 12));
+        } else {
+          if (left + bw > window.innerWidth - 12) {
+            left = Math.max(12, rect.left - bw - 6);
+          }
+          top = Math.max(54, Math.min(rect.top, window.innerHeight - bh - 62));
+        }
+        bubble.style.left = `${Math.round(left)}px`;
+        bubble.style.top = `${Math.round(top)}px`;
+      }
+
+      function hideDispatchBubble(force = false) {
+        if (!force && state.pinnedBubbleDelId) return;
+        if (force) state.pinnedBubbleDelId = null;
+        const bubble = document.getElementById("dispatch-bubble");
+        if (bubble) bubble.style.display = "none";
+      }
+
+      function scheduleHideDispatchBubble() {
+        if (state.pinnedBubbleDelId) return;
+        clearTimeout(bubbleHideTimer);
+        bubbleHideTimer = setTimeout(() => hideDispatchBubble(false), 220);
+      }
+
+      // Hover path highlight + interactive clickable dispatch popover
+      document.addEventListener("mouseover", (e) => {
+        const el = e.target.closest("[data-del-hover]");
+        const delId = el ? el.getAttribute("data-del-hover") : "";
+        applyHoverDeliveryHighlight(delId || null);
+
+        if (e.target.closest("#dispatch-bubble")) {
+          clearTimeout(bubbleHideTimer);
+          return;
+        }
+        const bubbleTarget = e.target.closest("[data-dispatch-bubble]");
+        if (bubbleTarget) {
+          if (!state.pinnedBubbleDelId) {
+            showDispatchBubble(bubbleTarget.getAttribute("data-dispatch-bubble"), bubbleTarget, false);
+          }
+        } else {
+          scheduleHideDispatchBubble();
+        }
+      });
+
+      document.addEventListener("scroll", () => hideDispatchBubble(true), true);
+
+      document.addEventListener("click", (e) => {
+        const actEl = e.target.closest("[data-action]");
+        if (actEl) {
+          const action = actEl.getAttribute("data-action");
+          if (action === "toggle-del") return;
+          e.stopPropagation();
+          if (action === "prev-variant") return cycleVariant(-1);
+          if (action === "next-variant") return cycleVariant(1);
+          if (action === "toggle-info") { state.infoOpen = !state.infoOpen; return render(); }
+          if (action === "toggle-rail-a") { state.railCollapsedA = !state.railCollapsedA; return render(); }
+          if (action === "toggle-ribbon-c") { state.ribbonCollapsedC = !state.ribbonCollapsedC; return render(); }
+          if (action === "focus-del") return focusSingleDelivery(actEl.getAttribute("data-del-id"), true);
+          if (action === "overlay-1130") return selectOverlay1130(false);
+          if (action === "b-compare-1130") return selectOverlay1130(true);
+          if (action === "b-open-starmap") { state.bSubView = "starmap"; state.bReturnPill = false; render(); return fitStarMapSoon(); }
+          if (action === "b-back-timeline") { state.bSubView = "landing"; state.bPickerOpen = false; return render(); }
+          if (action === "b-toggle-picker") { state.bPickerOpen = !state.bPickerOpen; return render(); }
+          if (action === "toggle-all-trials") { state.showAllTrials = !state.showAllTrials; render(); return fitStarMapSoon(); }
+          if (action === "toggle-trial") {
+            const pid = actEl.getAttribute("data-pkg-id");
+            if (state.expandedTrials.has(pid)) state.expandedTrials.delete(pid);
+            else state.expandedTrials.add(pid);
+            render();
+            return fitStarMapSoon();
+          }
+          if (action === "jump-tl") return jumpToTimeline(actEl.getAttribute("data-tl-id"));
+          if (action === "inspect-ms") {
+            state.selectedNodeId = null;
+            state.selectedMilestoneId = actEl.getAttribute("data-ms-id");
+            return render();
+          }
+          if (action === "focus-slot") {
+            const pid = actEl.getAttribute("data-pkg-id");
+            const del = KANGPING_FIXTURE.deliveries.find(d => d.build_pkg === pid);
+            if (del && !state.selectedDeliveries.includes(del.id)) state.selectedDeliveries.push(del.id);
+            state.selectedMilestoneId = null;
+            state.selectedNodeId = pid;
+            state.inspectorTab = "overview";
+            if (state.variant === "B") state.bSubView = "starmap";
+            render();
+            return fitStarMapSoon();
+          }
+          if (action === "select-node") {
+            state.selectedMilestoneId = null;
+            state.selectedNodeId = actEl.getAttribute("data-pkg-id");
+            state.inspectorTab = "overview";
+            return render();
+          }
+          if (action === "close-inspector") {
+            state.selectedNodeId = null;
+            state.selectedMilestoneId = null;
+            return render();
+          }
+          if (action === "inspector-tab") { state.inspectorTab = actEl.getAttribute("data-tab"); return render(); }
+          if (action === "pin-dispatch-bubble") {
+            const did = actEl.getAttribute("data-del-id");
+            const card = actEl.closest("[data-dispatch-bubble]") || actEl;
+            if (state.pinnedBubbleDelId === did) {
+              hideDispatchBubble(true);
+            } else {
+              state.pinnedBubbleDelId = did;
+              showDispatchBubble(did, card, true);
+            }
+            return;
+          }
+          if (action === "close-dispatch-bubble") return hideDispatchBubble(true);
+          if (action === "select-explorer-file") return showToast(`OS Handoff → explorer /select,${actEl.getAttribute("data-path")}`);
+          if (action === "open-readme") return showToast(`OS Handoff → 默认编辑器打开 ${actEl.getAttribute("data-path")} (改 H1 标题不改变 pkg_id)`);
+          if (action === "copy-retitle") {
+            const cmd = `workdir retitle ${short8(actEl.getAttribute("data-pkg-id"))} "${actEl.getAttribute("data-title")}"`;
+            return copyText(cmd, "retitle 命令");
+          }
+          if (action === "open-explorer") return showToast(`Explorer 打开只读路径: ${actEl.getAttribute("data-path")}`);
+          if (action === "copy-pkg") return copyText(actEl.getAttribute("data-pkg-id"), "pkg_id");
+          if (action === "copy-diff") {
+            return copyText(`workdir diff ${short8(actEl.getAttribute("data-a"))} ${short8(actEl.getAttribute("data-b"))}`, "Diff 命令");
+          }
+          if (action === "zoom-in") { state.cam.s = Math.min(2.2, Number((state.cam.s * 1.15).toFixed(2))); return updateSvgTransform(); }
+          if (action === "zoom-out") { state.cam.s = Math.max(0.42, Number((state.cam.s * 0.85).toFixed(2))); return updateSvgTransform(); }
+          if (action === "zoom-fit") return fitStarMap();
+          if (action === "open-lightbox") { state.lightboxSrc = actEl.getAttribute("src"); return render(); }
+          if (action === "close-lightbox") { state.lightboxSrc = null; return render(); }
+          return;
+        }
+
+        const star = e.target.closest(".star-node");
+        if (star) {
+          state.selectedMilestoneId = null;
+          state.selectedNodeId = star.getAttribute("data-pkg-id");
+          return render();
+        }
+        if (!e.target.closest("#dispatch-bubble") && !e.target.closest("[data-dispatch-bubble]")) {
+          hideDispatchBubble(true);
+        }
+        if (state.infoOpen) { state.infoOpen = false; render(); }
+      });
+
+      document.addEventListener("change", (e) => {
+        const el = e.target.closest('[data-action="toggle-del"]');
+        if (el) toggleDelivery(el.getAttribute("data-del-id"));
+      });
+
+      document.addEventListener("keydown", (e) => {
+        const tag = (e.target && e.target.tagName) || "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || (e.target && e.target.isContentEditable)) return;
+        if (e.key === "ArrowLeft") { e.preventDefault(); cycleVariant(-1); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); cycleVariant(1); }
+        else if (e.key === "[" && state.variant === "A") { state.railCollapsedA = !state.railCollapsedA; render(); }
+        else if (e.key === "Escape") {
+          if (state.pinnedBubbleDelId) { hideDispatchBubble(true); }
+          else if (state.lightboxSrc) { state.lightboxSrc = null; render(); }
+          else if (state.selectedNodeId || state.selectedMilestoneId) { state.selectedNodeId = null; state.selectedMilestoneId = null; render(); }
+          else if (state.infoOpen) { state.infoOpen = false; render(); }
+        }
+      });
+
+      render();
+      fitStarMapSoon();
+    }
+  </script>
+</body>
+</html>
