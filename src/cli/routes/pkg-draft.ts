@@ -32,6 +32,10 @@ interface DraftRefFlags extends GlobalFlags {
   readonly case?: string | undefined;
 }
 
+interface DraftRunFlags extends DraftRefFlags {
+  readonly check: boolean;
+}
+
 export function buildPkgDraftRoutes(deps: PkgDraftRouteDeps): RouteMap<WpkgContext> {
   const draftNewCommand = buildCommand<DraftNewFlags, [slug: string], WpkgContext>({
     docs: {
@@ -177,7 +181,7 @@ export function buildPkgDraftRoutes(deps: PkgDraftRouteDeps): RouteMap<WpkgConte
     },
   });
 
-  const draftRunCommand = buildCommand<DraftRefFlags, [draftRef: string], WpkgContext>({
+  const draftRunCommand = buildCommand<DraftRunFlags, [draftRef: string], WpkgContext>({
     docs: {
       brief: "Execute a Draft recipe cleanly into out/ (Hosted or Scripted mode)",
     },
@@ -190,6 +194,11 @@ export function buildPkgDraftRoutes(deps: PkgDraftRouteDeps): RouteMap<WpkgConte
           brief: "Target Case directory (defaults to searching upward from cwd)",
           optional: true,
         },
+        check: {
+          kind: "boolean",
+          brief: "Run optional check.py self-verification after compute",
+          default: false,
+        },
       },
       positional: {
         kind: "tuple",
@@ -201,18 +210,20 @@ export function buildPkgDraftRoutes(deps: PkgDraftRouteDeps): RouteMap<WpkgConte
         ],
       },
     },
-    async func(this: WpkgContext, flags: DraftRefFlags, draftRef: string) {
+    async func(this: WpkgContext, flags: DraftRunFlags, draftRef: string) {
       await deps.runCommand(this, "pkg draft run", () => {
         const result = runDraftRecipe({
           draftRef,
           cwd: this.cwd,
           env: this.env,
+          check: flags.check,
           ...(this.configPath !== undefined ? { configPath: this.configPath } : {}),
           ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
         });
+        const checkNote = result.selfCheck !== undefined ? " [check.py passed]" : "";
         return {
           data: result,
-          humanText: `Ran Draft ${result.draftId} (${result.mode}) -> ${result.outputs.length} output file(s) at ${result.outDir}`,
+          humanText: `Ran Draft ${result.draftId} (${result.mode}) -> ${result.outputs.length} output file(s) at ${result.outDir}${checkNote}`,
         };
       });
     },
