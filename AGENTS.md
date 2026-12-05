@@ -21,3 +21,7 @@ Single-context: `CONTEXT.md` at the repo root + `docs/adr/`. See `docs/agents/do
 - **Commits reference tickets** — message includes the ticket numbers (e.g. `tickets 05-07`). Applies once this folder is under git.
 - **Hard-won decisions** (hard-to-reverse, cross-session) → ADR in `docs/adr/`; routine bugfixes stay in tickets only.
 - **New domain terms get resolved** → update `CONTEXT.md` glossary.
+
+## Format Governance (Permanent Freeze Invariant)
+
+Every major `workdir-workflow` format version permanently freezes all prior-version directories read-only. Agents MUST NEVER design, propose, or implement `migrate`, `convert`, or backward-compatible writes to frozen v1–v4 `workdir-dag.yaml` trees (see `ADR-0009`).
