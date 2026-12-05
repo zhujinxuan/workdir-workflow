@@ -5,13 +5,17 @@
 
 **Blocked by:** 02 — Canonical `Package Identity`, copy-only `Source` `ingest`, and local `Source Blob Cache`
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Spec:** [spec.md](../../workdir-pkg-v5/spec.md)
 **Glossary:** [glossary.md](../../workdir-pkg-v5/glossary.md)
 
-- [ ] Define `zod` `.strict()` schemas for `.draft.json`, `V5_CONTEXT` (`work/.v5-context.json`), and runtime descriptors (`uv`, `repo`, `system` resolved by logical `repo_id`).
-- [ ] Implement `wpkg pkg draft new`, `draft list`, and `draft discard` using concurrent-safe `drafts/<slug>-<draft6>/` directories, bare `<slug>` resolution when unambiguous (requiring `<slug>-<draft6>` on collision), and ignored `work/` scratch space.
-- [ ] Implement thin CLI Runner execution (`wpkg pkg draft run` and `seal` execution fallback) supporting `Hosted Mode` ordered explicit `argv` placeholders (`{inputs.<slot>}`, `{config}`, `{out}`, `{params.<key>}`) and `Scripted Mode` (`entrypoint` + `V5_CONTEXT` + `scripts/` tree hash ignoring `__pycache__/`, `*.pyc`, `.venv/`).
-- [ ] Enforce pre-flight checks before canonical runs and `seal`: `impl.env_required` variable presence/non-emptiness (never writing secret values or hashes to `spec.yaml`/`manifest.json`), git-clean requirement on `uv`/`repo` checkouts at `seal` (no `--allow-dirty`), closed package-root stray-file fail-fast guard, non-empty `out/` invariant, and strict terminal-leaf `Verify` rule (no `Build` or `Verify` may consume a `Verify` in `inputs`).
-- [ ] Implement 4-step atomic `wpkg pkg seal`: pre-flight → clean run → staging assembly (`store/.staging-<slug>-<pid>/`) + atomic rename to `store/<slug>-<short8>/` (no OS NTFS ACL locks) → immediate Draft deletion.
-- [ ] Verify full `Draft → draft run → seal` flows across `Hosted` and `Scripted` modes, dirty-repo refusal, stray-file refusal, terminal-leaf `Verify` refusal, and missing `env_required` failure via CLI subprocess tests.
+- [x] Define `zod` `.strict()` schemas for `.draft.json`, `V5_CONTEXT` (`work/.v5-context.json`), and runtime descriptors (`uv`, `repo`, `system` resolved by logical `repo_id`).
+- [x] Implement `wpkg pkg draft new`, `draft list`, and `draft discard` using concurrent-safe `drafts/<slug>-<draft6>/` directories, bare `<slug>` resolution when unambiguous (requiring `<slug>-<draft6>` on collision), and ignored `work/` scratch space.
+- [x] Implement thin CLI Runner execution (`wpkg pkg draft run` and `seal` execution fallback) supporting `Hosted Mode` ordered explicit `argv` placeholders (`{inputs.<slot>}`, `{config}`, `{out}`, `{params.<key>}`) and `Scripted Mode` (`entrypoint` + `V5_CONTEXT` + `scripts/` tree hash ignoring `__pycache__/`, `*.pyc`, `.venv/`).
+- [x] Enforce pre-flight checks before canonical runs and `seal`: `impl.env_required` variable presence/non-emptiness (never writing secret values or hashes to `spec.yaml`/`manifest.json`), git-clean requirement on `uv`/`repo` checkouts at `seal` (no `--allow-dirty`), closed package-root stray-file fail-fast guard, non-empty `out/` invariant, and strict terminal-leaf `Verify` rule (no `Build` or `Verify` may consume a `Verify` in `inputs`).
+- [x] Implement 4-step atomic `wpkg pkg seal`: pre-flight → clean run → staging assembly (`store/.staging-<slug>-<pid>/`) + atomic rename to `store/<slug>-<short8>/` (no OS NTFS ACL locks) → immediate Draft deletion.
+- [x] Verify full `Draft → draft run → seal` flows across `Hosted` and `Scripted` modes, dirty-repo refusal, stray-file refusal, terminal-leaf `Verify` refusal, and missing `env_required` failure via CLI subprocess tests.
+
+## Comments
+
+Resolved on `feat/workdir-pkg-v5` (commit `ac07a6b`, merged). `bunx tsc --noEmit` exit 0; `bun test` 18 pass, 0 fail.

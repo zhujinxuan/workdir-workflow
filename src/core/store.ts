@@ -144,7 +144,7 @@ function collectSourceFiles(fromAbs: string): SourceFileItem[] {
   return collected;
 }
 
-function removeTreeForce(targetDir: string): void {
+export function removeTreeForce(targetDir: string): void {
   if (!fs.existsSync(targetDir)) {
     return;
   }
