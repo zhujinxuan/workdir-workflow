@@ -1,12 +1,18 @@
 import path from "node:path";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { assertNotFrozenLegacy } from "../core/freeze.ts";
 import {
   StarMapQuerySchema, StarMapSchema, TimelineSchema, ViewerErrorSchema,
+  ViewerArtifactQuerySchema, ViewerArtifactSchema, ViewerGeoPackageQuerySchema, ViewerTiandituStatusSchema,
   ViewerHandoffRequestSchema, ViewerHandoffSchema,
 } from "../schemas/viewer.ts";
 import { projectRelativePath, resolveViewerPath, ViewerPathError } from "./paths.ts";
 import { readProjectTimeline, readStarMap } from "./project-data.ts";
+import { ArtifactUnavailable, resolveArtifact } from "./artifact-path.ts";
+import { describeArtifact, serveArtifact } from "./artifact-response.ts";
+import { PreviewWorkerError, runPreviewWorker } from "./preview-worker.ts";
+import { createTianditu, TiandituTileQuerySchema, type FetchTianditu } from "./tianditu.ts";
 
 export type ViewerLaunch =
   | { readonly kind: "open-explorer"; readonly path: string; readonly select: boolean }
@@ -16,6 +22,8 @@ export interface ViewerOptions {
   readonly projectDir: string;
   readonly port?: number;
   readonly launcher?: (launch: ViewerLaunch) => void | Promise<void>;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchTianditu?: FetchTianditu;
 }
 
 // Default-app launch is an allowlist, not a filter a new executable association can bypass.
@@ -107,10 +115,49 @@ async function handleHandoff(
   return Response.json(ViewerHandoffSchema.parse({ launched: true }), { headers: JSON_HEADERS });
 }
 
-export function startViewer({ projectDir, port = 0, launcher = launchWithOs }: ViewerOptions): Bun.Server<undefined> {
+function uniqueQuery(params: URLSearchParams): Record<string, string> | undefined {
+  const query = Object.fromEntries(params);
+  return Object.keys(query).length === params.size ? query : undefined;
+}
+
+async function handleArtifact(request: Request, url: URL, root: string, env: NodeJS.ProcessEnv): Promise<Response> {
+  const raw = url.pathname === "/api/artifact/raw";
+  const gpkg = url.pathname === "/api/artifact/gpkg";
+  const parquet = url.pathname === "/api/artifact/parquet";
+  if (request.method !== "GET" && !(raw && request.method === "HEAD")) {
+    return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET to read an artifact", raw ? "GET, HEAD" : "GET");
+  }
+  const query = (gpkg ? ViewerGeoPackageQuerySchema : ViewerArtifactQuerySchema).safeParse(uniqueQuery(url.searchParams));
+  if (!query.success) return errorResponse(400, "INVALID_QUERY", "Supply one confined project-relative artifact path");
+
+  const relative = query.data.path;
+  const { absolute, size, sha256 } = await resolveArtifact(root, relative, env, request.signal);
+  const artifact = describeArtifact(relative, size, sha256);
+  if (raw) return serveArtifact(request, absolute, ViewerArtifactSchema.parse(artifact));
+  if (!gpkg && !parquet) {
+    if (artifact.tier === 3 && artifact.sha256 === undefined) {
+      const hash = createHash("sha256");
+      for await (const chunk of fs.createReadStream(absolute, { signal: request.signal })) hash.update(chunk);
+      artifact.sha256 = `sha256:${hash.digest("hex")}`;
+    }
+    return Response.json(ViewerArtifactSchema.parse(artifact), { headers: JSON_HEADERS });
+  }
+  if (artifact.format !== (gpkg ? "gpkg" : "parquet")) {
+    return errorResponse(415, "FORMAT_NOT_SUPPORTED", gpkg ? "Expected a GeoPackage" : "Expected a Parquet artifact");
+  }
+  const worker = gpkg ? new URL("./geopackage-worker.ts", import.meta.url) : new URL("./parquet-worker.ts", import.meta.url);
+  const layer = url.searchParams.get("layer");
+  const json = await runPreviewWorker(worker, layer === null ? { absolute } : { absolute, layer }, request.signal);
+  return new Response(json, { headers: { ...JSON_HEADERS, "Content-Type": "application/json; charset=utf-8" } });
+}
+
+export function startViewer({
+  projectDir, port = 0, launcher = launchWithOs, env = process.env, fetchTianditu = fetch,
+}: ViewerOptions): Bun.Server<undefined> {
   const root = fs.realpathSync(projectDir);
   if (!fs.statSync(root).isDirectory()) throw new Error("The Viewer requires a Project directory");
   assertNotFrozenLegacy([root], projectDir);
+  const tianditu = createTianditu(env.TIANDITU_API_KEY, fetchTianditu);
   return Bun.serve({
     hostname: "127.0.0.1",
     port,
@@ -126,6 +173,30 @@ export function startViewer({ projectDir, port = 0, launcher = launchWithOs }: V
             return await handleHandoff(request, server.url.origin, root, "open-explorer", launcher);
           case "/api/open-file":
             return await handleHandoff(request, server.url.origin, root, "open-file", launcher);
+          case "/api/artifact":
+          case "/api/artifact/raw":
+          case "/api/artifact/parquet":
+          case "/api/artifact/gpkg":
+            return await handleArtifact(request, url, root, env);
+          case "/api/tianditu":
+          case "/api/tianditu/tile": {
+            if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the basemap", "GET");
+            const origin = request.headers.get("Origin");
+            const fetchSite = request.headers.get("Sec-Fetch-Site");
+            if ((origin !== null && origin !== server.url.origin) ||
+                (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none")) {
+              return errorResponse(403, "ORIGIN_FORBIDDEN", "Basemap requests require the active Viewer origin");
+            }
+            if (url.pathname === "/api/tianditu") {
+              if (url.search !== "") return errorResponse(400, "INVALID_QUERY", "The basemap status accepts no query parameters");
+              const status = await tianditu.status(server.url.href, request.signal);
+              return Response.json(ViewerTiandituStatusSchema.parse(status), { headers: JSON_HEADERS });
+            }
+            const query = TiandituTileQuerySchema.safeParse(uniqueQuery(url.searchParams));
+            if (!query.success) return errorResponse(400, "INVALID_QUERY", "Supply a basemap layer and valid x/y/z tile coordinates");
+            const tile = await tianditu.tile(query.data, server.url.href, request.signal);
+            return tile ?? errorResponse(503, "TIANDITU_UNAVAILABLE", "Basemap tiles are unavailable; vector data is unaffected");
+          }
           case "/api/timeline": {
             if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Timeline", "GET");
             if (url.search !== "") return errorResponse(400, "INVALID_QUERY", "The Timeline accepts no query parameters");
@@ -148,6 +219,12 @@ export function startViewer({ projectDir, port = 0, launcher = launchWithOs }: V
         }
       } catch (error) {
         if (error instanceof ViewerPathError) return errorResponse(error.status, "INVALID_TARGET", error.message);
+        if (error instanceof ArtifactUnavailable) {
+          return errorResponse(error.code === "SOURCE_OFFLINE" ? 503 : 422, error.code, error.message);
+        }
+        if (error instanceof PreviewWorkerError) {
+          return errorResponse(error.code === "PREVIEW_TIMEOUT" ? 504 : 422, error.code, error.message);
+        }
         return errorResponse(500, "VIEWER_READ_FAILED", "Unable to read Project data for the Viewer");
       }
     },

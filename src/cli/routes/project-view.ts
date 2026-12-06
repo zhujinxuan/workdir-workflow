@@ -25,9 +25,9 @@ export function buildProjectViewCommand(runCommand: ProjectRouteDeps["runCommand
       process.once("SIGTERM", stop);
       try {
         await runCommand(this, "project view", () => {
-          const { config } = loadWpkgConfig(this.configPath, this.env);
+          const { config, configPath } = loadWpkgConfig(this.configPath, this.env);
           const projectDir = resolveProjectDir(project, this.cwd, config);
-          server = startViewer({ projectDir });
+          server = startViewer({ projectDir, env: { ...this.env, WPKG_CONFIG: configPath } });
           const url = server.url.href;
           return { data: ViewerSessionSchema.parse({ url }), humanText: `Viewer listening at ${url}` };
         });
