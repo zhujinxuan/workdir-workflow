@@ -1,0 +1,23 @@
+---
+description: Author, run, and seal a Build or Verify Draft
+---
+
+# Run a Draft
+
+1. In the intended Case, run `wpkg pkg draft list` to identify an active Draft or create one:
+
+   ```bash
+   wpkg pkg draft new "$slug" --role build --mode hosted
+   ```
+
+   Use `--role verify` for terminal review evidence and `--mode scripted` for custom code. If outside the Case, pass `--case "$case_dir"` to each command. Use the returned Draft ID when a bare slug could be ambiguous.
+2. Fill in the [Recipe](../references/recipe.md). Read declared Input Slots, write scratch in `work/`, and produce expanded deliverable files in `out/`. Put intent, assumptions, and interpretation in Draft `README.md`.
+3. Run and inspect the actual artifacts. If the Draft has a mechanical `check.py`, use `--check` to run it now; Seal runs it when present regardless.
+
+   ```bash
+   wpkg pkg draft run "$draft_id" --check
+   wpkg pkg seal "$draft_id"
+   ```
+
+   Seal may reuse a valid Run Witness or run the Recipe cleanly. Edit a failed or incomplete Draft and retry; do not treat failed checks or missing files as review evidence. Use `wpkg pkg draft discard "$draft_id"` only for work explicitly being abandoned.
+4. Report the sealed Package ID, output paths, and actual check or review outcomes. It is not a Delivery unless one was explicitly created.

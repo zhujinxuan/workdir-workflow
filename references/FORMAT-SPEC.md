@@ -1,5 +1,7 @@
 # Format Specification — workdir-dag.yaml v4 (axis workflow)
 
+> **Frozen v1–v4 format record.** The rules below describe the historical writer, not current instructions. [ADR-0009](../docs/adr/0009-permanent-freeze-no-migrate.md) permanently freezes all these trees. For v5 use [the skill](../SKILL.md) and [Recipe authoring](recipe.md).
+
 Canonical formats. `workdir-dag.yaml` is machine-managed: agents mutate it ONLY through the `workdir` CLI. `README.md` is hand-edited. (`tasks.yaml` is a legacy format no longer parsed or written — see `@references/stale-formats.md`.)
 
 **v4-only runtime (ADR-0008).** Steady-state commands operate only on format-v4 roots; a legacy (v1/v2/v3) root refuses with exit 2 and the instruction `workdir convert --workdir <dir>`. Conversely, the retained old writers (`new-step`, `step-status`, `supersede`, `io`, `adopt`) read and write only v2/v3, refuse a v4 root with an upgrade instruction, and never emit v3 against a v4 root. There is no dual-read and no conversion-on-read. Format v3 (below) is converter input — no longer written by any maintained tool.

@@ -1,5 +1,7 @@
 # Step Lint Checklist
 
+> **Historical v1–v4 checklist.** Not a live workflow; preserve existing trees as-is. For v5 see [production inspection](../commands/workdir-inspect.md).
+
 Use this checklist when linting a step. Each command references this file.
 
 ## Structure Checks

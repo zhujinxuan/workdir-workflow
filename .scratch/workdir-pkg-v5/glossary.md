@@ -1,6 +1,6 @@
 # Workdir package workflow v5 — effort glossary
 
-> **Status:** Effort-level staging glossary for `workdir-pkg-v5` (updated inline during grilling tickets `03`–`08`). It is NOT active repo documentation yet; it merges into [CONTEXT.md](../../CONTEXT.md) only after the v5 specification is implemented.
+> **Status: merged.** [CONTEXT.md](../../CONTEXT.md) now holds the active v5 vocabulary. The staging definitions and merge plan below are retained as design evidence, not operational guidance.
 
 ## Language
 

@@ -1,5 +1,7 @@
 # step-NN-name
 
+> **Historical v1–v4 template.** Read to interpret existing material; do not scaffold or edit frozen trees. For v5 see [Recipe authoring](recipe.md).
+
 One-line summary of what this step does.
 
 ## Inputs

@@ -1,5 +1,7 @@
 # Workflow Examples
 
+> **Legacy QGIS layout example.** Preserve existing projects that use these paths. Start new analysis in [QGIS Cases](../qgis.md), not in these directory layouts.
+
 Complete examples of creating and working with QGIS work directories.
 
 ## Example 1: Decision Package — Turbine Layout Evaluation

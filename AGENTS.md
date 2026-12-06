@@ -25,3 +25,5 @@ Single-context: `CONTEXT.md` at the repo root + `docs/adr/`. See `docs/agents/do
 ## Format Governance (Permanent Freeze Invariant)
 
 Every major `workdir-workflow` format version permanently freezes all prior-version directories read-only. Agents MUST NEVER design, propose, or implement `migrate`, `convert`, or backward-compatible writes to frozen v1–v4 `workdir-dag.yaml` trees (see `ADR-0009`).
+
+The active runtime is v5 `wpkg`: read [SKILL.md](SKILL.md) for workflows and [CONTEXT.md](CONTEXT.md) for terms. Prior-format specifications and ADRs are historical where superseded. Keep tests on isolated roots/config; never exercise CLI changes against production Cases or frozen trees.

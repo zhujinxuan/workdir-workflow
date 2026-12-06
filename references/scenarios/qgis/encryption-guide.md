@@ -2,6 +2,8 @@
 
 This guide covers encrypting sensitive files using [age](https://github.com/FiloSottile/age) and integrating with DVC.
 
+Use these operations only in a standalone checkout or on an outbound copy, not in a Case Store, on delivery Links, or in a frozen tree.
+
 ## When to Encrypt
 
 **Only when user explicitly says a file is sensitive.** Do not decide yourself.

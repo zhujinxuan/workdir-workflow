@@ -1,5 +1,7 @@
 # Justfile Patterns
 
+> **Legacy standalone checkout examples.** These tasks illustrate repo automation, not v5 production. Use [Recipes](../../recipe.md) inside a Case.
+
 Just provides a convenient way to document and run project steps. Every work directory should have its own `Justfile`.
 
 ## Basic Structure

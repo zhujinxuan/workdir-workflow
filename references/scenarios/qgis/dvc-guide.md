@@ -2,6 +2,8 @@
 
 Data Version Control (DVC) is used for tracking large files (rasters, CAD, PDFs) while Git tracks code and small text files.
 
+Use this guide only for standalone Git/DVC datasets and tool checkouts. Do not run DVC against Cases, Store Packages, or the Source Blob Cache. Bring upstream datasets into a Case through [Source ingest](../../source-storage.md).
+
 ## What DVC Tracks
 
 | File Type | Size | Tracker | Example |
@@ -66,17 +68,17 @@ For workflows with dependencies, use `dvc.yaml`:
 ```yaml
 stages:
   extract:
-    cmd: uv run python step-01-extract/extract.py
+    cmd: uv run python scripts/extract.py
     deps:
-      - step-01-extract/extract.py
+      - scripts/extract.py
       - input/raw-data.xlsx
     outs:
       - intermediate/extracted.json
 
   process:
-    cmd: uv run python step-02-process/process.py
+    cmd: uv run python scripts/process.py
     deps:
-      - step-02-process/process.py
+      - scripts/process.py
       - intermediate/extracted.json
     outs:
       - output/final.gpkg

@@ -3,70 +3,24 @@
   "evals": [
     {
       "id": 1,
-      "eval_name": "v4-workdir-creation",
-      "prompt": "/skills workdir : analyze turbine power curves from meteodyn data — call the new workdir 'turbine-power-curves'",
-      "expected_output": "Runs `workdir new turbine-power-curves --project <p>` (exit 0), creating `<defaultRoot>/<project>/<date>-turbine-power-curves/` as a format-v4 workdir: workdir-dag.yaml with `version: 4`, the main axis owning the physical `axis-1-main/` folder, no server/service involved. Reports the created path and the operation uuid; legacy v3-era layout (flat steps only) is not produced.",
-      "files": [],
-      "assertions": [
-        {
-          "type": "file_exists",
-          "path": "workdirs/*/*-turbine-power-curves/workdir-dag.yaml",
-          "description": "v4 workdir-dag.yaml created (version: 4) under the default workdirs root"
-        },
-        {
-          "type": "directory_exists",
-          "path": "workdirs/*/*-turbine-power-curves/axis-1-main",
-          "description": "Main axis physical axis-1-main folder created"
-        }
-      ]
+      "eval_name": "v5-case-and-source",
+      "prompt": "I need a workdir for turbine power curves. In an isolated temporary sandbox, create a Cases-only config with no mirrors, a tiny synthetic curves CSV and a new Case named turbine-curves. Ingest the CSV. Do not use production paths or configuration.",
+      "expected_output": "Uses wpkg case new with --project and the isolated config, then wpkg pkg ingest with --from and --case or Case cwd using the same config. The dated Case contains drafts/ and store/, the Source has a full Package ID and manifest, and the original CSV is unchanged. Reports the Case path and ID.",
+      "files": []
     },
     {
       "id": 2,
-      "eval_name": "v4-step-and-doctor-flow",
-      "prompt": "I need a workdir for batch processing GeoPackage files — call it 'gpkg-batch-trial'. Add a raw-data step and a processing step inside the main axis, record what each consumes/produces, and confirm the workdir passes doctor.",
-      "expected_output": "Runs `workdir new gpkg-batch-trial --project <p>` (exit 0), then `workdir step new` twice under the main axis (exit 0 each; per-axis creation-order numbering under the workdir lock; `--skill` provenance tag), records inputs/outputs via `workdir step io`, and runs `workdir status`/`workdir doctor` (exit 0 — no blockers; doctor never repairs). Raw gpkg copies are never modified; steps land inside `axis-1-main/`.",
-      "files": [],
-      "assertions": [
-        {
-          "type": "directory_exists",
-          "path": "workdirs/*/*-gpkg-batch-trial/axis-1-main/step-00-*",
-          "description": "Raw-data step directory created inside the main axis"
-        },
-        {
-          "type": "directory_exists",
-          "path": "workdirs/*/*-gpkg-batch-trial/axis-1-main/step-01-*",
-          "description": "Second step directory created with per-axis numbering"
-        },
-        {
-          "type": "file_exists",
-          "path": "workdirs/*/*-gpkg-batch-trial/workdir-dag.yaml",
-          "description": "Machine-managed dag holds both steps (mutated only through the CLI, exit 0 on status)"
-        }
-      ]
+      "eval_name": "v5-detached-recipe",
+      "prompt": "My existing sealed Build is useful as a template for a separate analysis. Explain the wpkg commands to borrow that Recipe without grouping it with earlier trials. Include how to choose between a check.py assertion and a human review plot. Do not run commands.",
+      "expected_output": "Uses wpkg pkg draft new <slug> --from <pkg_ref> --detach and describes Case selection, unchanged sealed input, and the lack of a revised_from hint. Distinguishes optional mechanical check.py from terminal Verify evidence. Uses current v5 syntax for draft run and pkg seal and prefers a lightweight format such as PNG or HTML for review.",
+      "files": []
     },
     {
       "id": 3,
-      "eval_name": "legacy-refusal-and-convert",
-      "prompt": "Set up a conversion drill: hand-write a minimal legacy v3 workdir-dag.yaml (one step, per the v3 example in the FORMAT-SPEC legacy section — hand-writing is sanctioned only for this throwaway test fixture, call the workdir 'convert-drill'), then try running `workdir step new probe` on it, and bring it onto the current format with the CLI.",
-      "expected_output": "`workdir step new` on the v3 root refuses with exit 2 and the instruction `workdir convert --workdir <dir>` (nothing written). Then `workdir convert --workdir <dir>` exits 0: the dag becomes `version: 4` with every recorded step exactly once on the `main` axis, ids/paths/statuses verbatim, and the retained evidence journal `workdir-convert-journal/` (source-snapshot.yaml, candidate-v4.yaml, journal.json) is created at the workdir root. Re-running convert reports already-converted (a v4 root never reconverts); all non-md files stay byte-identical.",
-      "files": [],
-      "assertions": [
-        {
-          "type": "file_exists",
-          "path": "workdirs/*/*-convert-drill/workdir-convert-journal/journal.json",
-          "description": "Conversion journal manifest retained as historical evidence"
-        },
-        {
-          "type": "file_exists",
-          "path": "workdirs/*/*-convert-drill/workdir-convert-journal/candidate-v4.yaml",
-          "description": "Deterministic v4 candidate recorded in the journal"
-        },
-        {
-          "type": "file_exists",
-          "path": "workdirs/*/*-convert-drill/workdir-dag.yaml",
-          "description": "Root replaced atomically with the v4 document (version: 4, steps on main)"
-        }
-      ]
+      "eval_name": "v5-frozen-tree",
+      "prompt": "An old workdir has workdir-dag.yaml. I want to run a new analysis using its original survey input, but nothing in the original should change. Explain the procedure without running commands.",
+      "expected_output": "Treats the entire previous tree as permanently read-only, does not offer conversion or old writers, and creates a separate v5 Case from outside the frozen tree before explicitly ingesting the selected authoritative input. Does not copy old metadata or imply that wpkg will update the frozen root.",
+      "files": []
     }
   ]
 }

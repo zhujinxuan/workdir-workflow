@@ -1,0 +1,9 @@
+# Source Blob Cache and mirrors
+
+`wpkg pkg ingest` copies authoritative inputs without moving or altering originals. Files deduplicate by SHA-256 under `<workdirs-root>/.wpkg-blobs/sha256/`; same-volume Source outputs use read-only hardlinks (`+R` on Windows, `0444` on POSIX). Treat every Source materialization as read-only. Build and Verify outputs are not managed by this cache.
+
+- Configure the machine through [`wpkg.config.json`](../wpkg.config.json) or a separate config file. The default LRU target is 10 GiB. A rustfs mirror is online only with its `.keep` sentinel (optional `mirrors.rustfsKeepPath` override). A removable mirror needs the configured Volume UUID and matching `.wpkg-mirror.json`; drive letters are not stable identifiers.
+- Ingest copies missing blobs to online mirrors and can succeed while offline. `wpkg blob status` reports usage, mirror availability, unsynced blobs, and Dehydrated Sources. Run `wpkg blob push [project-or-case]` when a mirror returns to back up local bytes.
+- `wpkg blob prune [--budget <size>] [--case <path>]` can unlink cold Source outputs and reclaim local blobs only when at least one mirror verifies their hash and size. It leaves Package identity and metadata intact and can refuse to meet budget rather than lose the only copy.
+- `wpkg blob pull <case-or-pkg-ref>` restores local outputs from verified bytes. Draft run, Seal, and Closure Copy can pull when they need a Dehydrated Source; if required bytes cannot be recovered, restore mirror access or supply the missing authoritative input in a new Source instead of patching its Store directory.
+- The Viewer can serve verified bytes from cache or an online mirror without writing cache files, Links, or timestamps. Doctor also reads without writing. Use explicit pull when a local consumer needs materialized files.

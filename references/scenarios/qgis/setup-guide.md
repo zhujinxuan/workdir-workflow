@@ -1,5 +1,7 @@
 # Project Setup Guide
 
+> **Legacy QGIS checkout example, not Case setup.** The examples describe a standalone pre-v5 repository layout. For production see [QGIS Cases](../qgis.md); do not add DVC, UV, or a Justfile to a Case Store.
+
 Complete guide for initializing a new QGIS workdir project.
 
 ## Prerequisites
@@ -221,7 +223,7 @@ just decrypt
 
 ## Conventions
 
-See [SKILL.md references](../SKILL.md) for detailed conventions.
+See [QGIS Cases](../qgis.md) for current analysis conventions.
 ```
 
 ### 10. Initial Commit

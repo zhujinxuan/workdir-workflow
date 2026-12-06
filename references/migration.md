@@ -1,5 +1,7 @@
 # Migration Guide — legacy conversion and physical axis relocation
 
+> **Historical v4 record only.** None of these commands is supported by `wpkg`. Do not run the old writers, conversion, or physical moves against frozen trees. See [Permanent Freeze](../docs/adr/0009-permanent-freeze-no-migrate.md).
+
 ## The conversion write-scope hard rule (read first)
 
 `workdir convert` may write **only** the workdir-root `workdir-dag.yaml` (plus its own journal dir under `workdir-convert-journal/`). It MUST NOT:

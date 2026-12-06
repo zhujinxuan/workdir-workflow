@@ -1,5 +1,7 @@
 # Platform conformance qualification — workdir axis workflow v4
 
+> **Frozen v4 qualification record.** Tests named below belong to the `v4-frozen` git snapshot, not the v5 runtime. For current verification see the [v5 PPU and platform conformance evidence](../../.scratch/workdir-pkg-v5-implementation/issues/12-ppu-walkthrough-smoke-and-windows-conformance.md).
+
 Ticket: workdir axis-v2 #11 (complete orphan recovery and platform qualification).
 This record covers the final v4-only runtime (ticket 13) — the qualified target
 below is the platform the delivered runtime ships on. Spec: `.scratch/workdir-axis-v2/spec.md` §6 (mutation, staging and recovery protocol) and the
