@@ -7,44 +7,98 @@ import { SlotSlugSchema, SlotYamlSchema, type SlotYaml } from "../schemas/delive
 import { WpkgError } from "./exit.ts";
 import { withFileLock } from "./file-lock.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
-import { createDirectoryLink, removeDirectoryLink, type CreateLinkOptions } from "./links.ts";
+import { createDirectoryLink, readDirectoryLinkTarget, removeDirectoryLink, type CreateLinkOptions } from "./links.ts";
 import { publishDirectoryPointer } from "./native-filesystem.ts";
 
-interface SlotStorage {
-  readonly dir: string;
-  readonly kind: "static" | "relative" | "junction";
+interface SlotPointer {
+  readonly name: string;
+  readonly kind: "relative" | "junction";
   readonly moved: boolean;
 }
 
+type SlotStorage =
+  | { readonly dir: string; readonly kind: "static"; readonly needsRepair: false }
+  | {
+      readonly dir: string;
+      readonly kind: "managed";
+      readonly needsRepair: boolean;
+      readonly authority: SlotPointer;
+      readonly legacy: boolean;
+      readonly publicPointer: SlotPointer | undefined;
+    };
+
+const slotControlPrefix = ".wpkg-slot-";
+const activeSuffix = ".active";
+const generationSuffix = /^[a-zA-Z0-9]{6}$/;
+
 function generationPrefix(slotDir: string): string {
-  return `.wpkg-slot-${path.basename(slotDir)}-`;
+  return `${slotControlPrefix}${path.basename(slotDir)}-`;
 }
 
-/** Pin one locally owned generation without following the public link. A moved junction
- * still names its exact committed generation; its original absolute path is never followed. */
+function activeSlotPath(slotDir: string): string {
+  return path.join(path.dirname(slotDir), `${slotControlPrefix}${path.basename(slotDir)}${activeSuffix}`);
+}
+
+function readSlotPointer(link: string): SlotPointer | undefined {
+  if (!fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) return undefined;
+  const written = readDirectoryLinkTarget(link);
+  const name = path.basename(written);
+  if (written === name) return { name, kind: "relative", moved: false };
+  if (process.platform === "win32" && path.isAbsolute(written)) {
+    const expected = path.join(fs.realpathSync(path.dirname(link)), name);
+    return { name, kind: "junction", moved: path.relative(written, expected) !== "" };
+  }
+  return undefined;
+}
+
+/** Read exactly the selected local generation; do not traverse either link against
+ * a moved Project's old path or use creation times as commitment evidence. */
 export function resolveSlotStorage(slotDir: string): SlotStorage | undefined {
   const currentDir = path.dirname(slotDir);
   if (!SlotSlugSchema.safeParse(path.basename(slotDir)).success ||
       !fs.lstatSync(path.dirname(currentDir), { throwIfNoEntry: false })?.isDirectory() ||
       !fs.lstatSync(currentDir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
-  const entry = fs.lstatSync(slotDir, { throwIfNoEntry: false });
-  if (entry?.isDirectory()) return { dir: slotDir, kind: "static", moved: false };
-  if (!entry?.isSymbolicLink()) return undefined;
-  const raw = fs.readlinkSync(slotDir);
-  const written = process.platform === "win32"
-    ? raw.replace(/^(?:\\\\\?\\|\\\?\?\\)UNC\\/i, "\\\\").replace(/^(?:\\\\\?\\|\\\?\?\\)/, "")
-    : raw;
-  const name = path.basename(written);
-  const prefix = generationPrefix(slotDir);
-  if (!name.startsWith(prefix) || !/^[a-zA-Z0-9]{6}$/.test(name.slice(prefix.length))) return undefined;
-  const dir = path.join(currentDir, name);
-  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
-  if (written === name) return { dir, kind: "relative", moved: false };
-  if (process.platform === "win32" && path.isAbsolute(written)) {
-    const expected = path.join(fs.realpathSync(currentDir), name);
-    return { dir, kind: "junction", moved: path.relative(written, expected) !== "" };
+  const active = activeSlotPath(slotDir);
+  const activePresent = fs.lstatSync(active, { throwIfNoEntry: false }) !== undefined;
+  const visible = readSlotPointer(slotDir);
+  if (!activePresent && fs.lstatSync(slotDir, { throwIfNoEntry: false })?.isDirectory()) {
+    return { dir: slotDir, kind: "static", needsRepair: false };
   }
-  return undefined;
+  const authority = activePresent ? readSlotPointer(active) : visible;
+  const prefix = generationPrefix(slotDir);
+  if (authority === undefined || !authority.name.startsWith(prefix) || !generationSuffix.test(authority.name.slice(prefix.length))) return undefined;
+  const dir = path.join(currentDir, authority.name);
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  const activeName = path.basename(active);
+  const publicPointer = visible?.name === activeName || visible?.name === authority.name ? visible : undefined;
+  return {
+    dir,
+    kind: "managed",
+    authority,
+    publicPointer,
+    legacy: !activePresent,
+    needsRepair: authority.moved || (activePresent && (publicPointer?.name !== activeName || publicPointer.moved)),
+  };
+}
+
+/** Slot names remain discoverable if the public alias is missing. Only repair also
+ * considers orphan names, to report missing commitment evidence explicitly. */
+export function listSlotNames(currentDir: string, includeOrphans = false): string[] {
+  if (!fs.lstatSync(path.dirname(currentDir), { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(currentDir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const names = new Set<string>();
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    let name = entry.name;
+    if (name.startsWith(slotControlPrefix)) {
+      if (name.endsWith(activeSuffix)) {
+        name = name.slice(slotControlPrefix.length, -activeSuffix.length);
+      } else if (includeOrphans && entry.isDirectory() && name.at(-7) === "-" && generationSuffix.test(name.slice(-6))) {
+        name = name.slice(slotControlPrefix.length, -7);
+      }
+    }
+    if (SlotSlugSchema.safeParse(name).success) names.add(name);
+  }
+  return [...names].sort();
 }
 
 export function readSlotYaml(slotYamlPath: string): SlotYaml {
@@ -79,7 +133,7 @@ export function withSlotWriter<T>(slotDir: string, cwd: string, run: () => T): T
   const currentDir = path.dirname(slotDir);
   const registryDir = path.dirname(currentDir);
   const lockPath = path.join(currentDir, `.wpkg-slot-${path.basename(slotDir)}.lock`);
-  assertNotFrozenLegacy([slotDir, lockPath], cwd);
+  assertNotFrozenLegacy([currentDir, lockPath], cwd);
   for (const dir of [registryDir, currentDir]) {
     const entry = fs.lstatSync(dir, { throwIfNoEntry: false });
     if (entry === undefined) {
@@ -97,25 +151,62 @@ export function withSlotWriter<T>(slotDir: string, cwd: string, run: () => T): T
 }
 
 export function assertReplaceableSlot(slotDir: string, prior: SlotStorage | undefined): void {
-  if (prior?.kind === "static" || (prior === undefined && fs.lstatSync(slotDir, { throwIfNoEntry: false }) !== undefined)) {
+  const publicOccupied = fs.lstatSync(slotDir, { throwIfNoEntry: false }) !== undefined;
+  const anchorOccupied = fs.lstatSync(activeSlotPath(slotDir), { throwIfNoEntry: false }) !== undefined;
+  if (prior?.kind === "static" ||
+      (prior?.kind === "managed" && prior.publicPointer === undefined && publicOccupied) ||
+      (prior === undefined && (publicOccupied || anchorOccupied))) {
     throw new WpkgError(EXIT_PRECONDITION, "REAL_PATH_CONFLICT", `Refused: '${slotDir}' is not a managed Current Slot pointer. Leave it untouched and use a new slot name.`, { slotDir });
   }
 }
 
-export function publishSlotGeneration(slotDir: string, generation: string, kind: SlotStorage["kind"] | undefined, options: CreateLinkOptions): void {
-  if (kind === undefined) {
-    createDirectoryLink(fs.realpathSync(generation), slotDir, options);
-    return;
+function writeSlotPointer(link: string, name: string, options: CreateLinkOptions, previous?: SlotPointer): SlotPointer {
+  const parent = path.dirname(link);
+  const staged = previous === undefined ? link : path.join(parent, `.wpkg-slot-publish-${randomUUID()}`);
+  let kind = previous?.kind;
+  if (kind === undefined && process.platform === "win32" && (options.env ?? process.env).WPKG_FORCE_JUNCTION === "1") kind = "junction";
+  if (kind !== "junction") {
+    try {
+      fs.symlinkSync(name, staged, "dir");
+      kind = "relative";
+    } catch (err) {
+      if (previous !== undefined || process.platform !== "win32" || !(err instanceof Error && "code" in err && err.code === "EPERM")) throw err;
+      kind = "junction";
+    }
   }
-  const staged = path.join(path.dirname(slotDir), `.wpkg-slot-publish-${randomUUID()}`);
-  fs.symlinkSync(kind === "junction" ? fs.realpathSync(generation) : path.basename(generation), staged, kind === "junction" ? "junction" : "dir");
-  try {
-    publishDirectoryPointer(staged, slotDir);
-  } finally {
-    // If POSIX rename consumed the staged link, this is a no-op. Do not
-    // report a committed update as failed merely because cleanup was denied.
-    try { removeDirectoryLink(staged); } catch { /* hidden staged pointer */ }
+  if (kind === "junction") {
+    fs.symlinkSync(path.join(fs.realpathSync(parent), name), staged, "junction");
   }
+  if (previous !== undefined) {
+    try {
+      publishDirectoryPointer(staged, link);
+    } finally {
+      // POSIX consumes this link; cleanup must not invalidate a committed update.
+      try { removeDirectoryLink(staged); } catch { /* hidden staged pointer */ }
+    }
+  }
+  return { name, kind, moved: false };
+}
+
+function ensureSlotPointers(slotDir: string, prior: Extract<SlotStorage, { kind: "managed" }>, options: CreateLinkOptions): SlotPointer {
+  const active = activeSlotPath(slotDir);
+  // A legacy one-hop pointer is still authority for its exact generation.
+  // Giving that same generation a stable anchor changes neither YAML nor out.
+  const authority = prior.legacy ? writeSlotPointer(active, prior.authority.name, options)
+    : prior.authority.moved ? writeSlotPointer(active, prior.authority.name, options, prior.authority)
+    : prior.authority;
+  const activeName = path.basename(active);
+  if (prior.publicPointer?.name !== activeName || prior.publicPointer.moved) {
+    writeSlotPointer(slotDir, activeName, options, prior.publicPointer);
+  }
+  return authority;
+}
+
+export function repairSlotPointers(slotDir: string, storage: SlotStorage, options: CreateLinkOptions): boolean {
+  if (storage.kind !== "managed" || (!storage.needsRepair && !storage.legacy)) return false;
+  assertReplaceableSlot(slotDir, storage);
+  ensureSlotPointers(slotDir, storage, options);
+  return true;
 }
 
 export function installSlotGeneration(slotDir: string, previous: SlotStorage | undefined, slotData: SlotYaml, targetOut: string, options: CreateLinkOptions) {
@@ -123,7 +214,21 @@ export function installSlotGeneration(slotDir: string, previous: SlotStorage | u
   try {
     fs.writeFileSync(path.join(dir, "slot.yaml"), YAML.stringify(slotData), { encoding: "utf8", flag: "wx" });
     const outLink = createDirectoryLink(targetOut, path.join(dir, "out"), options);
-    publishSlotGeneration(slotDir, dir, previous?.kind, options);
+    const active = activeSlotPath(slotDir);
+    if (previous?.kind === "managed") {
+      const authority = ensureSlotPointers(slotDir, previous, options);
+      writeSlotPointer(active, path.basename(dir), options, authority);
+    } else {
+      // The public alias initially dangles. Both public paths become reachable
+      // together when the only mutable pointer (active) is published.
+      writeSlotPointer(slotDir, path.basename(active), options);
+      try {
+        writeSlotPointer(active, path.basename(dir), options);
+      } catch (error) {
+        removeDirectoryLink(slotDir);
+        throw error;
+      }
+    }
     return outLink;
   } catch (error) {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -124,3 +124,39 @@ test("repair after a Project move selects the exact committed slot generation", 
   expect(fs.readFileSync(path.join(slotDir, "out", "value.txt"), "utf8")).toBe("b");
   expect(SlotYamlSchema.parse(YAML.parse(fs.readFileSync(path.join(slotDir, "slot.yaml"), "utf8"))).pkg_id).toBe(b.pkgId);
 }));
+
+test("repair restores a missing public Slot only from the last committed selection", () => fixture(f => {
+  const a = f.ingest("a");
+  const b = f.ingest("b");
+  const first = SlotSetResultSchema.parse(f.call(...f.setArgs(a.pkgId)).data);
+  const last = SlotSetResultSchema.parse(f.call(...f.setArgs(b.pkgId)).data);
+  const selected = fs.realpathSync(last.slotDir);
+  const remove = process.platform === "win32" ? fs.rmdirSync : fs.unlinkSync;
+  const authority = path.resolve(path.dirname(first.slotDir), fs.readlinkSync(first.slotDir));
+  remove(last.slotDir);
+  expect(fs.existsSync(last.slotYamlPath)).toBe(false);
+  const unhealthy = SlotListResultSchema.parse(f.call("project", "slot", "list", "--project", "demo").data);
+  expect(unhealthy.slots).toMatchObject([{ linkHealthy: false, slotData: { pkg_id: b.pkgId } }]);
+
+  fs.mkdirSync(last.slotDir);
+  const evidence = path.join(last.slotDir, "evidence.txt");
+  fs.writeFileSync(evidence, "retain manual evidence");
+  expect(f.call("project", "repair-links", "--project", "demo").error?.code).toBe("REAL_PATH_CONFLICT");
+  expect(fs.readFileSync(evidence, "utf8")).toBe("retain manual evidence");
+  fs.unlinkSync(evidence);
+  fs.rmdirSync(last.slotDir);
+
+  const repaired = RepairLinksResultSchema.parse(f.call("project", "repair-links", "--project", "demo").data);
+  expect(repaired.createdCount).toBe(1);
+  expect(fs.realpathSync(last.slotDir)).toBe(selected);
+  expect(fs.readFileSync(path.join(last.outLink, "value.txt"), "utf8")).toBe("b");
+  expect(SlotYamlSchema.parse(YAML.parse(fs.readFileSync(last.slotYamlPath, "utf8"))).pkg_id).toBe(b.pkgId);
+
+  remove(last.slotDir);
+  remove(authority);
+  const refused = f.call("project", "repair-links", "--project", "demo");
+  expect(refused.exitCode).toBe(3);
+  expect(refused.error?.code).toBe("SLOT_RECOVERY_UNPROVEN");
+  expect(fs.existsSync(last.slotDir)).toBe(false);
+  expect(fs.readFileSync(path.join(selected, "out", "value.txt"), "utf8")).toBe("b");
+}));

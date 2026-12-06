@@ -199,6 +199,77 @@ describe("wpkg pkg draft lifecycle", () => {
     expect(parseEnvelope(missingRes.stdout).error?.code).toBe("DRAFT_NOT_FOUND");
   });
 
+  test("Draft run, Seal, and discard refuse nested frozen trees before changing any Draft files", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    fs.mkdirSync(root);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root });
+    const caseDir = setupCase(tmp, "kangping", "frozen-draft", configPath);
+    const flags = ["--case", caseDir, "--json", "--config", configPath];
+    const options = { cwd: tmp };
+    const created = runWpkg(["pkg", "draft", "new", "frozen-draft", ...flags], options);
+    expect(created.exitCode).toBe(0);
+    const draft = DraftCreateResultSchema.parse(parseEnvelope(created.stdout).data);
+    const calls = path.join(tmp, "recipe-calls.txt");
+    const spec = YAML.stringify({
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "system", name: "bun" },
+        commands: [["bun", "-e",
+          "const fs=require('node:fs');fs.appendFileSync(process.argv[2],'run\\n');fs.writeFileSync(process.argv[1]+'/artifact.txt','computed')",
+          "{out}", calls]],
+      },
+    });
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), spec);
+    const run = () => runWpkg(["pkg", "draft", "run", draft.draftId, ...flags], options);
+    expect(run().exitCode).toBe(0);
+    const witnessPath = path.join(draft.draftDir, ".run-witness.json");
+    const witness = fs.readFileSync(witnessPath, "utf8");
+    const artifact = path.join(draft.draftDir, "out", "artifact.txt");
+    const scratch = path.join(draft.draftDir, "work", "aaa-scratch.txt");
+    fs.writeFileSync(scratch, "keep scratch");
+
+    const outNested = path.join(draft.draftDir, "out", "zzz-nested");
+    const workNested = path.join(draft.draftDir, "work", "zzz-nested");
+    const legacy = "historical marker (not parsed)";
+    fs.mkdirSync(path.join(outNested, "frozen"), { recursive: true });
+    fs.writeFileSync(path.join(outNested, "frozen", "workdir-dag.yaml"), legacy);
+    fs.writeFileSync(path.join(outNested, "frozen", "archive.txt"), "keep archive");
+
+    const assertRefused = (result: { exitCode: number; stdout: string }, nested: string) => {
+      expect(result.exitCode).toBe(2);
+      expect(parseEnvelope(result.stdout).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+      expect(fs.readFileSync(path.join(nested, "frozen", "workdir-dag.yaml"), "utf8")).toBe(legacy);
+      expect(fs.readFileSync(path.join(nested, "frozen", "archive.txt"), "utf8")).toBe("keep archive");
+      expect(fs.readFileSync(artifact, "utf8")).toBe("computed");
+      expect(fs.readFileSync(witnessPath, "utf8")).toBe(witness);
+      expect(fs.readFileSync(scratch, "utf8")).toBe("keep scratch");
+      expect(fs.readFileSync(path.join(draft.draftDir, "spec.yaml"), "utf8")).toBe(spec);
+      expect(fs.readFileSync(calls, "utf8")).toBe("run\n");
+      expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
+    };
+
+    assertRefused(run(), outNested);
+    fs.renameSync(outNested, workNested);
+    assertRefused(runWpkg(["pkg", "seal", draft.draftId, ...flags], options), workNested);
+    const discard = () => runWpkg(["pkg", "draft", "discard", draft.draftId, ...flags], options);
+    assertRefused(discard(), workNested);
+
+    // A directory alias is only unlinked; its external target is not walked or removed.
+    const external = path.join(tmp, "external-history");
+    fs.renameSync(workNested, external);
+    fs.mkdirSync(workNested);
+    fs.symlinkSync(external, path.join(workNested, "alias"), process.platform === "win32" ? "junction" : "dir");
+    expect(discard().exitCode).toBe(0);
+    expect(fs.existsSync(draft.draftDir)).toBe(false);
+    expect(fs.readFileSync(path.join(external, "frozen", "workdir-dag.yaml"), "utf8")).toBe(legacy);
+    expect(fs.readFileSync(path.join(external, "frozen", "archive.txt"), "utf8")).toBe("keep archive");
+  });
+
   test("hosted mode placeholder substitution, atomic seal, work/ exclusion, and cache-hit reuse", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");

@@ -12,12 +12,14 @@ import {
   type SpecImpl,
   type TreeEntry,
 } from "../schemas/package.ts";
-import { readSlotSnapshot } from "./current-slot.ts";
+import { listSlotNames, readSlotSnapshot } from "./current-slot.ts";
 import { readDeliveryYaml, toPosixRelPath } from "./delivery.ts";
 import { assertNotFrozenLegacy, LEGACY_DAG_FILENAME } from "./freeze.ts";
 import { computePackageHashesAndId, hashFileBytes, sha256Prefixed, shouldIgnoreScriptEntry } from "./hash.ts";
 import { jcsStringify } from "./jcs.ts";
 import { lineageDepth } from "./lineage.ts";
+import { readDirectoryLinkTarget } from "./links.ts";
+import { relativeWithin } from "./path-containment.ts";
 import { treesEqual } from "./store.ts";
 import { readStoreManifest } from "./store-ref.ts";
 
@@ -335,11 +337,7 @@ function pathKey(value: string): string {
 }
 
 function resolveLinkTarget(link: string): string | undefined {
-  let raw = fs.readlinkSync(link);
-  if (process.platform === "win32") {
-    // Junctions may expose the NT namespace prefix; compare their ordinary paths.
-    raw = raw.replace(/^(?:\\\\\?\\|\\\?\?\\)UNC\\/i, "\\\\").replace(/^(?:\\\\\?\\|\\\?\?\\)/, "");
-  }
+  const raw = readDirectoryLinkTarget(link);
   // Do not normalize away intermediate hops that might be nonexistent or links.
   if (path.normalize(raw) !== raw) return undefined;
   return path.resolve(path.dirname(link), raw);
@@ -409,8 +407,8 @@ function inspectBundles(delivery: string, dispatches: readonly DeliveryDispatch[
     }
     const archive = path.resolve(delivery, file);
     // Exports to arbitrary --dest locations are not managed by outbound/ Doctor.
-    const rel = path.relative(outbound, archive);
-    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+    const rel = relativeWithin(outbound, archive);
+    if (rel === undefined) continue;
     if (!rel) {
       report(archive, { code: "INVALID_LINK_RECORD", message: `Dispatch ${id} must name an archive inside outbound/.` });
       continue;
@@ -482,8 +480,7 @@ function inspectProjectLinks(projectDir: string, targets: ReadonlyMap<string, St
   if (!directory(registry, report)) return;
   const current = path.join(registry, "current");
   if (!directory(current, report)) return;
-  for (const name of fs.readdirSync(current).sort()) {
-    if (name.startsWith(".")) continue;
+  for (const name of listSlotNames(current, true)) {
     const dir = path.join(current, name);
     const record = path.join(dir, "slot.yaml");
     try {
@@ -491,7 +488,7 @@ function inspectProjectLinks(projectDir: string, targets: ReadonlyMap<string, St
       if (snapshot === undefined) throw new Error("Expected an ordinary Current Slot or managed generation pointer.");
       const { storage, slotData: slot } = snapshot;
       const out = path.join(dir, "out");
-      if (storage.moved) report(out, { code: "LINK_TARGET_PATH_MISMATCH", message: "The Current Slot's junction is stale after a Project move. Run project repair-links." });
+      if (storage.needsRepair) report(out, { code: "LINK_TARGET_PATH_MISMATCH", message: "The Current Slot pointer is missing or stale. Run project repair-links." });
       inspectLink({ link: out, physicalLink: path.join(storage.dir, "out"), declaredTarget: path.resolve(dir, slot.pkg_relpath), pkgId: slot.pkg_id, roles: ["build", "source"] }, targets, report);
     } catch (error) {
       report(record, { code: "INVALID_LINK_RECORD", message: errorMessage(error) });

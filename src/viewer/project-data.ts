@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readSlotYaml, resolveSlotStorage } from "../core/current-slot.ts";
+import { listSlotNames, readSlotYaml, resolveSlotStorage } from "../core/current-slot.ts";
 import { readDeliveryYaml } from "../core/delivery.ts";
 import { parseTimelineMarkdown } from "../core/timeline.ts";
 import { lineageDepth } from "../core/lineage.ts";
@@ -31,11 +31,11 @@ function file(projectDir: string, relative: string) {
   return target?.stat.isFile() ? target : undefined;
 }
 
-function folders(projectDir: string, relative: string, allowSlotPointers = false): string[] {
+function folders(projectDir: string, relative: string): string[] {
   const target = inspect(projectDir, relative);
   if (!target?.stat.isDirectory()) return [];
   return fs.readdirSync(target.absolute, { withFileTypes: true })
-    .filter((entry) => (entry.isDirectory() || (allowSlotPointers && entry.isSymbolicLink())) && !entry.name.startsWith(".") && ViewerPathSchema.safeParse(entry.name).success)
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && ViewerPathSchema.safeParse(entry.name).success)
     .map((entry) => entry.name)
     .sort();
 }
@@ -107,7 +107,7 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
   }
 
   const slots: ViewerTimeline["slots"] = [];
-  for (const folder of folders(projectDir, "registry/current", true)) {
+  for (const folder of listSlotNames(path.join(projectDir, "registry", "current"))) {
     const directory = `registry/current/${folder}`;
     const storage = resolveSlotStorage(path.join(projectDir, directory));
     if (storage === undefined) continue;
@@ -124,7 +124,7 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
     slots.push({
       ...data,
       outPath,
-      linkHealthy: !storage.moved && actual?.stat.isDirectory() === true && expected?.stat.isDirectory() === true &&
+      linkHealthy: !storage.needsRepair && actual?.stat.isDirectory() === true && expected?.stat.isDirectory() === true &&
         path.relative(actual.absolute, expected.absolute) === "" &&
         fs.lstatSync(path.join(storage.dir, "out")).isSymbolicLink(),
     });

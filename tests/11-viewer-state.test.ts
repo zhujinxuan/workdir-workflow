@@ -51,7 +51,7 @@ const overlayGraph: ViewerStarMap = {
 const packageIds = (graph: Pick<ViewerStarMap, "nodes">) => graph.nodes.map(({ pkgId }) => pkgId);
 
 test("the focused Delivery folds only unreferenced trials, not other Deliveries or Current Slots", () => {
-  const focused = projectGraph(overlayGraph, [], new Set(), false);
+  const focused = projectGraph(overlayGraph, [], new Set(), false, [{ pkg_id: id("2") }]);
   expect(packageIds(focused)).toEqual(["a", "e"].map(id));
   expect(focused.shared.size).toBe(0);
   expect([...focused.folds]).toEqual([[id("e"), 1]]);
@@ -64,7 +64,7 @@ test("an explicit overlay converges once per Package and includes the previously
     nodes: [...overlayGraph.nodes, node("a", 0, ["left", "right", "other"])].reverse(),
     edges: [...overlayGraph.edges, leftInput, input("0", "e", "missing")].reverse(),
   };
-  const overlay = projectGraph(graph, ["right", "left", "left"], new Set(), false);
+  const overlay = projectGraph(graph, ["right", "left", "left"], new Set(), false, []);
   expect(packageIds(overlay)).toEqual(["a", "d", "e", "f"].map(id));
   expect([...overlay.shared]).toEqual([id("a")]);
   expect(overlay.folds.get(id("e"))).toBe(1);
@@ -72,42 +72,70 @@ test("an explicit overlay converges once per Package and includes the previously
     input("a", "d", "baseline"), input("a", "e", "alternate"), leftInput, revision("d", "e"),
     input("d", "f", "accepted-trial"), input("a", "f", "baseline"),
   ]);
-  expect(overlay).toEqual(projectGraph(overlayGraph, ["left", "right"], new Set(), false));
+  expect(overlay).toEqual(projectGraph(overlayGraph, ["left", "right"], new Set(), false, []));
 });
 
 test("a per-Package expansion restores the transitive prior trials and their actual input lineage", () => {
-  const expanded = projectGraph(overlayGraph, ["left", "right"], new Set([id("e")]), false);
+  const expanded = projectGraph(overlayGraph, ["left", "right"], new Set([id("e")]), false, []);
   expect(packageIds(expanded)).toEqual(["a", "b", "c", "d", "e", "f"].map(id));
   expect([...expanded.shared]).toEqual([id("a")]);
   expect(expanded.folds.get(id("e"))).toBe(1);
   expect(expanded.edges).toContainEqual(input("b", "c", "older-data"));
   expect(expanded.edges).not.toContainEqual(revision("2", "d"));
-  const expandedLeftOnly = projectGraph(overlayGraph, ["left"], new Set([id("e")]), false);
+  const expandedLeftOnly = projectGraph(overlayGraph, ["left"], new Set([id("e")]), false, []);
   expect(packageIds(expandedLeftOnly)).toEqual(["a", "b", "c", "e"].map(id));
   expect(expandedLeftOnly.edges).not.toContainEqual(revision("d", "e"));
 });
 
 test("global expansion adds every selected branch's trials without adding an unrelated Delivery", () => {
-  const expanded = projectGraph(overlayGraph, ["left", "right"], new Set(), true);
+  const slots = [{ pkg_id: id("2") }];
+  const expanded = projectGraph(overlayGraph, ["left", "right"], new Set(), true, slots);
   expect(packageIds(expanded)).toEqual(["a", "b", "9", "c", "d", "e", "f"].map(id));
   expect(expanded.edges).toContainEqual(input("b", "9", "trial-data"));
   expect(expanded.edges).toContainEqual(revision("9", "f"));
   expect([...expanded.shared]).toEqual([id("a")]);
-  expect(packageIds(projectGraph(overlayGraph, ["left"], new Set(), true))).toEqual(["a", "b", "c", "e"].map(id));
+  expect(packageIds(projectGraph(overlayGraph, ["left"], new Set(), true, slots))).toEqual(["a", "b", "c", "e"].map(id));
 });
 
-test("a Project without Deliveries starts at its current tips and folds unreferenced revision history", () => {
+test("a selected Delivery with no available Packages does not fall back to other Deliveries or Current Slots", () => {
+  const graph = { ...overlayGraph, focus: "unavailable" };
+  const focused = projectGraph(graph, ["unavailable"], new Set(), true, [{ pkg_id: id("2") }]);
+  expect(focused.nodes).toEqual([]);
+  expect(focused.edges).toEqual([]);
+});
+
+test("a Project without Deliveries starts at its inferred tips and folds unreferenced revision history", () => {
   const graph: ViewerStarMap = {
     focus: null,
     nodes: [node("d", 1, [], ["c"]), node("c", 1), node("b", 0), node("a", 0), node("1", 0)],
     edges: [input("a", "d", "current-data"), input("b", "c", "historical-data"), revision("c", "d")],
   };
-  const current = projectGraph(graph, [], new Set(), false);
+  const current = projectGraph(graph, [], new Set(), false, []);
   expect(packageIds(current)).toEqual(["1", "a", "d"].map(id));
   expect([...current.folds]).toEqual([[id("d"), 1]]);
   expect(current.shared.size).toBe(0);
   expect(current.edges).toEqual([input("a", "d", "current-data")]);
-  expect(packageIds(projectGraph(graph, [], new Set(), true))).toEqual(["1", "a", "b", "c", "d"].map(id));
+  expect(packageIds(projectGraph(graph, [], new Set(), true, []))).toEqual(["1", "a", "b", "c", "d"].map(id));
+});
+
+test("without Deliveries, a superseded Current Slot target and its inputs are visible without unfolding trials", () => {
+  const graph: ViewerStarMap = {
+    focus: null,
+    nodes: [node("d", 1), node("c", 2), node("b", 1), node("a", 0), node("1", 0)],
+    edges: [
+      input("1", "d", "new-data"), revision("c", "d"),
+      input("b", "c", "baseline"), input("a", "b", "original-data"),
+    ],
+  };
+  const slots = [{ pkg_id: id("c") }];
+  const current = projectGraph(graph, [], new Set(), false, slots);
+  expect(packageIds(current)).toEqual(["1", "a", "b", "d", "c"].map(id));
+  expect(current.edges).toEqual([
+    input("a", "b", "original-data"), input("b", "c", "baseline"),
+    input("1", "d", "new-data"), revision("c", "d"),
+  ]);
+  expect(current.folds.size).toBe(0);
+  expect(projectGraph(graph, [], new Set(), true, slots)).toEqual(current);
 });
 
 test("re-entering a dispatch popover renews its leave grace and supersedes old timers", () => {

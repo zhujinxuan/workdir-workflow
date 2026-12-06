@@ -12,6 +12,7 @@ import { WpkgError, writeErrorOutput, writeSuccessOutput, type OutputStreams } f
 import { assertNotFrozenLegacy } from "../core/freeze.ts";
 import { ingestSourcePackage } from "../core/store.ts";
 import {
+  CliInformationalResultSchema,
   EXIT_IO_OR_CORRUPT,
   EXIT_USAGE_OR_FREEZE,
   type WpkgExitCode,
@@ -355,6 +356,16 @@ export async function runWpkgCli(
 
   const rawExit = typeof stricliProcess.exitCode === "number" ? stricliProcess.exitCode : 0;
   if (rawExit === 0) {
+    if (globals.json) {
+      writeSuccessOutput(realStreams, {
+        json: true,
+        command: commandLabel,
+        data: CliInformationalResultSchema.parse({ text: bufferedStdout }),
+        humanText: bufferedStdout,
+        advisories: bufferedStderr.length > 0 ? [bufferedStderr] : [],
+      });
+      return 0;
+    }
     if (bufferedStdout.length > 0) {
       realStreams.stdout.write(bufferedStdout);
     }

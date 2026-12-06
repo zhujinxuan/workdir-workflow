@@ -79,8 +79,10 @@ function Viewer() {
   const timeline = timelineLoad.status === "ready" ? timelineLoad.data : null;
   const focusedDelivery = selection[0] ?? null;
   const graph = graphLoad.status === "ready" && graphLoad.data.focus === focusedDelivery ? graphLoad.data : null;
-  const projection = useMemo(() => graph === null ? null : projectGraph(graph, selection, expanded, showTrials),
-    [graph, selection, expanded, showTrials]);
+  const projection = useMemo(() => {
+    if (graph === null || timeline === null) return null;
+    return projectGraph(graph, selection, expanded, showTrials, timeline.slots);
+  }, [graph, selection, expanded, showTrials, timeline]);
   const node = activeNode === null ? undefined : graph?.nodes.find((item) => item.pkgId === activeNode);
   const deliveryTitles = useMemo(() => {
     const titles = new Map<string, string>();

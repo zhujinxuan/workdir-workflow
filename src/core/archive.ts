@@ -4,6 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION } from "../schemas/cli.ts";
 import type { PackFormat } from "../schemas/delivery.ts";
+import { publishArchiveNoReplace } from "./archive-publication.ts";
 import { WpkgError } from "./exit.ts";
 import { hashFileBytes } from "./hash.ts";
 
@@ -46,19 +47,16 @@ export function publishOutboundArchive(dest: string, format: PackFormat, trees: 
     const archivePath = path.join(archiveDir, `bundle.${format}`);
     createArchiveFromStaging(stagingDir, archivePath, format);
     const { sha256 } = hashFileBytes(archivePath);
-    try {
-      // A same-volume hard link publishes finished bytes without replacing any existing entry.
-      fs.linkSync(archivePath, dest);
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-        throw new WpkgError(EXIT_PRECONDITION, "PACK_DESTINATION_EXISTS", `Archive destination already exists: "${dest}". Choose a new --dest.`, { dest });
-      }
-      throw error;
+    if (!publishArchiveNoReplace(archivePath, dest)) {
+      throw new WpkgError(EXIT_PRECONDITION, "PACK_DESTINATION_EXISTS", `Archive destination already exists: "${dest}". Choose a new --dest.`, { dest });
     }
     return { fileCount, sha256 };
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
-    if (archiveDir !== undefined) fs.rmSync(archiveDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } finally {
+      if (archiveDir !== undefined) fs.rmSync(archiveDir, { recursive: true, force: true });
+    }
   }
 }
 

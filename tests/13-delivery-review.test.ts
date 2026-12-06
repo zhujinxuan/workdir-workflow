@@ -6,6 +6,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { CliEnvelopeSchema, type CliEnvelope, type WpkgExitCode } from "../src/schemas/cli.ts";
 import {
+  AttachVerifyResultSchema,
   DeliverResultSchema,
   DeliveryYamlSchema,
   DispatchResultSchema,
@@ -23,9 +24,10 @@ const payload = "actual bytes for the recipient\n";
 interface Fixture {
   readonly build: SealResult;
   readonly delivery: DeliverResult;
+  readonly sealVerify: () => SealResult;
   readonly pack: (...flags: string[]) => string[];
   readonly dispatch: (recipient: string, ...flags: string[]) => string[];
-  readonly project: (args: string[], exit?: WpkgExitCode) => CliEnvelope;
+  readonly project: (args: string[], exit?: WpkgExitCode, preload?: string) => CliEnvelope;
   readonly concurrently: (args: string[][]) => Promise<CliEnvelope[]>;
   readonly ledger: () => string;
   readonly projectDir: string;
@@ -36,7 +38,10 @@ function setup(root: string): Fixture {
   fs.mkdirSync(workdirs);
   const config = path.join(root, "config.json");
   fs.writeFileSync(config, JSON.stringify({ defaultRoot: workdirs }));
-  const cmd = (args: string[]) => [process.execPath, cli, ...args, "--config", config, "--json"];
+  const cmd = (args: string[], preload?: string) => [
+    process.execPath, ...(preload === undefined ? [] : ["--preload", preload]),
+    cli, ...args, "--config", config, "--json",
+  ];
   const options = { cwd: root, stdout: "pipe", stderr: "pipe" } as const;
   const decode = (status: number, stdout: string, stderr: string, expected: WpkgExitCode) => {
     if (status !== expected) throw new Error(`Expected exit ${expected}, got ${status}: ${stdout}\n${stderr}`);
@@ -44,12 +49,12 @@ function setup(root: string): Fixture {
     expect(result.exitCode).toBe(expected);
     return result;
   };
-  const run = (args: string[], exit: WpkgExitCode = 0) => {
-    const result = Bun.spawnSync(cmd(args), options);
+  const run = (args: string[], exit: WpkgExitCode = 0, preload?: string) => {
+    const result = Bun.spawnSync(cmd(args, preload), options);
     return decode(result.exitCode, result.stdout.toString(), result.stderr.toString(), exit);
   };
   const projectArgs = (args: string[]) => ["project", ...args, "--project", "fixture"];
-  const project = (args: string[], exit: WpkgExitCode = 0) => run(projectArgs(args), exit);
+  const project = (args: string[], exit: WpkgExitCode = 0, preload?: string) => run(projectArgs(args), exit, preload);
   const concurrently = async (args: string[][]) => {
     const procs = args.map((arg) => Bun.spawn(cmd(projectArgs(arg)), options));
     return Promise.all(procs.map(async (proc) => {
@@ -64,20 +69,24 @@ function setup(root: string): Fixture {
   const [caseFolder] = fs.readdirSync(projectDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
   if (caseFolder === undefined) throw new Error("Case was not created");
   const caseDir = path.join(projectDir, caseFolder.name);
-  const draft = DraftCreateResultSchema.parse(run([
-    "pkg", "draft", "new", "report", "--case", caseDir, "--role", "build", "--mode", "scripted",
-  ]).data);
-  fs.writeFileSync(path.join(draft.draftDir, "scripts", "run.ts"), `
-    import fs from "node:fs";
-    import path from "node:path";
-    const context = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT, "utf8"));
-    fs.writeFileSync(path.join(context.out_dir, "report.txt"), ${JSON.stringify(payload)});
-  `);
-  fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
-    schema: "workdir-pkg-spec/v5", role: "build", inputs: {}, params: {},
-    impl: { mode: "scripted", runtime: { kind: "system", name: "bun", version: "1.x" }, entrypoint: ["bun", "scripts/run.ts"] },
-  }));
-  const build = SealResultSchema.parse(run(["pkg", "seal", draft.draftId, "--case", caseDir]).data);
+  const seal = (slug: string, role: "build" | "verify", inputs: Record<string, { pkg: string }> = {}) => {
+    const draft = DraftCreateResultSchema.parse(run([
+      "pkg", "draft", "new", slug, "--case", caseDir, "--role", role, "--mode", "scripted",
+    ]).data);
+    fs.writeFileSync(path.join(draft.draftDir, "scripts", "run.ts"), `
+      import fs from "node:fs";
+      import path from "node:path";
+      const context = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT, "utf8"));
+      fs.writeFileSync(path.join(context.out_dir, "report.txt"), ${JSON.stringify(payload)});
+    `);
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+      schema: "workdir-pkg-spec/v5", role, inputs, params: {},
+      impl: { mode: "scripted", runtime: { kind: "system", name: "bun", version: "1.x" }, entrypoint: ["bun", "scripts/run.ts"] },
+    }));
+    return SealResultSchema.parse(run(["pkg", "seal", draft.draftId, "--case", caseDir]).data);
+  };
+  const build = seal("report", "build");
+  const sealVerify = () => seal("qa", "verify", { target: { pkg: build.pkgId } });
   const delivery = DeliverResultSchema.parse(project([
     "deliver", "create", build.pkgId, "--slug", "bundle", "--title", "Recipient report",
   ]).data);
@@ -86,7 +95,7 @@ function setup(root: string): Fixture {
     "dispatch", delivery.folderName, "--channel", "email", "--recipient", recipient, "--operator", "Analyst", ...flags,
   ];
   const ledger = () => fs.readFileSync(delivery.deliveryYamlPath, "utf8");
-  return { build, delivery, pack, dispatch, project, concurrently, ledger, projectDir };
+  return { build, delivery, sealVerify, pack, dispatch, project, concurrently, ledger, projectDir };
 }
 
 async function withFixture(perform: (fixture: Fixture, root: string) => void | Promise<void>) {
@@ -97,6 +106,103 @@ async function withFixture(perform: (fixture: Fixture, root: string) => void | P
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("Failed Verify ledger publication rolls back only the new Link and permits a retry", async () => {
+  await withFixture(({ delivery, sealVerify, project, ledger }, root) => {
+    const verify = sealVerify();
+    const verificationDir = path.join(delivery.deliveryDir, "verification");
+    const verificationLink = path.join(verificationDir, "qa");
+    const attach = ["deliver", "attach-verify", delivery.folderName, verify.pkgId, "--name", "qa"];
+    const originalLedger = ledger();
+
+    fs.mkdirSync(verificationLink, { recursive: true });
+    fs.writeFileSync(path.join(verificationLink, "keep.txt"), "real directory");
+    expect(project(attach, 3).error?.code).toBe("REAL_PATH_CONFLICT");
+    expect(fs.readFileSync(path.join(verificationLink, "keep.txt"), "utf8")).toBe("real directory");
+    expect(ledger()).toBe(originalLedger);
+    fs.rmSync(verificationLink, { recursive: true });
+
+    const substituteDirectory = path.join(root, "substitute-directory");
+    const preload = path.join(root, "reject-delivery-rename.mjs");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      import path from "node:path";
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (path.basename(String(to)) === "delivery.yaml") {
+          if (!fs.lstatSync(${JSON.stringify(verificationLink)}).isSymbolicLink()) {
+            throw new Error("Verify Link was not present at publication");
+          }
+          if (fs.existsSync(${JSON.stringify(substituteDirectory)})) {
+            const link = ${JSON.stringify(verificationLink)};
+            if (process.platform === "win32") fs.rmdirSync(link);
+            else fs.unlinkSync(link);
+            fs.mkdirSync(link);
+          }
+          throw Object.assign(new Error("injected ledger publication failure"), { code: "EACCES" });
+        }
+        return rename(from, to);
+      };
+    `);
+    const failed = project(attach, 4, preload);
+    expect(failed.error).toMatchObject({ code: "YAML_WRITE_ERROR", message: expect.stringContaining("injected ledger publication failure") });
+    expect(ledger()).toBe(originalLedger);
+    expect(fs.lstatSync(verificationLink, { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.readdirSync(delivery.deliveryDir).filter((name) => name.startsWith(".delivery.yaml.tmp."))).toEqual([]);
+
+    fs.writeFileSync(substituteDirectory, "");
+    const replaced = project(attach, 4, preload);
+    expect(replaced.error).toMatchObject({ code: "YAML_WRITE_ERROR", message: expect.stringContaining("Verify Link rollback failed") });
+    expect(ledger()).toBe(originalLedger);
+    expect(fs.lstatSync(verificationLink).isDirectory()).toBe(true);
+    fs.rmdirSync(verificationLink);
+
+    const retry = AttachVerifyResultSchema.parse(project(attach).data);
+    expect(retry.verificationLink).toBe(verificationLink);
+    expect(fs.readFileSync(path.join(verificationLink, "report.txt"), "utf8")).toBe(payload);
+    expect(DeliveryYamlSchema.parse(YAML.parse(ledger())).verifications).toEqual([
+      expect.objectContaining({ name: "qa", pkg_id: verify.pkgId }),
+    ]);
+  });
+});
+
+test("Pack publishes complete archives without hardlinks and refuses a destination created after preflight", async () => {
+  await withFixture(({ pack, project, ledger }, root) => {
+    const portableDir = path.join(root, "portable");
+    const collisionDir = path.join(root, "collision");
+    fs.mkdirSync(collisionDir);
+    const dest = path.join(portableDir, "便携.zip");
+    const competing = path.join(collisionDir, "bundle.zip");
+    const preload = path.join(root, "portable-filesystem.mjs");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      import path from "node:path";
+      fs.linkSync = () => {
+        throw Object.assign(new Error("injected hardlink rejection"), { code: "ENOTSUP" });
+      };
+      const mkdtemp = fs.mkdtempSync;
+      fs.mkdtempSync = (prefix, ...options) => {
+        const staged = mkdtemp(prefix, ...options);
+        if (path.dirname(String(prefix)) === ${JSON.stringify(fs.realpathSync.native(collisionDir))}) {
+          fs.writeFileSync(${JSON.stringify(competing)}, "competing writer's archive", { flag: "wx" });
+        }
+        return staged;
+      };
+    `);
+    const originalLedger = ledger();
+    const archive = PackDeliveryResultSchema.parse(project(pack("--dest", dest), 0, preload).data);
+    expect(archive.bundleSha256).toBe(`sha256:${createHash("sha256").update(fs.readFileSync(dest)).digest("hex")}`);
+    const unpack = Bun.spawnSync(["7z", "x", "-so", dest, "deliverable/report.txt"]);
+    expect(unpack.exitCode).toBe(0);
+    expect(unpack.stdout.toString()).toBe(payload);
+    expect(fs.readdirSync(portableDir)).toEqual([path.basename(dest)]);
+
+    expect(project(pack("--dest", competing), 3, preload).error?.code).toBe("PACK_DESTINATION_EXISTS");
+    expect(fs.readFileSync(competing, "utf8")).toBe("competing writer's archive");
+    expect(fs.readdirSync(collisionDir)).toEqual([path.basename(competing)]);
+    expect(ledger()).toBe(originalLedger);
+  });
+});
 
 test("Pack refuses destinations that could write Store or Project evidence, including linked ancestors", async () => {
   await withFixture(({ build, delivery, pack, project, ledger }, root) => {

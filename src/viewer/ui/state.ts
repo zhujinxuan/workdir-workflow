@@ -1,4 +1,4 @@
-import type { ViewerEdge, ViewerNode, ViewerStarMap } from "../../schemas/viewer.ts";
+import type { ViewerEdge, ViewerNode, ViewerStarMap, ViewerTimeline } from "../../schemas/viewer.ts";
 
 export function selectDeliveries(current: readonly string[], folder: string, additive: boolean): string[] {
   if (!additive) return [folder];
@@ -22,6 +22,7 @@ export function projectGraph(
   selection: readonly string[],
   expanded: ReadonlySet<string>,
   showTrials: boolean,
+  currentSlots: readonly Pick<ViewerTimeline["slots"][number], "pkg_id">[],
 ): { nodes: ViewerNode[]; edges: ViewerEdge[]; shared: ReadonlySet<string>; folds: ReadonlyMap<string, number> } {
   const selected = new Set(selection);
   if (selected.size === 0 && graph.focus !== null) selected.add(graph.focus);
@@ -69,10 +70,13 @@ export function projectGraph(
     if (owner !== undefined) addInputLineage(node.pkgId, base);
   }
 
-  if (base.size === 0) {
-    // Current tips are neither consumed as inputs nor superseded by a revision.
+  if (selected.size === 0) {
+    // Inferred tips exclude consumed inputs and superseded revisions; Current Slots can point to either.
     for (const id of packages.keys()) {
       if (!nonTips.has(id)) addInputLineage(id, base);
+    }
+    for (const { pkg_id } of currentSlots) {
+      if (packages.has(pkg_id)) addInputLineage(pkg_id, base);
     }
     // A cycle of revision hints need not make a Project disappear.
     if (base.size === 0) for (const id of packages.keys()) base.add(id);
@@ -95,7 +99,7 @@ export function projectGraph(
   const folds = new Map<string, number>();
   for (const { pkgId, trialPkgIds } of nodes) {
     if (!base.has(pkgId)) continue;
-    // Count against the active Delivery graph, so expanded pills can still be collapsed.
+    // Count against the initial projection, so expanded pills can still be collapsed.
     let count = 0;
     for (const trial of trialPkgIds) {
       if (packages.has(trial) && !base.has(trial)) count += 1;

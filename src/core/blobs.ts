@@ -14,6 +14,7 @@ import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/pack
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 import { hashFileBytes, stripSha256Prefix } from "./hash.ts";
+import { pathContains, relativeWithin } from "./path-containment.ts";
 import {
   findCaseAncestor,
   findPkgMatchesAcrossRoot,
@@ -135,12 +136,77 @@ export function getMirrorBlobPath(mirrorRoot: string, sha256OrHex: string): stri
   return path.join(path.resolve(mirrorRoot), "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
 }
 
-export interface StoreBlobResult {
+interface StoreBlobResult {
   readonly blobPath: string;
   readonly sha256: Sha256Prefixed;
-  readonly hex: string;
   readonly size: number;
   readonly alreadyExisted: boolean;
+}
+
+function assertCacheWritePaths(workdirsRoot: string, paths: readonly string[]): void {
+  assertNotFrozenLegacy(paths, workdirsRoot);
+  for (const blobPath of paths) {
+    if (!hasCanonicalLayout(workdirsRoot, blobPath)) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_BLOB",
+        `Refused to write cached blob through a linked path at ${blobPath}.`,
+        { blobPath },
+      );
+    }
+  }
+}
+
+function removeBlobSnapshot(stagingDir: string): void {
+  const snapshot = path.join(stagingDir, "blob");
+  if (fs.existsSync(snapshot)) {
+    unlinkReadOnlySafe(snapshot);
+  }
+  fs.rmdirSync(stagingDir);
+}
+
+function publishBlobSnapshot(
+  snapshot: string,
+  blobPath: string,
+  { sha256, size }: Pick<TreeEntry, "sha256" | "size">,
+): StoreBlobResult {
+  fs.mkdirSync(path.dirname(blobPath), { recursive: true });
+  ensureReadOnly(snapshot);
+  try {
+    try {
+      // Publish without replacing an inode already linked into another Case.
+      fs.linkSync(snapshot, blobPath);
+    } catch (err) {
+      if (!isErrnoException(err) || err.code !== "EXDEV") {
+        throw err;
+      }
+      const localStagingDir = fs.mkdtempSync(path.join(path.dirname(blobPath), ".staging-"));
+      try {
+        const localSnapshot = path.join(localStagingDir, "blob");
+        fs.copyFileSync(snapshot, localSnapshot, fs.constants.COPYFILE_EXCL);
+        ensureReadOnly(localSnapshot);
+        fs.linkSync(localSnapshot, blobPath);
+      } finally {
+        removeBlobSnapshot(localStagingDir);
+      }
+    }
+    return { blobPath, sha256, size, alreadyExisted: false };
+  } catch (err) {
+    if (!isErrnoException(err) || err.code !== "EEXIST") {
+      throw err;
+    }
+    const existing = hashFileBytes(blobPath);
+    if (existing.size !== size || existing.sha256 !== sha256) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_BLOB",
+        `Existing cached blob at ${blobPath} failed integrity check (expected ${sha256}, found ${existing.sha256}).`,
+        { blobPath, expected: sha256, actual: existing.sha256 },
+      );
+    }
+    ensureReadOnly(blobPath);
+    return { blobPath, sha256, size, alreadyExisted: true };
+  }
 }
 
 export function storeBlobFromFile(
@@ -149,6 +215,10 @@ export function storeBlobFromFile(
   expected?: Pick<TreeEntry, "sha256" | "size">,
 ): StoreBlobResult {
   const cacheRoot = getBlobStoreRoot(workdirsRoot);
+  assertCacheWritePaths(workdirsRoot, [
+    cacheRoot,
+    ...(expected !== undefined ? [getBlobPath(workdirsRoot, expected.sha256)] : []),
+  ]);
   let stagingDir: string | undefined;
   let blobPath: string | undefined;
   try {
@@ -166,28 +236,8 @@ export function storeBlobFromFile(
     }
 
     blobPath = getBlobPath(workdirsRoot, hex);
-    fs.mkdirSync(path.dirname(blobPath), { recursive: true });
-    ensureReadOnly(snapshot);
-    try {
-      // Publish without replacing a matching inode already linked into another Case.
-      fs.linkSync(snapshot, blobPath);
-      return { blobPath, sha256, hex, size, alreadyExisted: false };
-    } catch (err) {
-      if (!isErrnoException(err) || err.code !== "EEXIST") {
-        throw err;
-      }
-      const existing = hashFileBytes(blobPath);
-      if (existing.size !== size || existing.sha256 !== sha256) {
-        throw new WpkgError(
-          EXIT_IO_OR_CORRUPT,
-          "CORRUPT_BLOB",
-          `Existing cached blob at ${blobPath} failed integrity check (expected ${sha256}, found ${existing.sha256}).`,
-          { blobPath, expected: sha256, actual: existing.sha256 },
-        );
-      }
-      ensureReadOnly(blobPath);
-      return { blobPath, sha256, hex, size, alreadyExisted: true };
-    }
+    assertCacheWritePaths(workdirsRoot, [blobPath]);
+    return publishBlobSnapshot(snapshot, blobPath, { sha256, size });
   } catch (err) {
     if (err instanceof WpkgError) {
       throw err;
@@ -201,12 +251,69 @@ export function storeBlobFromFile(
     );
   } finally {
     if (stagingDir !== undefined) {
-      const snapshot = path.join(stagingDir, "blob");
-      if (fs.existsSync(snapshot)) {
-        unlinkReadOnlySafe(snapshot);
-      }
-      fs.rmdirSync(stagingDir);
+      removeBlobSnapshot(stagingDir);
     }
+  }
+}
+
+export function storeSourceBlobBatch(
+  workdirsRoot: string,
+  files: readonly { readonly srcPath: string; readonly relPath: string }[],
+  config: WpkgConfig | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { readonly sourceTree: TreeEntry[]; readonly newBlobCount: number; readonly onlineMirrors: readonly MirrorDescriptor[] } {
+  const cacheRoot = getBlobStoreRoot(workdirsRoot);
+  assertCacheWritePaths(workdirsRoot, [cacheRoot]);
+  const scratchRoot = fs.realpathSync(os.tmpdir());
+  assertNotFrozenLegacy([scratchRoot], workdirsRoot);
+  const stagingDir = fs.mkdtempSync(path.join(scratchRoot, "wpkg-ingest-"));
+  let srcFilePath = stagingDir;
+  try {
+    // Capture once. A changing original must not determine a different address
+    // from the bytes we publish after checking every managed destination.
+    const sourceTree: TreeEntry[] = [];
+    const snapshots = new Map<Sha256Prefixed, { snapshot: string; size: number; srcPath: string }>();
+    for (const { srcPath, relPath } of files) {
+      srcFilePath = srcPath;
+      const snapshot = path.join(stagingDir, String(sourceTree.length));
+      fs.copyFileSync(srcPath, snapshot, fs.constants.COPYFILE_EXCL);
+      const { sha256, size } = hashFileBytes(snapshot);
+      sourceTree.push({ path: relPath, sha256, size });
+      if (snapshots.has(sha256)) {
+        unlinkReadOnlySafe(snapshot);
+      } else {
+        snapshots.set(sha256, { snapshot, size, srcPath });
+      }
+    }
+
+    const onlineMirrors = config === undefined ? [] : discoverMirrors(config, env, workdirsRoot).filter((m) => m.online);
+    assertCacheWritePaths(workdirsRoot, [...snapshots.keys()].map((sha256) => getBlobPath(workdirsRoot, sha256)));
+    assertMirrorWritePaths(workdirsRoot, snapshots.keys(), onlineMirrors);
+    let newBlobCount = 0;
+    for (const [sha256, { snapshot, size, srcPath }] of snapshots) {
+      srcFilePath = srcPath;
+      const stored = publishBlobSnapshot(snapshot, getBlobPath(workdirsRoot, sha256), { sha256, size });
+      if (!stored.alreadyExisted) {
+        newBlobCount += 1;
+      }
+    }
+    return { sourceTree, newBlobCount, onlineMirrors };
+  } catch (err) {
+    if (err instanceof WpkgError) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "BLOB_STORE_ERROR",
+      `Failed to store Source blob from ${srcFilePath}: ${reason}`,
+      { blobPath: cacheRoot, srcFilePath },
+    );
+  } finally {
+    for (const file of fs.readdirSync(stagingDir)) {
+      unlinkReadOnlySafe(path.join(stagingDir, file));
+    }
+    fs.rmdirSync(stagingDir);
   }
 }
 
@@ -222,7 +329,7 @@ export function materializeBlobHardlink(
   } catch (err) {
     if (isErrnoException(err) && err.code === "EXDEV") {
       try {
-        fs.copyFileSync(blobPath, destPath);
+        fs.copyFileSync(blobPath, destPath, fs.constants.COPYFILE_EXCL);
         fs.chmodSync(destPath, 0o444);
         return { method: "copy-exdev" };
       } catch (copyErr) {
@@ -418,11 +525,6 @@ function matchConfiguredHdd(
   };
 }
 
-function pathContains(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-}
-
 function canonicalLocation(filePath: string): string {
   try {
     return fs.realpathSync(filePath);
@@ -433,6 +535,19 @@ function canonicalLocation(filePath: string): string {
       throw err;
     }
     return path.join(canonicalLocation(parent), path.basename(filePath));
+  }
+}
+
+function hasCanonicalLayout(root: string, candidate: string): boolean {
+  const relative = relativeWithin(root, candidate);
+  if (relative === undefined) {
+    return false;
+  }
+  try {
+    const expected = path.join(canonicalLocation(root), relative);
+    return path.relative(expected, canonicalLocation(candidate)) === "";
+  } catch {
+    return false;
   }
 }
 
@@ -554,6 +669,22 @@ function inspectMirrorBlob(
   }
 }
 
+function assertMirrorWritePaths(
+  workdirsRoot: string,
+  digests: Iterable<Sha256Prefixed>,
+  mirrors: readonly MirrorDescriptor[],
+): void {
+  const targets: string[] = [];
+  for (const digest of digests) {
+    for (const mirror of mirrors) {
+      if (mirror.mirrorRoot !== undefined) {
+        targets.push(getMirrorBlobPath(mirror.mirrorRoot, digest));
+      }
+    }
+  }
+  assertNotFrozenLegacy(targets, workdirsRoot);
+}
+
 function copyLocalBlobToMirror(
   workdirsRoot: string,
   mirror: MirrorDescriptor,
@@ -583,17 +714,21 @@ function copyLocalBlobToMirror(
   }
 
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpPath = `${destPath}.tmp-${crypto.randomUUID()}`;
+  let ownsStagingFile = false;
   try {
-    fs.copyFileSync(getBlobPath(workdirsRoot, sha256), tmpPath);
-    try {
-      fs.renameSync(tmpPath, destPath);
-    } catch (renameErr) {
-      if (inspectMirrorBlob(workdirsRoot, mirror, sha256, size) === "verified") {
-        return "skipped";
-      }
-      throw renameErr;
+    fs.copyFileSync(getBlobPath(workdirsRoot, sha256), tmpPath, fs.constants.COPYFILE_EXCL);
+    ownsStagingFile = true;
+    const actual = hashFileBytes(tmpPath);
+    if (actual.size !== size || actual.sha256 !== sha256) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "MIRROR_WRITE_ERROR",
+        `Staged copy for "${mirror.label}" failed verification (expected ${sha256}, size ${size}; found ${actual.sha256}, size ${actual.size}).`,
+        { mirrorId: mirror.id, destPath, sha256 },
+      );
     }
+    fs.renameSync(tmpPath, destPath);
     return "copied";
   } catch (err) {
     if (err instanceof WpkgError) {
@@ -607,12 +742,8 @@ function copyLocalBlobToMirror(
       { mirrorId: mirror.id, destPath, sha256 },
     );
   } finally {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        unlinkReadOnlySafe(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
+    if (ownsStagingFile && fs.existsSync(tmpPath)) {
+      unlinkReadOnlySafe(tmpPath);
     }
   }
 }
@@ -620,11 +751,8 @@ function copyLocalBlobToMirror(
 export function syncManifestBlobsToMirrors(
   workdirsRoot: string,
   outputs: readonly TreeEntry[],
-  config: WpkgConfig,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  onlineMirrors: readonly MirrorDescriptor[],
 ): MirrorSyncSummary {
-  const mirrors = discoverMirrors(config, env, workdirsRoot);
-  const onlineMirrors = mirrors.filter((m) => m.online);
   if (onlineMirrors.length === 0) {
     return {
       onlineMirrorCount: 0,
@@ -648,10 +776,6 @@ export function syncManifestBlobsToMirrors(
       continue;
     }
     seenBlobs.add(entry.sha256);
-    const localBlobPath = getBlobPath(workdirsRoot, entry.sha256);
-    if (!fs.existsSync(localBlobPath)) {
-      continue;
-    }
     for (const mirror of onlineMirrors) {
       const action = copyLocalBlobToMirror(workdirsRoot, mirror, entry.sha256, entry.size);
       if (action === "copied") {
@@ -835,24 +959,21 @@ function resolvePushTarget(
 } {
   const defaultRoot = path.resolve(expandHomePath(config.defaultRoot));
   const cwdCandidate = path.resolve(cwd, target);
-  const rootCandidate = path.join(defaultRoot, target);
-  const resolved = fs.existsSync(cwdCandidate)
-    ? cwdCandidate
-    : fs.existsSync(rootCandidate)
-      ? rootCandidate
-      : undefined;
+  assertNotFrozenLegacy([cwdCandidate], cwd);
 
-  if (resolved === undefined) {
-    assertNotFrozenLegacy([cwdCandidate], cwd);
-    throw new WpkgError(
-      EXIT_PRECONDITION,
-      "TARGET_NOT_FOUND",
-      `Push target "${target}" does not exist as a path or project under ${defaultRoot}.`,
-      { target, defaultRoot },
-    );
+  let resolved = cwdCandidate;
+  if (!fs.existsSync(resolved)) {
+    resolved = path.resolve(defaultRoot, target);
+    assertNotFrozenLegacy([resolved], cwd);
+    if (!fs.existsSync(resolved)) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "TARGET_NOT_FOUND",
+        `Push target "${target}" does not exist as a path or project under ${defaultRoot}.`,
+        { target, defaultRoot },
+      );
+    }
   }
-
-  assertNotFrozenLegacy([resolved], cwd);
 
   if (isCaseDirectory(resolved)) {
     return {
@@ -918,21 +1039,14 @@ export function pushBlobs(options: {
   const items: Pick<TreeEntry, "sha256" | "size">[] = [];
   if (scope === "global") {
     for (const local of scanLocalBlobs(workdirsRoot)) {
-      const verified = hashFileBytes(local.blobPath);
-      if (verified.sha256 !== local.sha256) {
-        throw new WpkgError(
-          EXIT_IO_OR_CORRUPT,
-          "CORRUPT_BLOB",
-          `Local cached blob at ${local.blobPath} failed integrity check (expected ${local.sha256}, found ${verified.sha256}).`,
-          { blobPath: local.blobPath },
-        );
-      }
-      items.push({ sha256: local.sha256, size: verified.size });
+      items.push(local);
     }
   } else {
     const seen = new Set<string>();
     for (const caseDir of targetCases) {
+      assertNotFrozenLegacy([path.join(caseDir, "store")], options.cwd);
       for (const pkg of listCaseSourcePackages(caseDir)) {
+        assertNotFrozenLegacy([pkg.pkgDir], options.cwd);
         for (const out of pkg.manifest.outputs) {
           if (seen.has(out.sha256)) {
             continue;
@@ -956,6 +1070,8 @@ export function pushBlobs(options: {
       }
     }
   }
+
+  assertMirrorWritePaths(workdirsRoot, items.map((item) => item.sha256), onlineMirrors);
 
   let copiedBlobs = 0;
   let skippedBlobs = 0;
@@ -1117,6 +1233,7 @@ interface SourceHardlinkRef {
   readonly caseDir: string;
   readonly pkgDir: string;
   readonly outFilePath: string;
+  readonly size: number;
 }
 
 function indexSourceHardlinks(workdirsRoot: string): Map<Sha256Prefixed, SourceHardlinkRef[]> {
@@ -1126,12 +1243,17 @@ function indexSourceHardlinks(workdirsRoot: string): Map<Sha256Prefixed, SourceH
       for (const out of pkg.manifest.outputs) {
         const outFilePath = path.join(pkg.pkgDir, "out", out.path);
         const list = map.get(out.sha256) ?? [];
-        list.push({ caseDir, pkgDir: pkg.pkgDir, outFilePath });
+        list.push({ caseDir, pkgDir: pkg.pkgDir, outFilePath, size: out.size });
         map.set(out.sha256, list);
       }
     }
   }
   return map;
+}
+
+function matchesBlob(filePath: string, expected: Pick<TreeEntry, "sha256" | "size">): boolean {
+  const actual = hashFileBytes(filePath);
+  return actual.size === expected.size && actual.sha256 === expected.sha256;
 }
 
 export function pruneBlobs(options: {
@@ -1154,14 +1276,26 @@ export function pruneBlobs(options: {
       ? path.resolve(scopedCaseDir, "..", "..")
       : resolveWorkdirsRoot(options.config, options.cwd);
 
+  const cacheIndex = path.join(getBlobStoreRoot(workdirsRoot), "sha256");
+  assertNotFrozenLegacy([cacheIndex], options.cwd);
+  if (!hasCanonicalLayout(workdirsRoot, cacheIndex)) {
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "CORRUPT_BLOB",
+      `Refused to prune a linked cache index at ${cacheIndex}.`,
+      { blobPath: cacheIndex },
+    );
+  }
   const allLocalBlobs = scanLocalBlobs(workdirsRoot);
   const refsBySha = indexSourceHardlinks(workdirsRoot);
+  const isInPruneScope = (ref: SourceHardlinkRef): boolean =>
+    scopedCaseDir === undefined || path.relative(ref.caseDir, scopedCaseDir) === "";
 
   const candidateBlobs =
     scopedCaseDir !== undefined
       ? allLocalBlobs.filter((b) =>
           (refsBySha.get(b.sha256) ?? []).some(
-            (ref) => path.relative(ref.caseDir, scopedCaseDir) === "" && fs.existsSync(ref.outFilePath),
+            (ref) => isInPruneScope(ref) && fs.existsSync(ref.outFilePath),
           ),
         )
       : allLocalBlobs;
@@ -1184,6 +1318,17 @@ export function pruneBlobs(options: {
     };
   }
 
+  const mutationPaths = new Set(candidateBlobs.map((blob) => blob.blobPath));
+  for (const [sha256, refs] of refsBySha) {
+    for (const ref of refs) {
+      if (isInPruneScope(ref)) {
+        mutationPaths.add(ref.outFilePath);
+        mutationPaths.add(getBlobPath(workdirsRoot, sha256));
+      }
+    }
+  }
+  assertNotFrozenLegacy([...mutationPaths], options.cwd);
+
   const mirrors = discoverMirrors(options.config, env, workdirsRoot);
   const onlineMirrors = mirrors.filter((m) => m.online);
 
@@ -1204,6 +1349,7 @@ export function pruneBlobs(options: {
   let unlinkedHardlinks = 0;
   let blockedUnmirroredCount = 0;
   let retainedSharedCount = 0;
+  let retainedDriftedCount = 0;
   const dehydratedPkgDirs = new Set<string>();
 
   for (const blob of candidateBlobs) {
@@ -1212,35 +1358,85 @@ export function pruneBlobs(options: {
     }
 
     const refs = refsBySha.get(blob.sha256) ?? [];
-    // A mirror must persist as an independent copy after every selected local link is removed.
+    const targetRefs = refs.filter(isInPruneScope);
+    if (!hasCanonicalLayout(workdirsRoot, blob.blobPath) ||
+        targetRefs.some((ref) => ref.size !== blob.size || !hasCanonicalLayout(ref.caseDir, ref.outFilePath))) {
+      retainedDriftedCount += 1;
+      continue;
+    }
+
+    // A backup must not share an inode with a local materialization.
     const verifiedMirror = isBlobVerifiedOnAnyMirror(
-      workdirsRoot, blob.sha256, blob.size, onlineMirrors, refs.map((ref) => ref.outFilePath),
+      workdirsRoot, blob.sha256, blob.size, onlineMirrors,
+      refs.filter((ref) => isInPruneScope(ref) || hasCanonicalLayout(ref.caseDir, ref.outFilePath))
+        .map((ref) => ref.outFilePath),
     );
     if (verifiedMirror === undefined) {
       blockedUnmirroredCount += 1;
       continue;
     }
 
-    const targetRefs =
-      scopedCaseDir !== undefined ? refs.filter((r) => path.relative(r.caseDir, scopedCaseDir) === "") : refs;
-
-    for (const ref of targetRefs) {
-      if (fs.existsSync(ref.outFilePath)) {
-        unlinkReadOnlySafe(ref.outFilePath);
-        unlinkedHardlinks += 1;
-        dehydratedPkgDirs.add(ref.pkgDir);
-      }
+    const cacheStat = fs.lstatSync(blob.blobPath, { bigint: true, throwIfNoEntry: false });
+    if (cacheStat === undefined) {
+      continue;
+    }
+    if (!cacheStat.isFile() || !matchesBlob(blob.blobPath, blob)) {
+      retainedDriftedCount += 1;
+      continue;
     }
 
-    const otherCaseStillUsesBlob =
-      scopedCaseDir !== undefined &&
-      refs.some((r) => path.relative(r.caseDir, scopedCaseDir) !== "" && fs.existsSync(r.outFilePath));
-    const cacheStat = fs.statSync(blob.blobPath, { throwIfNoEntry: false });
-    if (otherCaseStillUsesBlob || (cacheStat !== undefined && cacheStat.nlink > 1)) {
+    const materialized: { ref: SourceHardlinkRef; stat: fs.BigIntStats }[] = [];
+    let drifted = false;
+    for (const ref of targetRefs) {
+      const stat = fs.lstatSync(ref.outFilePath, { bigint: true, throwIfNoEntry: false });
+      if (stat === undefined) {
+        continue;
+      }
+      const verifiedInode = cacheStat.ino !== 0n && stat.dev === cacheStat.dev && stat.ino === cacheStat.ino &&
+        stat.mtimeNs === cacheStat.mtimeNs && stat.ctimeNs === cacheStat.ctimeNs;
+      if (!stat.isFile() || stat.size !== BigInt(ref.size) || (!verifiedInode && !matchesBlob(ref.outFilePath, blob))) {
+        drifted = true;
+        break;
+      }
+      materialized.push({ ref, stat });
+    }
+    if (drifted) {
+      retainedDriftedCount += 1;
+      continue;
+    }
+    for (const { ref, stat } of materialized) {
+      const current = hasCanonicalLayout(ref.caseDir, ref.outFilePath)
+        ? fs.lstatSync(ref.outFilePath, { bigint: true, throwIfNoEntry: false })
+        : undefined;
+      if (current === undefined || !current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino ||
+          current.size !== stat.size || current.mtimeNs !== stat.mtimeNs) {
+        drifted = true;
+        continue;
+      }
+      unlinkReadOnlySafe(ref.outFilePath);
+      unlinkedHardlinks += 1;
+      dehydratedPkgDirs.add(ref.pkgDir);
+    }
+    if (drifted) {
+      retainedDriftedCount += 1;
+      continue;
+    }
+
+    const otherCaseStillUsesBlob = refs.some((ref) =>
+      !isInPruneScope(ref) && (!hasCanonicalLayout(ref.caseDir, ref.outFilePath) || fs.existsSync(ref.outFilePath)),
+    );
+    const currentCacheStat = fs.lstatSync(blob.blobPath, { bigint: true, throwIfNoEntry: false });
+    if (otherCaseStillUsesBlob || (currentCacheStat !== undefined && currentCacheStat.nlink > 1n)) {
       retainedSharedCount += 1;
       continue;
     }
-    if (cacheStat === undefined) {
+    if (currentCacheStat === undefined) {
+      continue;
+    }
+    if (!hasCanonicalLayout(workdirsRoot, blob.blobPath) || !currentCacheStat.isFile() ||
+        currentCacheStat.ino !== cacheStat.ino || currentCacheStat.dev !== cacheStat.dev ||
+        currentCacheStat.size !== cacheStat.size || currentCacheStat.mtimeNs !== cacheStat.mtimeNs) {
+      retainedDriftedCount += 1;
       continue;
     }
     unlinkReadOnlySafe(blob.blobPath);
@@ -1276,6 +1472,11 @@ export function pruneBlobs(options: {
     if (retainedSharedCount > 0) {
       advisories.push(
         `Retained ${retainedSharedCount} shared cache blob(s) still linked or used outside the prune scope (${remainingBytes} bytes remain vs ${budgetBytes} byte budget).`,
+      );
+    }
+    if (retainedDriftedCount > 0) {
+      advisories.push(
+        `Retained ${retainedDriftedCount} cache blob(s) with changed bytes, manifest size, or linked local paths. Inspect the affected Sources before pruning.`,
       );
     }
   }
@@ -1315,6 +1516,37 @@ export interface BlobPullResult {
   readonly packages: readonly RehydratePackageResult[];
 }
 
+interface RehydrateTarget {
+  readonly pkgDir: string;
+  readonly manifest: PackageManifest;
+}
+
+function assertRehydrationPaths(workdirsRoot: string, { pkgDir, manifest }: RehydrateTarget): void {
+  const outputs = manifest.identity.role === "source" ? manifest.outputs : [];
+  assertNotFrozenLegacy(outputs.map((out) => path.join(pkgDir, "out", out.path)), pkgDir);
+  const cachePaths = new Set<string>();
+  const outputRoot = pathContains(workdirsRoot, pkgDir) ? workdirsRoot : pkgDir;
+  for (const out of outputs) {
+    const destPath = path.join(pkgDir, "out", out.path);
+    if (fs.existsSync(destPath)) {
+      continue;
+    }
+    const blobPath = getBlobPath(workdirsRoot, out.sha256);
+    if (!hasCanonicalLayout(outputRoot, destPath)) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "BLOB_MATERIALIZE_ERROR",
+        `Refused to materialize Source output through a linked path at ${destPath}.`,
+        { blobPath, destPath },
+      );
+    }
+    cachePaths.add(blobPath);
+  }
+  if (cachePaths.size > 0) {
+    assertCacheWritePaths(workdirsRoot, [...cachePaths]);
+  }
+}
+
 export function rehydratePackageIfNeeded(
   workdirsRoot: string,
   pkgDir: string,
@@ -1323,8 +1555,18 @@ export function rehydratePackageIfNeeded(
 ): RehydratePackageResult {
   const resolvedRoot = path.resolve(workdirsRoot);
   const resolvedPkgDir = path.resolve(pkgDir);
-  const manifest = readStoreManifest(resolvedPkgDir);
+  assertNotFrozenLegacy([], resolvedPkgDir);
+  const target = { pkgDir: resolvedPkgDir, manifest: readStoreManifest(resolvedPkgDir) };
+  assertRehydrationPaths(resolvedRoot, target);
+  return rehydratePackage(resolvedRoot, target, config, env);
+}
 
+function rehydratePackage(
+  resolvedRoot: string,
+  { pkgDir: resolvedPkgDir, manifest }: RehydrateTarget,
+  config: WpkgConfig,
+  env: Readonly<Record<string, string | undefined>>,
+): RehydratePackageResult {
   if (manifest.identity.role !== "source") {
     return {
       pkgId: manifest.pkg_id,
@@ -1447,14 +1689,13 @@ export function pullBlobs(options: {
 
   let scope: "case" | "package" = "package";
   let workdirsRoot = resolveWorkdirsRoot(options.config, options.cwd);
-  const targetPkgDirs: string[] = [];
+  const targets: RehydrateTarget[] = [];
 
   if (fs.existsSync(cwdCandidate) && isCaseDirectory(cwdCandidate)) {
     scope = "case";
     workdirsRoot = path.resolve(cwdCandidate, "..", "..");
-    for (const pkg of listCaseSourcePackages(cwdCandidate)) {
-      targetPkgDirs.push(pkg.pkgDir);
-    }
+    assertNotFrozenLegacy([path.join(cwdCandidate, "store")], options.cwd);
+    targets.push(...listCaseSourcePackages(cwdCandidate));
   } else if (
     fs.existsSync(cwdCandidate) &&
     fs.existsSync(path.join(cwdCandidate, "manifest.json"))
@@ -1464,20 +1705,21 @@ export function pullBlobs(options: {
     workdirsRoot = isCaseDirectory(inferredCase)
       ? path.resolve(inferredCase, "..", "..")
       : resolveWorkdirsRoot(options.config, options.cwd);
-    targetPkgDirs.push(cwdCandidate);
+    targets.push({ pkgDir: cwdCandidate, manifest: readStoreManifest(cwdCandidate) });
   } else {
     scope = "package";
     const caseAncestor = findCaseAncestor(options.cwd);
     if (caseAncestor !== undefined) {
       workdirsRoot = path.resolve(caseAncestor, "..", "..");
-      const resolved = resolvePkgRef(caseAncestor, options.target);
-      targetPkgDirs.push(resolved.pkgDir);
+      assertNotFrozenLegacy([path.join(caseAncestor, "store")], options.cwd);
+      targets.push(resolvePkgRef(caseAncestor, options.target));
     } else {
-      const matches = findPkgMatchesAcrossRoot(workdirsRoot, options.target);
-      for (const m of matches) {
-        targetPkgDirs.push(m.pkgDir);
-      }
+      targets.push(...findPkgMatchesAcrossRoot(workdirsRoot, options.target));
     }
+  }
+
+  for (const target of targets) {
+    assertRehydrationPaths(workdirsRoot, target);
   }
 
   const packages: RehydratePackageResult[] = [];
@@ -1485,8 +1727,8 @@ export function pullBlobs(options: {
   let linkedFiles = 0;
   let alreadyHydrated = 0;
 
-  for (const pkgDir of targetPkgDirs) {
-    const res = rehydratePackageIfNeeded(workdirsRoot, pkgDir, options.config, env);
+  for (const target of targets) {
+    const res = rehydratePackage(workdirsRoot, target, options.config, env);
     packages.push(res);
     pulledBlobs += res.pulledBlobs;
     linkedFiles += res.linkedFiles;

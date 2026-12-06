@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DeliveryDispatchSchema } from "./delivery.ts";
 
 import { BlobMirrorDescriptorSchema } from "./blob.ts";
 import { DoctorReportSchema } from "./doctor.ts";
@@ -52,9 +53,31 @@ const BlobReferenceSchema = z.object({
   path: NonEmptyStringSchema,
 }).strict();
 const SourcePathSchema = z.object({ fromPath: NonEmptyStringSchema }).strict();
+const BundlePathSchema = z.object({ bundle: NonEmptyStringSchema }).strict();
+const PackDestinationSchema = z.object({ dest: NonEmptyStringSchema }).strict();
+const LinkExpectationSchema = z.object({ sourceFile: NonEmptyStringSchema, expectedPkgId: Sha256PrefixedSchema }).strict();
 const errorDetails: DetailSchemas = {
   DOCTOR_BLOCKERS: DoctorReportSchema,
   SELF_CHECK_FAILED: SelfCheckSchema,
+  BUNDLE_CHANGED: BundlePathSchema,
+  BUNDLE_NOT_FOUND: BundlePathSchema,
+  BUNDLE_NOT_ARCHIVE: z.object({ file: NonEmptyStringSchema }).strict(),
+  BUNDLE_FACT_MISMATCH: BundlePathSchema.extend({ dispatchId: DeliveryDispatchSchema.shape.id }),
+  PACK_DESTINATION_EXISTS: PackDestinationSchema,
+  PACK_DESTINATION_PROTECTED: PackDestinationSchema,
+  PACK_DESTINATION_RECORDED: PackDestinationSchema.extend({ dispatchId: DeliveryDispatchSchema.shape.id }),
+  PACK_LINK_DRIFT: z.object({ link: NonEmptyStringSchema, target: NonEmptyStringSchema }).strict(),
+  LINK_TARGET_MISSING: z.union([
+    LinkExpectationSchema.extend({ targetOutDir: NonEmptyStringSchema }),
+    LinkExpectationSchema.extend({ manifestPath: NonEmptyStringSchema }),
+  ]),
+  LINK_TARGET_MISMATCH: LinkExpectationSchema.extend({
+    pkgDir: NonEmptyStringSchema,
+    actualPkgId: Sha256PrefixedSchema,
+    claimedPkgId: Sha256PrefixedSchema,
+  }),
+  SLOT_RECOVERY_UNPROVEN: z.object({ slotDir: NonEmptyStringSchema }).strict(),
+  SLOT_NAME_MISMATCH: z.object({ slotDir: NonEmptyStringSchema, slotYamlPath: NonEmptyStringSchema }).strict(),
   FROZEN_V1_V4_WORKTREE: z.object({
     frozenDir: NonEmptyStringSchema,
     dagFile: NonEmptyStringSchema,
@@ -128,6 +151,8 @@ export const CliErrorDetailSchema = z
   });
 
 export type CliErrorDetail = z.infer<typeof CliErrorDetailSchema>;
+
+export const CliInformationalResultSchema = z.object({ text: z.string() }).strict();
 
 const EnvelopeSchema = z.object({
   command: NonEmptyStringSchema,

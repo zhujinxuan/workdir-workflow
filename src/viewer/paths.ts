@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isFrozenLegacyDir } from "../core/freeze.ts";
+import { relativeWithin } from "../core/path-containment.ts";
 import { ViewerPathSchema } from "../schemas/viewer.ts";
 
 export class ViewerPathError extends Error {
@@ -10,10 +11,8 @@ export class ViewerPathError extends Error {
 }
 
 export function projectRelativePath(projectDir: string, absolute: string): string | undefined {
-  const relative = path.relative(projectDir, absolute);
-  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
-    return undefined;
-  }
+  const relative = relativeWithin(projectDir, absolute);
+  if (relative === undefined) return undefined;
   const posix = relative.length === 0 ? "." : relative.split(path.sep).join("/");
   return ViewerPathSchema.safeParse(posix).success ? posix : undefined;
 }

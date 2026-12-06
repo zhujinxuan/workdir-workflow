@@ -10,6 +10,8 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
    ```
 
    Use the returned dated folder name for `$delivery_folder`. The full folder name is at most 40 characters. `deliverable/` points to the Build's `out/`; `verification/` holds separate Verify Links. A Delivery cannot be repointed to a different Build. Multiple sends of the same Delivery get separate ledger entries, not duplicated folders.
+
+   If writing `delivery.yaml` fails, `attach-verify` rolls back the Link it just created so you can retry with the same name. It does not overwrite or remove an existing file or directory.
 2. If sending an archive, pack real bytes (ZIP by default; use `--format 7z` for 7z). Use `--include-verify` only when the send should include the attached Verify evidence. Pack prints the absolute archive path and SHA-256 digest (JSON: `bundleAbsPath` and `bundleSha256`); it does not record or send anything.
 
    ```bash
@@ -20,7 +22,7 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
 
    Pass `--bundle` only if an archive was actually sent, using the exact file sent. Dispatch hashes that file rather than trusting a supplied digest. Add `--include-verify` to dispatch to attest that the archive included Verify evidence. A send without an archive omits both flags.
 
-   Pack never replaces an existing file or reuses an archive path already recorded in the Project, even after pruning. To pack again, use `--dest` with a new path inside this Delivery's `outbound/` or outside the managed workdirs. Pruning `outbound/` does not remove canonical Package bytes or send records. Use a default app for recipient formats that the Viewer cannot preview.
+   Pack publishes only the completed archive and never replaces an existing file or reuses an archive path already recorded in the Project, even after pruning. On filesystems such as FAT and exFAT, an exclusive same-volume rename publishes the archive without a hardlink. If the destination supports neither exclusive rename nor hardlinks, pack fails without exposing a partial archive. To pack again, use `--dest` with a new path inside this Delivery's `outbound/` or outside the managed workdirs. Pruning `outbound/` does not remove canonical Package bytes or send records. Use a default app for recipient formats that the Viewer cannot preview.
 3. On user direction, set or update a Current Slot for one authoritative `Build` or official `Source`. Use a multi-input Build when several disciplines should form one baseline; do not put unmanaged assets in the Project Registry.
 
    ```bash
@@ -36,4 +38,4 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
 
 - Start `wpkg project view [project]` to inspect the timeline, Star-Map, Package evidence, or dispatch history. The printed loopback URL is session-local; stop the foreground process with Ctrl+C. The Viewer has lightweight inline previews and bounded table/map previews; larger/unsupported artifacts go to an OS app. OS handoffs are confined to Project paths.
 - `wpkg project retitle "$pkg_ref" "$new_title"` updates README H1 across all Case copies of the same ID in this Project. If the target is `delivery:<folder>`, it changes Delivery display metadata only. IDs, paths, and Links stay fixed.
-- After a Project move, run `wpkg project doctor` to inspect Link drift. Relative directory symlinks can survive moves; Windows falls back to absolute-target junctions if needed. If repair is intended, run `wpkg project repair-links` and check the affected paths. It validates recorded Package identities and refuses to overwrite real files/directories. Doctor and the Viewer never repair Links.
+- After a Project move or loss of a public Slot Link, run `wpkg project doctor` to inspect drift. Relative directory symlinks can survive moves; Windows falls back to absolute-target junctions if needed. `wpkg project repair-links` validates recorded Package identities and rebuilds a missing public Slot Link from its recorded active selection. If the selection itself is missing, repair refuses to guess from retained generations. It never replaces real files/directories. Doctor and the Viewer never repair Links.

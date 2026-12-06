@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { CliEnvelopeSchema, CliErrorDetailSchema, CliInformationalResultSchema } from "../src/schemas/cli.ts";
 import { WpkgConfigSchema } from "../src/schemas/config.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -80,6 +80,32 @@ describe("wpkg scaffold and case new", () => {
     expect(res.stdout).toContain("case");
     expect(res.stdout).toContain("pkg");
     expect(res.stdout).toContain("blob");
+  });
+
+  test("help and version retain their human text in one strict JSON success envelope", () => {
+    const cwd = makeTempDir();
+    for (const args of [["--help"], ["pkg", "draft", "--help"], ["--version"]]) {
+      const human = runWpkg(args, { cwd });
+      const json = runWpkg([...args, "--json"], { cwd });
+      expect(human.exitCode).toBe(0);
+      expect(json.exitCode).toBe(0);
+      expect(json.stderr).toBe("");
+      const envelope = CliEnvelopeSchema.parse(JSON.parse(json.stdout));
+      expect(envelope.ok).toBe(true);
+      expect(CliInformationalResultSchema.parse(envelope.data).text).toBe(human.stdout);
+    }
+  });
+
+  test("Dispatch bundle fact errors require exact bundle and dispatch fields", () => {
+    const valid = { code: "BUNDLE_FACT_MISMATCH", message: "Bundle differs from its prior send", details: { bundle: "archive.zip", dispatchId: "d01" } };
+    expect(CliErrorDetailSchema.parse(valid)).toEqual(valid);
+    for (const details of [
+      { bundle: "archive.zip" },
+      { bundle: "archive.zip", dispatchId: "d1" },
+      { bundle: "archive.zip", dispatchId: "d01", unexpected: true },
+    ]) {
+      expect(CliErrorDetailSchema.safeParse({ ...valid, details }).success).toBe(false);
+    }
   });
 
   test("wpkg case new creates <root>/<project>/<YYYY-MM-DD>-<slug>/{drafts,store} and returns --json envelope with exit 0", () => {

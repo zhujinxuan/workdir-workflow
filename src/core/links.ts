@@ -68,6 +68,14 @@ export function isDirectoryLink(linkPath: string): boolean {
   return stat !== undefined && stat.isSymbolicLink();
 }
 
+/** Read stored Link text without following the target, normalizing Win32 namespace prefixes. */
+export function readDirectoryLinkTarget(linkPath: string): string {
+  const target = fs.readlinkSync(linkPath);
+  return process.platform === "win32"
+    ? target.replace(/^(?:\\\\\?\\|\\\?\?\\)UNC\\/i, "\\\\").replace(/^(?:\\\\\?\\|\\\?\?\\)/, "")
+    : target;
+}
+
 export function assertNotRealPathConflict(linkPath: string): void {
   const resolved = path.resolve(linkPath);
   const stat = lstatOrUndefined(resolved);

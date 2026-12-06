@@ -202,6 +202,40 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     expect(fs.readFileSync(blobPath)).toEqual(stored);
   });
 
+  test.each(["cache", "mirror"])("ingest preflights later %s destinations before publishing any Source bytes", (target) => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    const cache = path.join(workdirsRoot, ".wpkg-blobs");
+    const mirror = path.join(tmp, "mirror");
+    const keep = path.join(tmp, ".keep");
+    fs.writeFileSync(keep, "");
+    const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: { rustfsRoot: mirror, rustfsKeepPath: keep } });
+    const caseDir = setupCase(tmp, "kangping", "preflight", config);
+    const source = path.join(tmp, "source");
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, "a.txt"), "first Source entry");
+    fs.writeFileSync(path.join(source, "z.txt"), "last Source entry");
+
+    const frozen = path.join(tmp, "frozen");
+    fs.mkdirSync(frozen);
+    fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
+    const lastHex = createHash("sha256").update("last Source entry").digest("hex");
+    const shard = path.join(target === "cache" ? cache : mirror, "sha256", lastHex.slice(0, 2));
+    fs.mkdirSync(path.dirname(shard), { recursive: true });
+    fs.symlinkSync(frozen, shard, process.platform === "win32" ? "junction" : "dir");
+
+    const result = runWpkg(
+      ["pkg", "ingest", "blocked", "--from", source, "--case", caseDir, "--json", "--config", config],
+      { cwd: tmp },
+    );
+    expect(result.exitCode).toBe(2);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
+    expect(fs.readdirSync(path.join(target === "cache" ? cache : mirror, "sha256"))).toEqual([path.basename(shard)]);
+    expect(fs.existsSync(target === "cache" ? mirror : cache)).toBe(false);
+    expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+  });
+
   test("directory ingest preserves relative POSIX paths, auto-detects Case from cwd, refuses empty/missing source, and blocks frozen v1-v4 --from/--case", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");

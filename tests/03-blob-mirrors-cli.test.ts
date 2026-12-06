@@ -69,6 +69,46 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
   return CaseNewResultSchema.parse(env.data).caseDir;
 }
 
+function blobFixture(online: boolean) {
+  const tmp = makeTempDir();
+  const workdirsRoot = path.join(tmp, "workdirs");
+  const cacheRoot = path.join(workdirsRoot, ".wpkg-blobs");
+  const mirror = path.join(tmp, "mirror");
+  const keep = path.join(tmp, ".keep");
+  if (online) fs.writeFileSync(keep, "");
+  const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: { rustfsRoot: mirror, rustfsKeepPath: keep } });
+  const caseDir = setupCase(tmp, "kangping", "blob-fixture", config);
+  const run = (args: readonly string[], options?: Parameters<typeof runWpkg>[1]) =>
+    runWpkg([...args, "--json", "--config", config], { cwd: tmp, ...options });
+  const ingest = (slug: string, rel: string, content: string) => {
+    const source = path.join(tmp, slug);
+    const file = path.join(source, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+    const result = run(["pkg", "ingest", slug, "--from", source, "--case", caseDir]);
+    expect(result.exitCode).toBe(0);
+    const data = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
+    const hex = data.manifest.outputs[0]!.sha256.slice("sha256:".length);
+    const blobRel = path.join("sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
+    return {
+      ...data,
+      out: path.join(data.storeDir, "out", rel),
+      local: path.join(cacheRoot, blobRel),
+      remote: path.join(mirror, blobRel),
+    };
+  };
+  return { tmp, workdirsRoot, cacheRoot, mirror, keep, caseDir, run, ingest };
+}
+
+function makeFrozenTree(parent: string): string {
+  const frozen = path.join(parent, "legacy");
+  fs.mkdirSync(frozen);
+  fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
+  return frozen;
+}
+
+const dirLink = process.platform === "win32" ? "junction" : "dir";
+
 // Supply OS discovery output to the CLI subprocess, never infer identity from fixture markers.
 function mountOptions(
   cwd: string,
@@ -417,6 +457,61 @@ describe("wpkg blob status and wpkg blob push", () => {
     expect(stSynced.onlineMirrorCount).toBe(2);
     expect(stSynced.unsyncedBlobCount).toBe(0);
   });
+
+  test("push preflights every mirror destination, including a later missing leaf under a junction", () => {
+    const { tmp, keep, caseDir, run, ingest } = blobFixture(false);
+    const first = ingest("a-source", "a.txt", "first Source entry");
+    const later = ingest("z-source", "z.txt", "last Source entry");
+    const frozen = makeFrozenTree(tmp);
+    const shard = path.dirname(path.dirname(later.remote));
+    fs.mkdirSync(path.dirname(shard), { recursive: true });
+    fs.symlinkSync(frozen, shard, dirLink);
+    fs.writeFileSync(keep, "");
+
+    const result = run(["blob", "push", caseDir]);
+    expect(result.exitCode).toBe(2);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.existsSync(first.remote)).toBe(false);
+    expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+  });
+
+  test("push detects a frozen ancestor beneath the configured root when its fallback target is missing", () => {
+    const { tmp, workdirsRoot, run } = blobFixture(false);
+    const frozen = makeFrozenTree(tmp);
+    fs.symlinkSync(frozen, path.join(workdirsRoot, "history"), dirLink);
+
+    const result = run(["blob", "push", path.join("history", "missing")]);
+    expect(result.exitCode).toBe(2);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+  });
+
+  test.each([
+    { scope: "global", replacement: "broken copy!" },
+    { scope: "case", replacement: "short" },
+  ])("$scope push never publishes a staged copy with a bad digest or size", ({ scope, replacement }) => {
+    const { tmp, keep, caseDir, run, ingest } = blobFixture(false);
+    const data = ingest("raw", "data.bin", "source bytes");
+    fs.writeFileSync(keep, "");
+    const preload = path.join(tmp, "damage-copy.mjs");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      const copy = fs.copyFileSync;
+      fs.copyFileSync = (from, to, ...rest) => {
+        copy(from, to, ...rest);
+        if (from === ${JSON.stringify(data.local)}) {
+          fs.chmodSync(to, 0o666);
+          fs.writeFileSync(to, ${JSON.stringify(replacement)});
+        }
+      };
+    `);
+
+    const result = run(["blob", "push", ...(scope === "case" ? [caseDir] : [])], { preload });
+    expect(result.exitCode).toBe(4);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("MIRROR_WRITE_ERROR");
+    expect(fs.readdirSync(path.dirname(data.remote))).toEqual([]);
+    expect(fs.readFileSync(data.local, "utf8")).toBe("source bytes");
+  });
 });
 
 describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", () => {
@@ -743,6 +838,78 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
       expect(fs.statSync(blob).mode & 0o222).toBe(0);
     },
   );
+
+  test.each(["cache", "out", "missing-out"])("prune checks all %s candidates before unlinking the oldest one", (target) => {
+    const { tmp, caseDir, run, ingest } = blobFixture(true);
+    const first = ingest("a-source", "a.txt", "first Source entry");
+    const later = ingest("z-source", "nested/z.txt", "last Source entry");
+    const early = new Date("2021-01-01T00:00:00Z");
+    const late = new Date("2022-01-01T00:00:00Z");
+    fs.utimesSync(first.local, early, early);
+    fs.utimesSync(later.local, late, late);
+    let frozen: string;
+    if (target === "cache") {
+      frozen = path.dirname(later.local);
+      fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
+    } else {
+      frozen = makeFrozenTree(tmp);
+      const nested = path.dirname(later.out);
+      if (target === "missing-out") {
+        fs.chmodSync(later.out, 0o666);
+        fs.unlinkSync(later.out);
+      }
+      fs.renameSync(nested, path.join(frozen, "nested"));
+      fs.symlinkSync(path.join(frozen, "nested"), nested, dirLink);
+    }
+
+    const result = run(["blob", "prune", "--case", caseDir, "--budget", "0B"]);
+    expect(result.exitCode).toBe(2);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.readFileSync(first.out, "utf8")).toBe("first Source entry");
+    expect(fs.readFileSync(first.local, "utf8")).toBe("first Source entry");
+    if (target === "missing-out") {
+      expect(fs.existsSync(later.out)).toBe(false);
+    } else {
+      expect(fs.readFileSync(later.out, "utf8")).toBe("last Source entry");
+    }
+    expect(fs.readFileSync(later.local, "utf8")).toBe("last Source entry");
+  });
+
+  test.each(["verified-copy", "changed-copy", "changed-hardlink", "outside-link"])(
+    "prune removes only verified in-scope bytes (%s)",
+    (variant) => {
+      const { tmp, run, ingest } = blobFixture(true);
+      const data = ingest("raw", "nested/data.bin", "source bytes");
+      let expected = "source bytes";
+      let materialization = data.out;
+      if (variant === "outside-link") {
+        const outside = path.join(tmp, "unmanaged");
+        fs.renameSync(path.dirname(data.out), outside);
+        fs.symlinkSync(outside, path.dirname(data.out), dirLink);
+        materialization = path.join(outside, path.basename(data.out));
+      } else {
+        fs.chmodSync(data.out, 0o666);
+        if (variant !== "changed-hardlink") fs.unlinkSync(data.out);
+        if (variant !== "verified-copy") expected = "edited bytes";
+        fs.writeFileSync(data.out, expected);
+      }
+
+      const result = run(["blob", "prune", "--budget", "0B"]);
+      expect(result.exitCode).toBe(0);
+      const outcome = BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
+      expect(fs.readFileSync(data.remote, "utf8")).toBe("source bytes");
+      if (variant === "verified-copy") {
+        expect(outcome).toMatchObject({ status: "pruned", evictedBlobs: 1, unlinkedHardlinks: 1 });
+        expect(fs.existsSync(data.out)).toBe(false);
+        expect(fs.existsSync(data.local)).toBe(false);
+      } else {
+        expect(outcome).toMatchObject({ status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, dehydratedPackages: [] });
+        expect(outcome.advisories.join(" ")).toContain("Retained");
+        expect(fs.readFileSync(materialization, "utf8")).toBe(expected);
+        expect(fs.readFileSync(data.local, "utf8")).toBe(variant === "changed-hardlink" ? expected : "source bytes");
+      }
+    },
+  );
 });
 
 describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
@@ -875,6 +1042,54 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
     expect(fs.readFileSync(path.join(pkg2Data.storeDir, "out", "single.txt"), "utf8")).toBe(
       "single-source-bytes",
     );
+  });
+
+  test.each(["cache", "out"])("pull preflights later missing %s paths across the entire requested Case", (target) => {
+    const { tmp, caseDir, run, ingest } = blobFixture(true);
+    const first = ingest("a-source", "a.txt", "first Source entry");
+    const later = ingest("z-source", "nested/z.txt", "last Source entry");
+    expect(run(["blob", "prune", "--budget", "0B"]).exitCode).toBe(0);
+    const frozen = makeFrozenTree(tmp);
+    const missingParent = target === "cache" ? path.dirname(later.local) : path.dirname(later.out);
+    fs.rmdirSync(missingParent);
+    fs.symlinkSync(frozen, missingParent, dirLink);
+
+    const result = run(["blob", "pull", caseDir]);
+    expect(result.exitCode).toBe(2);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.existsSync(first.out)).toBe(false);
+    expect(fs.existsSync(first.local)).toBe(false);
+    expect(fs.existsSync(later.out)).toBe(false);
+    expect(fs.existsSync(later.local)).toBe(false);
+    expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+  });
+
+  test("pull checks the resolved package when lookup proceeds by ID rather than path", () => {
+    const { run, ingest } = blobFixture(true);
+    const data = ingest("raw", "data.bin", "source bytes");
+    expect(run(["blob", "prune", "--budget", "0B"]).exitCode).toBe(0);
+    fs.writeFileSync(path.join(data.storeDir, "workdir-dag.yaml"), "format: 4\n");
+
+    const result = run(["blob", "pull", data.pkgId]);
+    expect(result.exitCode).toBe(2);
+    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.existsSync(data.out)).toBe(false);
+    expect(fs.existsSync(data.local)).toBe(false);
+  });
+
+  test("prune and pull can still read an intact mirror in a frozen tree without writing to it", () => {
+    const { mirror, run, ingest } = blobFixture(true);
+    const data = ingest("raw", "data.bin", "source bytes");
+    fs.writeFileSync(path.join(mirror, "workdir-dag.yaml"), "format: 4\n");
+    const before = fs.statSync(data.remote);
+
+    expect(run(["blob", "prune", "--budget", "0B"]).exitCode).toBe(0);
+    expect(fs.existsSync(data.out)).toBe(false);
+    expect(run(["blob", "pull", data.pkgId]).exitCode).toBe(0);
+    expect(fs.readFileSync(data.out, "utf8")).toBe("source bytes");
+    expect(fs.statSync(data.remote).mtimeMs).toBe(before.mtimeMs);
+    expect(fs.readFileSync(data.remote, "utf8")).toBe("source bytes");
+    expect(fs.readFileSync(path.join(mirror, "workdir-dag.yaml"), "utf8")).toBe("format: 4\n");
   });
 });
 

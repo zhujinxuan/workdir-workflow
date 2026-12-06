@@ -23,6 +23,7 @@ Examples use the installed `wpkg` command. Otherwise invoke `bun "$SKILL/src/cli
 `<pkg_ref>` accepts a full `sha256:` Package ID, unique hexadecimal prefix, Store directory name, `delivery:<folder>`, or `current:<slot>` in the relevant scope. Resolve those references to full IDs for Recipe Input Slots; a mutable Current Slot is not a compute dependency.
 
 Human-readable output is default. Use `--json` for one structured command envelope. Exit codes: `0` success; `1` Doctor blocker or Self-Check failure; `2` usage, validation, or freeze refusal; `3` unmet precondition (for example dirty tool checkout or unavailable mirror); `4` I/O or corrupt state.
+With `--help --json` or `--version --json`, read the informational text from `data.text` in the success envelope.
 
 ## Produce and review
 

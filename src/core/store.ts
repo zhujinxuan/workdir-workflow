@@ -10,6 +10,7 @@ import {
   rehydratePackageIfNeeded,
   resolveWorkdirsRoot,
   storeBlobFromFile,
+  storeSourceBlobBatch,
   syncManifestBlobsToMirrors,
   unlinkReadOnlySafe,
   type MirrorSyncSummary,
@@ -25,6 +26,7 @@ import {
 } from "./hash.ts";
 import { walkPackageLineage } from "./lineage.ts";
 import { jcsStringify } from "./jcs.ts";
+import { removeDirectoryLink } from "./links.ts";
 import {
   assertValidSlug,
   findAllProjectPkgMatches,
@@ -186,6 +188,16 @@ function collectSourceFiles(fromAbs: string): SourceFileItem[] {
   return collected;
 }
 
+function unlinkSymlinkEntry(entry: string): void {
+  try {
+    fs.unlinkSync(entry);
+  } catch (err) {
+    if (process.platform !== "win32" || !(err instanceof Error && "code" in err && (err.code === "EPERM" || err.code === "EISDIR"))) throw err;
+    // Win32 requires RemoveDirectoryW for reparse entries of directory kind.
+    removeDirectoryLink(entry);
+  }
+}
+
 export function removeTreeForce(targetDir: string): void {
   const stat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
   if (stat === undefined) {
@@ -193,7 +205,7 @@ export function removeTreeForce(targetDir: string): void {
   }
   if (!stat.isDirectory()) {
     if (stat.isSymbolicLink()) {
-      fs.rmSync(targetDir, { force: true });
+      unlinkSymlinkEntry(targetDir);
     } else {
       unlinkReadOnlySafe(targetDir);
     }
@@ -204,7 +216,7 @@ export function removeTreeForce(targetDir: string): void {
     if (entry.isDirectory()) {
       removeTreeForce(child);
     } else if (entry.isSymbolicLink()) {
-      fs.rmSync(child, { force: true });
+      unlinkSymlinkEntry(child);
     } else {
       unlinkReadOnlySafe(child);
     }
@@ -232,14 +244,8 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   const workdirsRoot = path.resolve(caseDir, "..", "..");
 
   const sourceFiles = collectSourceFiles(fromAbs);
-  let newBlobCount = 0;
-  const sourceTree: TreeEntry[] = sourceFiles.map(({ srcPath, relPath }) => {
-    const blob = storeBlobFromFile(workdirsRoot, srcPath);
-    if (!blob.alreadyExisted) {
-      newBlobCount += 1;
-    }
-    return { path: relPath, size: blob.size, sha256: blob.sha256 };
-  });
+  const { sourceTree, newBlobCount, onlineMirrors } =
+    storeSourceBlobBatch(workdirsRoot, sourceFiles, input.config, input.env);
 
   const spec = SpecYamlSchema.parse({
     schema: "workdir-pkg-spec/v5",
@@ -280,7 +286,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
     const existingManifest = readStoreManifest(alloc.existingMatchPath);
     const mirrorSync =
       input.config !== undefined
-        ? syncManifestBlobsToMirrors(workdirsRoot, existingManifest.outputs, input.config, input.env)
+        ? syncManifestBlobsToMirrors(workdirsRoot, sourceTree, onlineMirrors)
         : undefined;
     return {
       status: "reused",
@@ -296,8 +302,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
     };
   }
 
-  const stagingDir = path.join(storeDir, `.staging-${slug}-${process.pid}`);
-  removeTreeForce(stagingDir);
+  const stagingDir = fs.mkdtempSync(path.join(storeDir, ".staging-"));
 
   const finalStoreDir = path.join(storeDir, alloc.dirName);
   let manifest: PackageManifest;
@@ -354,7 +359,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
 
   const mirrorSync =
     input.config !== undefined
-      ? syncManifestBlobsToMirrors(workdirsRoot, manifest.outputs, input.config, input.env)
+      ? syncManifestBlobsToMirrors(workdirsRoot, manifest.outputs, onlineMirrors)
       : undefined;
 
   return {

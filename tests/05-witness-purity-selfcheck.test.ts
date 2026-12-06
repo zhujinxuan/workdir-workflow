@@ -6,7 +6,7 @@ import YAML from "yaml";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { DraftCreateResultSchema, DraftRunResultSchema, RunWitnessSchema, SealResultSchema } from "../src/schemas/draft.ts";
-import { PackageManifestSchema } from "../src/schemas/package.ts";
+import { PackageManifestSchema, SelfCheckSchema, type SelfCheck } from "../src/schemas/package.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli", "wpkg.ts");
@@ -607,6 +607,93 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
     expect(hostedRunData.selfCheck?.stdout_tail.trim()).toBe("hosted check ok");
   });
 
+  test("Self-Check redacts required env values before truncating successful and failing diagnostics", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    fs.mkdirSync(root);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root });
+    const caseDir = setupCase(tmp, "kangping", "check-secrets", configPath);
+    const draft = createDraft(caseDir, "check-secrets", configPath, tmp, "hosted");
+    const short = "fake-check-secret";
+    const boundary = "BOUNDARY_TOKEN";
+    const long = `${short}[a+b]温度${boundary}`;
+    const stdoutEnd = "|stdout-end|";
+    const stderrEnd = "|stderr-end|";
+    const padding = 4096 - Buffer.byteLength(boundary + stdoutEnd, "utf8");
+    const env = { WPKG_TEST_CHECK_SHORT: short, WPKG_TEST_CHECK_LONG: long };
+    const flags = ["--case", caseDir, "--config", configPath];
+
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "system", name: "bun" },
+        env_required: Object.keys(env),
+        commands: [["bun", "-e", "require('node:fs').writeFileSync(process.argv[1]+'/data.txt','data')", "{out}"]],
+      },
+    }));
+    fs.writeFileSync(path.join(draft.draftDir, "check.py"), [
+      "import os, sys",
+      "short = os.environ['WPKG_TEST_CHECK_SHORT']",
+      "long = os.environ['WPKG_TEST_CHECK_LONG']",
+      `sys.stdout.buffer.write((long + 'a' * ${padding} + '${stdoutEnd}').encode('utf-8'))`,
+      `sys.stderr.buffer.write(('b' * 5000 + short + ' ' + long + '${stderrEnd}').encode('utf-8'))`,
+      "sys.exit(int(os.environ.get('WPKG_TEST_CHECK_EXIT', '0')))",
+    ].join("\n"));
+
+    const assertRedacted = (receipt: SelfCheck) => {
+      expect(receipt.stdout_tail).toContain("<REDACTED>");
+      expect(receipt.stdout_tail.endsWith(stdoutEnd)).toBe(true);
+      expect(receipt.stderr_tail.endsWith(`<REDACTED> <REDACTED>${stderrEnd}`)).toBe(true);
+      for (const tail of [receipt.stdout_tail, receipt.stderr_tail]) {
+        expect(tail).not.toContain(short);
+        expect(tail).not.toContain(boundary);
+        expect(Buffer.byteLength(tail, "utf8")).toBeLessThanOrEqual(4096);
+      }
+    };
+
+    const ran = runWpkg(["pkg", "draft", "run", draft.draftId, "--check", "--json", ...flags], { cwd: tmp, env });
+    expect(ran.exitCode).toBe(0);
+    assertRedacted(SelfCheckSchema.parse(DraftRunResultSchema.parse(parseEnvelope(ran.stdout).data).selfCheck));
+    const sealArgs = ["pkg", "seal", draft.draftId, ...flags];
+    const failOptions = { cwd: tmp, env: { ...env, WPKG_TEST_CHECK_EXIT: "7" } };
+    const failed = runWpkg([...sealArgs, "--json"], failOptions);
+    expect(failed.exitCode).toBe(1);
+    const error = parseEnvelope(failed.stdout).error;
+    expect(error?.code).toBe("SELF_CHECK_FAILED");
+    expect(error?.message).toContain(`<REDACTED> <REDACTED>${stderrEnd}`);
+    const failureReceipt = SelfCheckSchema.parse(error?.details);
+    expect(failureReceipt.exit_code).toBe(7);
+    assertRedacted(failureReceipt);
+    const humanFailure = runWpkg(sealArgs, failOptions);
+    expect(humanFailure.exitCode).toBe(1);
+    expect(humanFailure.stderr).toContain(`<REDACTED> <REDACTED>${stderrEnd}`);
+    expect(humanFailure.stderr).not.toContain(short);
+    expect(humanFailure.stderr).not.toContain(boundary);
+
+    const markerCollision = runWpkg([...sealArgs, "--json"], {
+      ...failOptions,
+      env: { ...failOptions.env, WPKG_TEST_CHECK_SHORT: "<REDACTED>" },
+    });
+    expect(markerCollision.exitCode).toBe(1);
+    const collision = parseEnvelope(markerCollision.stdout).error;
+    expect(collision?.code).toBe("SELF_CHECK_FAILED");
+    expect(SelfCheckSchema.parse(collision?.details).stderr_tail).toBe("");
+    expect(markerCollision.stdout).not.toContain("<REDACTED>");
+
+    const sealed = runWpkg([...sealArgs, "--json"], { cwd: tmp, env });
+    expect(sealed.exitCode).toBe(0);
+    const result = SealResultSchema.parse(parseEnvelope(sealed.stdout).data);
+    assertRedacted(SelfCheckSchema.parse(result.selfCheck));
+    const manifest = fs.readFileSync(path.join(result.storeDir, "manifest.json"), "utf8");
+    expect(manifest).not.toContain(short);
+    expect(manifest).not.toContain(boundary);
+    expect(PackageManifestSchema.parse(JSON.parse(manifest)).self_check).toEqual(result.selfCheck);
+  });
+
   test("Seal rejects a mutating Self-Check and can retry without redoing compute", () => {
     const tmp = makeTempDir();
     const root = path.join(tmp, "workdirs");
@@ -658,6 +745,50 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
     );
     expect(fs.readFileSync(counter, "utf8")).toBe("run\n");
     expect(fs.existsSync(draft.draftDir)).toBe(false);
+  });
+
+  test("Seal refuses recursive staging cleanup when a Self-Check creates a nested frozen tree", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    fs.mkdirSync(root);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root });
+    const caseDir = setupCase(tmp, "kangping", "check-frozen", configPath);
+    const draft = createDraft(caseDir, "check-frozen", configPath, tmp, "hosted");
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "system", name: "bun" },
+        commands: [["bun", "-e", "require('node:fs').writeFileSync(process.argv[1]+'/data.txt','data')", "{out}"]],
+      },
+    }));
+    fs.writeFileSync(path.join(draft.draftDir, "check.py"), [
+      "import os",
+      "from pathlib import Path",
+      "work = Path(os.environ['WPKG_DRAFT_DIR']) / 'work'",
+      "legacy = work / 'zzz' / 'frozen'",
+      "legacy.mkdir(parents=True)",
+      "(work / 'aaa-scratch.txt').write_text('untouched scratch')",
+      "(legacy / 'workdir-dag.yaml').write_text('untouched history')",
+    ].join("\n"));
+
+    const sealed = runWpkg(["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath], { cwd: tmp });
+    expect(sealed.exitCode).toBe(2);
+    expect(parseEnvelope(sealed.stdout).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.readFileSync(path.join(draft.draftDir, "out", "data.txt"), "utf8")).toBe("data");
+    const store = path.join(caseDir, "store");
+    const stages = fs.readdirSync(store);
+    expect(stages).toHaveLength(1);
+    const [staging] = stages;
+    if (staging === undefined) throw new Error("Expected the frozen staging tree to be intact");
+    const stage = path.join(store, staging);
+    expect(fs.existsSync(path.join(stage, "manifest.json"))).toBe(false);
+    expect(fs.readFileSync(path.join(stage, "out", "data.txt"), "utf8")).toBe("data");
+    expect(fs.readFileSync(path.join(stage, "work", "aaa-scratch.txt"), "utf8")).toBe("untouched scratch");
+    expect(fs.readFileSync(path.join(stage, "work", "zzz", "frozen", "workdir-dag.yaml"), "utf8")).toBe("untouched history");
   });
 
   test("Seal requires an intact cache hit and runs the current Draft Self-Check against cached bytes", () => {

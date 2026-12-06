@@ -47,6 +47,7 @@ import {
 } from "../schemas/package.ts";
 import { rehydratePackageIfNeeded } from "./blobs.ts";
 import { loadWpkgConfig } from "./config.ts";
+import { assertDraftTreeRemovable } from "./draft-freeze.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 import {
@@ -456,6 +457,7 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
       fs.writeFileSync(path.join(draftDir, "README.md"), `# ${input.title.trim()}\n`, "utf8");
     }
   } catch (err) {
+    assertDraftTreeRemovable(draftDir, input.cwd);
     removeTreeForce(draftDir);
     const reason = err instanceof Error ? err.message : String(err);
     throw new WpkgError(
@@ -528,6 +530,7 @@ export function listDrafts(input: ListDraftsInput): DraftListResult {
 export function discardDraft(input: DiscardDraftInput): DraftDiscardResult {
   const caseDir = resolveCaseDir(input.caseOption, input.cwd);
   const resolved = resolveDraftDir(caseDir, input.draftRef);
+  assertDraftTreeRemovable(resolved.draftDir, input.cwd);
   removeTreeForce(resolved.draftDir);
   return DraftDiscardResultSchema.parse({
     discarded: true,
@@ -865,7 +868,7 @@ function runPreflight(
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly configPath?: string;
   },
-  requireCleanRepo: boolean,
+  operation: "run" | "seal",
 ): PreflightContext {
   const { config } = loadWpkgConfig(input.configPath, input.env);
   const caseDir = resolveCaseDir(input.caseOption, input.cwd);
@@ -874,11 +877,18 @@ function runPreflight(
   const resolvedDraft = resolveDraftDir(caseDir, input.draftRef);
   assertNotFrozenLegacy([path.join(resolvedDraft.draftDir, "spec.yaml")], input.cwd);
   const { spec, role } = readDraftSpec(resolvedDraft.draftDir);
+  const outDir = path.join(resolvedDraft.draftDir, "out");
+
+  // Input resolution can rehydrate Source bytes. Check every cleanup target before that first write.
+  if (operation === "seal") assertDraftTreeRemovable(resolvedDraft.draftDir, input.cwd);
+  if (operation === "run" || fs.lstatSync(resolvedDraft.draftDir).isSymbolicLink()) {
+    assertDraftTreeRemovable(outDir, input.cwd);
+  }
 
   assertClosedDraftRoot(resolvedDraft.draftDir, spec.impl.mode);
   const { resolvedInputs, inputPackages } = resolveDraftInputs(caseDir, spec, config, input.env, workdirsRoot);
   assertEnvRequired(spec.impl.env_required, input.env);
-  const runtime = resolveRuntime(spec.impl.runtime, config, requireCleanRepo);
+  const runtime = resolveRuntime(spec.impl.runtime, config, operation === "seal");
   const hermeticity = deriveHermeticity(spec.impl.runtime.kind, spec.impl.externals);
 
   return {
@@ -894,7 +904,7 @@ function runPreflight(
     hermeticity,
     configDir: path.join(resolvedDraft.draftDir, "config"),
     scriptsDir: path.join(resolvedDraft.draftDir, "scripts"),
-    outDir: path.join(resolvedDraft.draftDir, "out"),
+    outDir,
     workDir: path.join(resolvedDraft.draftDir, "work"),
   };
 }
@@ -1098,15 +1108,27 @@ function executeRecipe(
 
 const SELF_CHECK_TAIL_MAX_BYTES = 4096;
 
-function truncateUtf8Tail(raw: Uint8Array | undefined, maxBytes = SELF_CHECK_TAIL_MAX_BYTES): string {
-  if (raw === undefined || raw.byteLength === 0) {
-    return "";
+function selfCheckTail(raw: Uint8Array | undefined, secretPattern: RegExp | undefined): string {
+  if (raw === undefined || raw.byteLength === 0) return "";
+  let buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (secretPattern !== undefined) {
+    // Redact the full stream first: a byte-tail boundary can bisect a secret.
+    const text = buf.toString("utf8");
+    const redacted = text.replace(secretPattern, "<REDACTED>");
+    // A required value can itself be the marker, or cross a replacement boundary.
+    // Omit that stream rather than persisting a value introduced by redaction.
+    const markerLeaks = secretPattern.test(redacted);
+    secretPattern.lastIndex = 0;
+    if (markerLeaks) return "";
+    if (redacted === text) {
+      if (buf.byteLength <= SELF_CHECK_TAIL_MAX_BYTES) return text;
+    } else {
+      if (Buffer.byteLength(redacted, "utf8") <= SELF_CHECK_TAIL_MAX_BYTES) return redacted;
+      buf = Buffer.from(redacted, "utf8");
+    }
   }
-  const buf = Buffer.from(raw);
-  if (buf.byteLength <= maxBytes) {
-    return buf.toString("utf8");
-  }
-  let start = buf.byteLength - maxBytes;
+  if (buf.byteLength <= SELF_CHECK_TAIL_MAX_BYTES) return buf.toString("utf8");
+  let start = buf.byteLength - SELF_CHECK_TAIL_MAX_BYTES;
   while (start < buf.byteLength && ((buf[start] ?? 0) & 0xc0) === 0x80) {
     start += 1;
   }
@@ -1123,6 +1145,17 @@ function runSelfCheckIfPresent(
   }
 
   const scriptSha256 = hashFileBytes(checkPyPath).sha256;
+  const secretValues = new Set<string>();
+  for (const name of pf.spec.impl.env_required ?? []) {
+    const value = env[name];
+    if (value !== undefined && value.length > 0) secretValues.add(value);
+  }
+  // When one value prefixes another, prefer the longer literal at each position.
+  const secretPattern = secretValues.size === 0 ? undefined : new RegExp(
+    [...secretValues].sort((a, b) => b.length - a.length).map((value) =>
+      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"),
+    "g",
+  );
   const baseEnv = sanitizeEnv(env);
   const childEnv: Record<string, string> = {
     ...baseEnv,
@@ -1145,7 +1178,7 @@ function runSelfCheckIfPresent(
   } catch (err) {
     const durationMs = Math.max(0, Math.round(performance.now() - startPerf));
     const checkedAt = new Date().toISOString();
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = selfCheckTail(Buffer.from(err instanceof Error ? err.message : String(err)), secretPattern);
     throw new WpkgError(
       EXIT_DOCTOR_OR_CHECK,
       "SELF_CHECK_FAILED",
@@ -1163,8 +1196,8 @@ function runSelfCheckIfPresent(
 
   const durationMs = Math.max(0, Math.round(performance.now() - startPerf));
   const checkedAt = new Date().toISOString();
-  const stdoutTail = truncateUtf8Tail(proc.stdout);
-  const stderrTail = truncateUtf8Tail(proc.stderr);
+  const stdoutTail = selfCheckTail(proc.stdout, secretPattern);
+  const stderrTail = selfCheckTail(proc.stderr, secretPattern);
   const exitCode = proc.exitCode >= 0 ? proc.exitCode : 1;
 
   if (exitCode !== 0) {
@@ -1287,7 +1320,7 @@ function hasValidCleanWitness(
 }
 
 export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
-  const pf = runPreflight(input, false);
+  const pf = runPreflight(input, "run");
   const configTree = hashDirectoryTree(pf.configDir);
   const resolvedImpl = buildResolvedImpl(pf);
   const preIdentity = buildPreIdentity(pf, configTree, resolvedImpl);
@@ -1374,7 +1407,7 @@ function stageDraftFiles(pf: PreflightContext, stagingDir: string, outDir: strin
 const OUTBOUND_ARCHIVE = /\.(?:zip|7z|rar|tar(?:\.(?:gz|bz2|xz|zst))?|tgz|tbz2?|txz|tzst)$/i;
 
 export function sealDraft(input: SealDraftInput): SealResult {
-  const pf = runPreflight(input, true);
+  const pf = runPreflight(input, "seal");
   const lineage = walkPackageLineage(pf.inputPackages.values());
   let maxInputDepth = 0;
   for (const node of lineage.values()) maxInputDepth = Math.max(maxInputDepth, node.depth);
@@ -1400,6 +1433,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
     if (!witnessUsed) {
       removeRunWitness(draftDir);
       executeRecipe(pf, input.env);
+      assertDraftTreeRemovable(draftDir, input.cwd);
       if (runtimeDrifted(pf.runtime)) {
         throw new WpkgError(EXIT_PRECONDITION, "RUNTIME_CHANGED", "The external checkout changed during Recipe execution.");
       }
@@ -1444,6 +1478,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
   let selfCheck: SelfCheck | undefined;
   if (manifest === undefined || fs.existsSync(path.join(draftDir, "check.py"))) {
     const stagingDir = fs.mkdtempSync(path.join(pf.storeDir, `.staging-${meta.slug}-${process.pid}-`));
+    let stagingRemovable = false;
     try {
       // Never give a check writable paths to the Draft's witnessed bytes or the cached Store.
       const staged = stageDraftFiles(pf, stagingDir, cachePath === undefined ? pf.outDir : path.join(cachePath, "out"));
@@ -1454,6 +1489,9 @@ export function sealDraft(input: SealDraftInput): SealResult {
         })
         : [];
       selfCheck = runSelfCheckIfPresent(staged, input.env);
+      assertDraftTreeRemovable(stagingDir, input.cwd);
+      stagingRemovable = true;
+      if (selfCheck !== undefined) assertDraftTreeRemovable(draftDir, input.cwd);
       removeTreeForce(staged.workDir);
       const candidate = PackageManifestSchema.parse({
         schema: "workdir-pkg-manifest/v5",
@@ -1508,6 +1546,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
         { draftId: meta.draft_id, finalStoreDir },
       );
     } finally {
+      if (!stagingRemovable) assertDraftTreeRemovable(stagingDir, input.cwd);
       removeTreeForce(stagingDir);
     }
   }

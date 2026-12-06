@@ -220,9 +220,8 @@ function readSlotPkgId(projectDir: string, slotName: string): Sha256Prefixed {
   }
   const slotDir = path.join(path.resolve(projectDir), "registry", "current", slot);
   const slotYamlPath = path.join(slotDir, "slot.yaml");
-  assertNotFrozenLegacy([slotYamlPath], projectDir);
   const storage = resolveSlotStorage(slotDir);
-  if (storage !== undefined) assertNotFrozenLegacy([path.join(storage.dir, "slot.yaml")], projectDir);
+  assertNotFrozenLegacy([storage === undefined ? slotYamlPath : path.join(storage.dir, "slot.yaml")], projectDir);
   const snapshot = readSlotSnapshot(slotDir, storage);
   if (snapshot === undefined) {
     throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current slot "${slot}" not found at ${slotYamlPath}.`, { slot, slotYamlPath });

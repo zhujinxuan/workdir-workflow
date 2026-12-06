@@ -4,6 +4,7 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { getBlobPath, getBlobStoreRoot, getMirrorBlobPath } from "../core/blobs.ts";
+import { pathContains } from "../core/path-containment.ts";
 import { PackageManifestSchema, type TreeEntry } from "../schemas/package.ts";
 import { resolveViewerPath, ViewerPathError } from "./paths.ts";
 import { runPreviewWorker } from "./preview-worker.ts";
@@ -76,20 +77,15 @@ async function assertMissingMember(projectDir: string, relative: string, package
   throw new ViewerPathError(404, "The target does not exist");
 }
 
-function isWithin(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
-}
-
 async function inspectBlob(
   root: string, candidate: string, output: TreeEntry, signal: AbortSignal | undefined, parentRoot?: string,
 ): Promise<ResolvedArtifact | "missing" | "corrupt"> {
   try {
     signal?.throwIfAborted();
     const canonicalRoot = await realpath(root);
-    if (parentRoot !== undefined && !isWithin(await realpath(parentRoot), canonicalRoot)) return "corrupt";
+    if (parentRoot !== undefined && !pathContains(await realpath(parentRoot), canonicalRoot)) return "corrupt";
     const absolute = await realpath(path.join(canonicalRoot, path.relative(root, candidate)));
-    if (!isWithin(canonicalRoot, absolute)) return "corrupt";
+    if (!pathContains(canonicalRoot, absolute)) return "corrupt";
     const before = await stat(absolute);
     if (!before.isFile() || before.size !== output.size) return "corrupt";
 

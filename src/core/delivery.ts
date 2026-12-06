@@ -34,13 +34,14 @@ import {
 import type { Sha256Prefixed } from "../schemas/package.ts";
 import { assertArchiveSignature, publishOutboundArchive } from "./archive.ts";
 import { formatLocalDatePrefix } from "./case.ts";
-import { assertReplaceableSlot, installSlotGeneration, publishSlotGeneration, readSlotSnapshot, resolveSlotStorage, withSlotWriter } from "./current-slot.ts";
+import { assertReplaceableSlot, installSlotGeneration, listSlotNames, readSlotSnapshot, repairSlotPointers, resolveSlotStorage, withSlotWriter } from "./current-slot.ts";
 import { WpkgError } from "./exit.ts";
 import { withFileLock } from "./file-lock.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 import { computePackageHashesAndId, hashFileBytes, stripSha256Prefix } from "./hash.ts";
-import { assertNotRealPathConflict, createDirectoryLink, isDirectoryLink, replaceDirectoryLink } from "./links.ts";
+import { assertNotRealPathConflict, createDirectoryLink, isDirectoryLink, readDirectoryLinkTarget, removeDirectoryLink, replaceDirectoryLink } from "./links.ts";
 import { findMarkdownH1 } from "./markdown-heading.ts";
+import { pathContains, relativeWithin } from "./path-containment.ts";
 import {
   findAllProjectPkgMatches,
   isCaseDirectory,
@@ -275,7 +276,7 @@ export function writeYamlAtomic(filePath: string, payload: unknown): void {
   }
 }
 
-function updateDelivery<T extends { readonly delivery: DeliveryYaml }>(
+function updateDelivery<T extends { readonly delivery: DeliveryYaml; readonly rollback?: () => void }>(
   deliveryYamlPath: string,
   cwd: string,
   mutate: (existing: DeliveryYaml) => T,
@@ -290,7 +291,22 @@ function updateDelivery<T extends { readonly delivery: DeliveryYaml }>(
   }
   return withFileLock(lockPath, () => {
     const result = mutate(readDeliveryYaml(deliveryYamlPath));
-    writeYamlAtomic(deliveryYamlPath, result.delivery);
+    try {
+      writeYamlAtomic(deliveryYamlPath, result.delivery);
+    } catch (error) {
+      // Keep the writer lock until any newly created Link has been rolled back.
+      try {
+        result.rollback?.();
+      } catch (rollbackError) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT, "YAML_WRITE_ERROR",
+          `${reason} Verify Link rollback failed: ${rollbackReason}`, { filePath: deliveryYamlPath },
+        );
+      }
+      throw error;
+    }
     return result;
   });
 }
@@ -434,24 +450,22 @@ export function attachVerify(input: AttachVerifyInput): AttachVerifyResult {
         { folderName, verificationName },
       );
     }
+    const delivery = DeliveryYamlSchema.parse({
+      ...existing,
+      verifications: [
+        ...existing.verifications,
+        {
+          name: verificationName,
+          pkg_id: resolved.pkgId,
+          relpath: toPosixRelPath(deliveryDir, targetOutDir),
+          attached_at: (input.now ?? new Date()).toISOString(),
+        },
+      ],
+    });
     const linkResult = createDirectoryLink(targetOutDir, verificationLink, {
       ...(input.env !== undefined ? { env: input.env } : {}),
     });
-    return {
-      linkResult,
-      delivery: DeliveryYamlSchema.parse({
-        ...existing,
-        verifications: [
-          ...existing.verifications,
-          {
-            name: verificationName,
-            pkg_id: resolved.pkgId,
-            relpath: toPosixRelPath(deliveryDir, targetOutDir),
-            attached_at: (input.now ?? new Date()).toISOString(),
-          },
-        ],
-      }),
-    };
+    return { linkResult, delivery, rollback: () => removeDirectoryLink(verificationLink) };
   });
 
   return AttachVerifyResultSchema.parse({
@@ -486,11 +500,6 @@ function assertNonEmptyTrimmed(value: string, fieldName: string): string {
     );
   }
   return trimmed;
-}
-
-function isInside(directory: string, candidate: string): boolean {
-  const rel = path.relative(directory, candidate);
-  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function resolveExistingAncestors(candidate: string): string {
@@ -594,9 +603,9 @@ export function recordDispatch(input: RecordDispatchInput): DispatchResult {
           { bundle: bundleAbsPath, dispatchId: prior.id },
         );
       }
-      const realDelivery = fs.realpathSync.native(deliveryDir);
+      const relative = relativeWithin(fs.realpathSync.native(deliveryDir), bundleAbsPath);
       bundleFacts = {
-        bundle_file: isInside(realDelivery, bundleAbsPath) ? toPosixRelPath(realDelivery, bundleAbsPath) : bundleAbsPath,
+        bundle_file: relative?.split(path.sep).join("/") ?? bundleAbsPath,
         bundle_sha256: sha256,
         included_verify: includedVerify,
       };
@@ -670,12 +679,13 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
   const outbound = path.join(deliveryDir, "outbound");
   const realOutbound = path.join(realProject, "deliveries", folderName, "outbound");
   const workdirs = path.resolve(input.config.defaultRoot);
-  const inOutbound = isInside(outbound, requested) && isInside(realOutbound, destAbs) &&
-    path.relative(realOutbound, destAbs) !== "" &&
-    path.relative(path.join(realOutbound, path.relative(outbound, requested)), destAbs) === "";
+  const lexicalMember = relativeWithin(outbound, requested);
+  const canonicalMember = relativeWithin(realOutbound, destAbs);
+  const inOutbound = lexicalMember !== undefined && canonicalMember !== undefined && canonicalMember !== "" &&
+    path.relative(path.join(realOutbound, lexicalMember), destAbs) === "";
   if (!inOutbound && (
-    isInside(projectDir, requested) || isInside(realProject, destAbs) ||
-    isInside(workdirs, requested) || isInside(resolveExistingAncestors(workdirs), destAbs) ||
+    pathContains(projectDir, requested) || pathContains(realProject, destAbs) ||
+    pathContains(workdirs, requested) || pathContains(resolveExistingAncestors(workdirs), destAbs) ||
     hasManagedAncestor(path.dirname(destAbs))
   )) {
     throw new WpkgError(
@@ -709,8 +719,8 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
     }
   }
   const { fileCount, sha256: bundleSha256 } = publishOutboundArchive(destAbs, format, trees);
-  const realDelivery = path.dirname(realOutbound);
-  const bundleFile = isInside(realDelivery, destAbs) ? toPosixRelPath(realDelivery, destAbs) : destAbs;
+  const archiveMember = relativeWithin(path.dirname(realOutbound), destAbs);
+  const bundleFile = archiveMember?.split(path.sep).join("/") ?? destAbs;
 
   return PackDeliveryResultSchema.parse({
     projectDir,
@@ -838,10 +848,11 @@ function repairSingleLink(options: RepairLinkPlan): RepairLinkItem {
     );
   }
 
-  const isHealthy =
-    isDirectoryLink(options.linkPath) &&
-    fs.existsSync(options.linkPath) &&
-    fs.realpathSync(options.linkPath) === fs.realpathSync(options.targetOutDir);
+  const written = readDirectoryLinkTarget(options.linkPath);
+  const linkTarget = path.resolve(path.dirname(options.linkPath), written);
+  const isHealthy = path.normalize(written) === written &&
+    (path.relative(linkTarget, options.targetOutDir) === "" || path.relative(linkTarget, fs.realpathSync(options.targetOutDir)) === "") &&
+    fs.existsSync(options.linkPath);
 
   if (isHealthy) {
     return {
@@ -932,19 +943,20 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
   const currentDir = path.join(projectDir, "registry", "current");
   assertNotFrozenLegacy([currentDir], input.cwd);
   const slots: string[] = [];
-  if (isDirectory(currentDir)) {
-    for (const name of fs.readdirSync(currentDir).sort()) {
-      const slotDir = path.join(currentDir, name);
-      const storage = resolveSlotStorage(slotDir);
-      if (storage === undefined) continue;
-      const record = path.join(storage.dir, "slot.yaml");
-      assertNotFrozenLegacy([record, path.join(storage.dir, "out")], input.cwd);
-      const snapshot = readSlotSnapshot(slotDir, storage);
-      if (snapshot === undefined) continue;
-      const target = path.resolve(slotDir, snapshot.slotData.pkg_relpath);
-      assertNotFrozenLegacy([target, path.join(path.dirname(target), "manifest.json")], input.cwd);
-      slots.push(slotDir);
+  for (const name of listSlotNames(currentDir, true)) {
+    const slotDir = path.join(currentDir, name);
+    const storage = resolveSlotStorage(slotDir);
+    if (storage === undefined) {
+      throw new WpkgError(EXIT_PRECONDITION, "SLOT_RECOVERY_UNPROVEN", `Cannot repair '${slotDir}': no exact committed generation is established. Leave existing files untouched.`, { slotDir });
     }
+    if (storage.kind === "managed") assertReplaceableSlot(slotDir, storage);
+    const record = path.join(storage.dir, "slot.yaml");
+    assertNotFrozenLegacy([record], input.cwd);
+    const snapshot = readSlotSnapshot(slotDir, storage);
+    if (snapshot === undefined) continue;
+    const target = path.resolve(slotDir, snapshot.slotData.pkg_relpath);
+    assertNotFrozenLegacy([target, path.join(path.dirname(target), "manifest.json")], input.cwd);
+    slots.push(slotDir);
   }
   for (const repair of deliveryRepairs) items.push(repairSingleLink(repair));
 
@@ -954,19 +966,22 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
       const snapshot = readSlotSnapshot(slotDir);
       if (snapshot === undefined) return undefined;
       const { storage, slotData } = snapshot;
+      if (storage.kind === "managed") assertReplaceableSlot(slotDir, storage);
+      const visibleMissing = fs.lstatSync(slotDir, { throwIfNoEntry: false }) === undefined;
       const sourceFile = path.join(storage.dir, "slot.yaml");
       const linkPath = path.join(storage.dir, "out");
       const targetOutDir = path.resolve(slotDir, slotData.pkg_relpath);
-      assertNotFrozenLegacy([sourceFile, linkPath, targetOutDir], input.cwd);
+      assertNotFrozenLegacy([sourceFile, targetOutDir], input.cwd);
       const repaired = repairSingleLink({
         sourceType: "current-slot", sourceFile, linkPath, targetOutDir, pkgId: slotData.pkg_id, ...options,
       });
-      if (storage.moved) publishSlotGeneration(slotDir, storage.dir, storage.kind, options);
+      const rebuiltPointer = repairSlotPointers(slotDir, storage, options);
+      const action: RepairLinkItem["action"] = rebuiltPointer ? (visibleMissing ? "created" : "repaired") : repaired.action;
       return {
         ...repaired,
         sourceFile: path.join(slotDir, "slot.yaml"),
         linkPath: path.join(slotDir, "out"),
-        action: storage.moved ? "repaired" as const : repaired.action,
+        action,
       };
     });
     if (item !== undefined) items.push(item);
@@ -1082,7 +1097,7 @@ export function listCurrentSlots(input: ListCurrentSlotsInput): SlotListResult {
   const slots: SlotListItem[] = [];
 
   if (isDirectory(currentDir)) {
-    for (const name of fs.readdirSync(currentDir).sort()) {
+    for (const name of listSlotNames(currentDir)) {
       const slotDir = path.join(currentDir, name);
       const snapshot = readSlotSnapshot(slotDir);
       if (snapshot === undefined) continue;
@@ -1093,7 +1108,7 @@ export function listCurrentSlots(input: ListCurrentSlotsInput): SlotListResult {
       let linkHealthy = false;
       try {
         linkHealthy =
-          !storage.moved &&
+          !storage.needsRepair &&
           isDirectoryLink(pinnedOut) &&
           isDirectory(targetOutDir) &&
           path.relative(fs.realpathSync(pinnedOut), fs.realpathSync(targetOutDir)) === "";
