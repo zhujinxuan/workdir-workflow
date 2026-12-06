@@ -5,7 +5,6 @@ import {
   buildCommand,
   buildRouteMap,
   run,
-  type Command,
   type StricliProcess,
 } from "@stricli/core";
 import { loadWpkgConfig } from "../core/config.ts";
@@ -14,7 +13,6 @@ import { assertNotFrozenLegacy } from "../core/freeze.ts";
 import { ingestSourcePackage } from "../core/store.ts";
 import {
   EXIT_IO_OR_CORRUPT,
-  EXIT_PRECONDITION,
   EXIT_USAGE_OR_FREEZE,
   type WpkgExitCode,
 } from "../schemas/cli.ts";
@@ -67,30 +65,6 @@ async function runWpkgCommand(
     ctx.caughtError = wpkgErr;
     throw wpkgErr;
   }
-}
-
-function makeStubCommand(commandName: string, brief: string): Command<WpkgContext> {
-  return buildCommand<GlobalFlags, readonly string[], WpkgContext>({
-    docs: { brief },
-    parameters: {
-      flags: SHARED_GLOBAL_FLAGS,
-      positional: {
-        kind: "array",
-        parameter: { parse: (v: string) => v, brief: "Arguments" },
-      },
-    },
-    async func(this: WpkgContext) {
-      await runWpkgCommand(this, commandName, () => {
-        loadWpkgConfig(this.configPath, this.env);
-        throw new WpkgError(
-          EXIT_PRECONDITION,
-          "NOT_IMPLEMENTED",
-          `Command "wpkg ${commandName}" is scaffolded but not yet implemented.`,
-          { command: commandName },
-        );
-      });
-    },
-  });
 }
 
 const { projectDoctor, caseDoctor } = buildDoctorCommands(runWpkgCommand);

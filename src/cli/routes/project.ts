@@ -10,8 +10,6 @@ import {
   retitleProjectTarget,
   setCurrentSlot,
 } from "../../core/delivery.ts";
-import { WpkgError } from "../../core/exit.ts";
-import { EXIT_PRECONDITION } from "../../schemas/cli.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 
 export interface ProjectRouteDeps {
@@ -21,7 +19,7 @@ export interface ProjectRouteDeps {
     fn: () => Promise<CommandSuccess> | CommandSuccess,
   ) => Promise<void>;
   readonly doctorCommand: Command<WpkgContext>;
-  readonly viewCommand?: Command<WpkgContext>;
+  readonly viewCommand: Command<WpkgContext>;
 }
 
 interface DeliverCreateFlags extends GlobalFlags {
@@ -72,34 +70,6 @@ interface SlotListFlags extends GlobalFlags {
 
 interface RetitleFlags extends GlobalFlags {
   readonly project?: string | undefined;
-}
-
-function makeLocalStub(
-  deps: ProjectRouteDeps,
-  commandName: string,
-  brief: string,
-): Command<WpkgContext> {
-  return buildCommand<GlobalFlags, readonly string[], WpkgContext>({
-    docs: { brief },
-    parameters: {
-      flags: SHARED_GLOBAL_FLAGS,
-      positional: {
-        kind: "array",
-        parameter: { parse: (v: string) => v, brief: "Arguments" },
-      },
-    },
-    async func(this: WpkgContext) {
-      await deps.runCommand(this, commandName, () => {
-        loadWpkgConfig(this.configPath, this.env);
-        throw new WpkgError(
-          EXIT_PRECONDITION,
-          "NOT_IMPLEMENTED",
-          `Command "wpkg ${commandName}" is scaffolded but not yet implemented.`,
-          { command: commandName },
-        );
-      });
-    },
-  });
 }
 
 export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext> {
@@ -620,9 +590,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
       retitle: retitleCommand,
       "repair-links": repairLinksCommand,
       doctor: deps.doctorCommand,
-      view:
-        deps.viewCommand ??
-        makeLocalStub(deps, "project view", "Launch ephemeral read-only local HTTP Viewer"),
+      view: deps.viewCommand,
     },
     docs: { brief: "Project-scoped delivery, registry, health, and visualization commands" },
   });
