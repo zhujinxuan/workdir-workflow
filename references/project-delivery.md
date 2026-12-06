@@ -23,20 +23,40 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
    Pass `--bundle` only if an archive was actually sent, using the exact file sent. Dispatch hashes that file rather than trusting a supplied digest. Add `--include-verify` to dispatch to attest that the archive included Verify evidence. A send without an archive omits both flags.
 
    Pack publishes only the completed archive and never replaces an existing file or reuses an archive path already recorded in the Project, even after pruning. On filesystems such as FAT and exFAT, an exclusive same-volume rename publishes the archive without a hardlink. If the destination supports neither exclusive rename nor hardlinks, pack fails without exposing a partial archive. To pack again, use `--dest` with a new path inside this Delivery's `outbound/` or outside the managed workdirs. Pruning `outbound/` does not remove canonical Package bytes or send records. Use a default app for recipient formats that the Viewer cannot preview.
-3. On user direction, set or update a Current Slot for one authoritative `Build` or official `Source`. Use a multi-input Build when several disciplines should form one baseline; do not put unmanaged assets in the Project Registry.
+
+   If an unsent Delivery was abandoned, run `wpkg project deliver cancel "$delivery_folder" --reason "$reason"`. The Delivery stays in the timeline as explicitly do-not-send. It can no longer be packed or dispatched, and an already-dispatched Delivery cannot be cancelled. To send after cancellation, create a new Delivery.
+
+3. On user direction, set or update a Current Slot for one authoritative `Build` or official `Source`.
 
    ```bash
+   wpkg project slot check --slot "$slot" "$pkg_ref"
    wpkg project slot set "$slot" "$pkg_ref" --note "$one_line_rationale"
    wpkg project slot list
    ```
+
+   `slot check` is read-only. With no arguments it checks all active Current Slots. With `--slot "$slot"` alone it checks that active Slot against the others. Positional Package references or Slot names inspect only those roots; adding `--slot` simulates replacing that Slot alongside the remaining active Slots.
+
+   `slot set` refuses divergent Package IDs within the candidate's input closure or across active Slots, even when their output bytes match. Inspect the revision/origin signals and output path/hash differences before promotion. If divergence is intentional, pass `--allow-divergence --reason "$reason"`; `slot.yaml` records the reason, timestamp, and number of findings.
 
    A Current Slot publishes `slot.yaml` and `out/` together as one pointer. If a real directory occupies the requested name, leave its contents untouched and choose a new name.
    If the first promotion is interrupted before an active selection is published, rerun `slot set` with the explicitly chosen Package. Repair will not promote an unfinished generation.
 
    Author `registry/timeline.md` only from user-supplied narrative. Use `## YYYY-MM-DD — Title` or `## YYYY-MM — Title` and optionally link `../deliveries/<folder>`. A change to a Current Slot does not retarget existing Recipes or Deliveries.
 
+4. When several Packages form one baseline, seal a **Baseline Bundle** in an existing Case:
+
+   ```bash
+   wpkg project slot bundle --case "$case_dir" --slug "$bundle_slug" \
+     --member "survey=$survey_ref" --member "report=$report_ref"
+   ```
+
+   Use `Build` or `Source` members, including internal Packages that were never dispatched. The helper checks consistency, Closure-Copies cross-Case inputs, and seals a standard `Build` with named Input Slots. The default `out/bundle.yaml` records member titles, origin Cases, and output paths, sizes, and digests, marking spatial files without duplicating member bytes. Add `--copy` to materialize member files under `out/<member>/`; normal Build output rules still apply, so a Source archive can be listed in the manifest but not copied into Build output.
+
+   To promote the result, add `--slot "$slot" --note "$rationale"`; this also checks the members against other active Current Slots. Divergence requires the same explicit `--allow-divergence --reason "$reason"` acknowledgement. Without `--slot`, the helper does not change any Current Slot.
+
 ## Inspect, retitle, or repair
 
 - Start `wpkg project view [project]` to inspect the timeline, Star-Map, Package evidence, or dispatch history. The printed loopback URL is session-local; stop the foreground process with Ctrl+C. The Viewer has lightweight inline previews and bounded table/map previews; larger/unsupported artifacts go to an OS app. OS handoffs are confined to Project paths.
+  The timeline opens **已发送** (Dispatched) when sends exist, then falls back to **当前基线** (Current Slots) or **全部** (All). Filter sends by recipient, channel, or text. All includes narrative chapters and shows pending and explicitly do-not-send Deliveries. Click a Current Slot to inspect its lineage and members, see which members have dispatched Deliveries, and compare current consistency findings with any recorded acknowledgement.
 - `wpkg project retitle "$pkg_ref" "$new_title"` updates README H1 across all Case copies of the same ID in this Project. If the target is `delivery:<folder>`, it changes Delivery display metadata only. IDs, paths, and Links stay fixed.
 - After a Project move or loss of a public Slot Link, run `wpkg project doctor` to inspect drift. Relative directory symlinks can survive moves; Windows falls back to absolute-target junctions if needed. `wpkg project repair-links` validates recorded Package identities and rebuilds a missing public Slot Link from its recorded active selection. If the selection itself is missing, repair refuses to guess from retained generations. It never replaces real files/directories. Doctor and the Viewer never repair Links.

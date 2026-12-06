@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { runWpkgCli } from "../src/cli/wpkg.ts";
+import type { SlotConsistencyFinding } from "../src/core/slot-consistency.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { PackageManifestSchema, type PackageRole } from "../src/schemas/package.ts";
 import { StarMapSchema, TimelineSchema, ViewerSessionSchema } from "../src/schemas/viewer.ts";
@@ -24,9 +25,9 @@ function write(root: string, relative: string, text: string) {
 
 function addPackage(project: string, options: {
   caseName: string; hex: string; slug: string; role: PackageRole; title?: string; origin?: string;
-  previous?: string; input?: string; files?: Record<string, string>; dehydrated?: boolean;
+  previous?: string; input?: string; inputs?: Record<string, string>; files?: Record<string, string>; dehydrated?: boolean;
 }) {
-  const { caseName, hex, slug, role, title, origin, previous, input, files = {} } = options;
+  const { caseName, hex, slug, role, title, origin, previous, input, inputs = input ? { upstream: input } : {}, files = {} } = options;
   const directory = `${caseName}/store/${slug}-${hex.repeat(8)}`;
   const outputs = Object.entries(files).map(([name, bytes]) => ({
     path: name, size: Buffer.byteLength(bytes), sha256: `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`,
@@ -34,7 +35,8 @@ function addPackage(project: string, options: {
   const manifest = PackageManifestSchema.parse({
     schema: "workdir-pkg-manifest/v5", pkg_id: id(hex),
     identity: {
-      schema: "workdir-pkg-spec/v5", role, inputs: input ? { upstream: { pkg: id(input) } } : {},
+      schema: "workdir-pkg-spec/v5", role,
+      inputs: Object.fromEntries(Object.entries(inputs).map(([name, hex]) => [name, { pkg: id(hex) }])),
       params: {}, config_tree: [], ...(role === "source" ? { source_tree: outputs, out_tree: outputs } : {}),
       impl: { mode: "hosted", runtime: { kind: "system", name: "bun", version: "1" } },
     },
@@ -150,6 +152,7 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
     write(project, `deliveries/${archiveFolder}/delivery.yaml`, YAML.stringify({
       schema: "workdir-delivery/v5", created_at: "2026-11-26T08:00:00.000Z",
       build: { pkg_id: id("d"), relpath: outPath(archived) }, verifications: [], dispatches: [],
+      do_not_send: { marked_at: stamp, reason: "Keep for reference only" },
     }));
     linkDirectory(project, `${delivery}/deliverable`, path.join(project, result, "out"));
     write(project, `${delivery}/outbound/live.zip`, "archive");
@@ -165,6 +168,9 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       const timeline = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
       expect(timeline.focus).toBe(delivered);
       expect(timeline.deliveries.map(({ folder, caseName }) => [folder, caseName])).toEqual([[delivered, two], [earlier, one], [archiveFolder, two]]);
+      expect(timeline.deliveries.map(({ doNotSend }) => doNotSend)).toEqual([
+        null, null, { markedAt: stamp, reason: "Keep for reference only" },
+      ]);
       expect(timeline.deliveries[0]?.dispatches.map(({ pruned, explorerPath }) => [pruned, explorerPath])).toEqual([
         [false, `${delivery}/outbound/live.zip`], [true, `${delivery}/deliverable`],
       ]);
@@ -196,12 +202,137 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       expect(find("e")?.deliveryFolders).toEqual([]);
       expect(graph.edges).toContainEqual({ from: id("d"), to: id("5"), kind: "revised_from" });
       const refocused = StarMapSchema.parse(await getJson(server.url, `/api/star-map?focus=${earlier}`));
+      expect(refocused.focus).toBe(earlier);
+      const alias = StarMapSchema.parse(await getJson(server.url, `/api/star-map?focus=delivery:${earlier}`));
+      expect(alias).toEqual(refocused);
       expect(refocused.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
       expect(refocused.nodes.find(({ pkgId }) => pkgId === id("5"))).toMatchObject({ trialPkgIds: [id("0")], foldedTrialCount: 1 });
       const latest = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus="));
       expect(latest.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
       expect((await fetch(new URL("/api/star-map?focus=..%2Foutside", server.url))).status).toBe(400);
       expect((await fetch(new URL("/api/star-map?focus=not-a-delivery", server.url))).status).toBe(404);
+    } finally {
+      await server.stop(true);
+    }
+    expect(treeSnapshot(project)).toEqual(before);
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("focuses a Current Slot without a Delivery", async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-slot-"));
+  try {
+    addPackage(project, { caseName: one, hex: "a", role: "source", slug: "survey" });
+    const baseline = addPackage(project, { caseName: one, hex: "b", role: "build", slug: "baseline", input: "a" });
+    const slot = "registry/current/official";
+    write(project, `${slot}/slot.yaml`, YAML.stringify({
+      schema: "workdir-current-slot/v5", slot: "official", pkg_id: id("b"),
+      pkg_relpath: `../../../${baseline}/out`, note: "Internal baseline", updated_at: stamp,
+    }));
+    linkDirectory(project, `${slot}/out`, path.join(project, baseline, "out"));
+
+    const server = startViewer({ projectDir: project, port: 0 });
+    try {
+      expect(TimelineSchema.parse(await getJson(server.url, "/api/timeline")).focus).toBeNull();
+      const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:official"));
+      expect(graph.focus).toBe("slot:official");
+      expect(graph.nodes.find(({ pkgId }) => pkgId === id("b"))?.deliveryFolders).toEqual([]);
+      expect(graph.edges).toContainEqual({ from: id("a"), to: id("b"), kind: "input", slot: "upstream" });
+      expect((await fetch(new URL("/api/star-map?focus=slot:unknown", server.url))).status).toBe(404);
+      for (const query of ["focus=slot:", "focus=slot:Official", "focus=slot:..%2Fofficial", "focus=delivery:", "focus=slot:official&focus=other"]) {
+        expect((await fetch(new URL(`/api/star-map?${query}`, server.url))).status).toBe(400);
+      }
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("describes Current Slot members, dispatches and divergence using only eligible Packages", async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-members-"));
+  try {
+    addPackage(project, { caseName: one, hex: "a", role: "source", slug: "survey", title: "# Internal survey", files: { "survey.gpkg": "old" } });
+    const revision = addPackage(project, {
+      caseName: one, hex: "b", role: "source", slug: "survey", title: "# Revised survey", previous: "a", files: { "survey.gpkg": "new" },
+    });
+    const product = { hex: "c", role: "build", slug: "result", origin: "external-origin", input: "a" } as const;
+    const delivered = addPackage(project, { ...product, caseName: one, title: "# Title in Delivery Case" });
+    const current = addPackage(project, { ...product, caseName: two, title: "# Title in Slot Case" });
+    fs.utimesSync(path.join(project, delivered, "README.md"), new Date("2026-12-02"), new Date("2026-12-02"));
+    fs.utimesSync(path.join(project, current, "README.md"), new Date("2026-12-01"), new Date("2026-12-01"));
+    const baseline = addPackage(project, {
+      caseName: two, hex: "d", role: "build", slug: "baseline", title: "# Official baseline",
+      inputs: { internal: "a", product: "c", revision: "b", unavailable: "f" },
+    });
+    const unrelated = addPackage(project, { caseName: two, hex: "e", role: "source", slug: "unrelated" });
+    const ineligible = "2026-11-02-ineligible";
+    const unavailable = addPackage(project, { caseName: ineligible, hex: "f", role: "source", slug: "private", title: "# Ineligible metadata" });
+    fs.rmdirSync(path.join(project, ineligible, "drafts"));
+
+    write(project, "deliveries/sent/delivery.yaml", YAML.stringify({
+      schema: "workdir-delivery/v5", title: "Sent result", created_at: stamp,
+      build: { pkg_id: id("c"), relpath: `../../${delivered}/out` }, verifications: [],
+      dispatches: [
+        { id: "d01", sent_at: stamp, recipient: "Reviewer", channel: "mail", operator: "Engineer" },
+        { id: "d02", sent_at: stamp, recipient: "Team", channel: "mail", operator: "Engineer" },
+      ],
+    }));
+    write(project, "deliveries/pending/delivery.yaml", YAML.stringify({
+      schema: "workdir-delivery/v5", title: "Pending result", created_at: stamp,
+      build: { pkg_id: id("c"), relpath: `../../${current}/out` }, verifications: [], dispatches: [],
+    }));
+    const override = { acknowledged_at: stamp, reason: "Compare both survey variants", finding_count: 1 };
+    for (const [slug, hex, target] of [
+      ["official", "d", baseline], ["plans", "b", revision], ["reference", "e", unrelated], ["missing", "f", unavailable],
+    ] as const) {
+      const slot = `registry/current/${slug}`;
+      write(project, `${slot}/slot.yaml`, YAML.stringify({
+        schema: "workdir-current-slot/v5", slot: slug, pkg_id: id(hex),
+        pkg_relpath: `../../../${target}/out`, note: "An explicit baseline", updated_at: stamp,
+        ...(slug === "official" ? { divergence_override: override } : {}),
+      }));
+      if (slug !== "missing") linkDirectory(project, `${slot}/out`, path.join(project, target, "out"));
+    }
+
+    const before = treeSnapshot(project);
+    const server = startViewer({ projectDir: project, port: 0 });
+    try {
+      const timeline = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
+      const slots = new Map(timeline.slots.map((slot) => [slot.slot, slot]));
+      const finding = {
+        left: { pkgId: id("a"), roots: ["official"] },
+        right: { pkgId: id("b"), roots: ["official", "plans"] },
+        signals: ["revised_from_chain", "origin_case_slug"], outputsEqual: false,
+        diffSummary: { onlyInLeft: [], onlyInRight: [], modified: ["survey.gpkg"] },
+      } satisfies SlotConsistencyFinding;
+      expect(slots.get("official")).toMatchObject({
+        targetTitle: "Official baseline", targetRole: "build", targetCase: two, linkHealthy: true,
+        divergenceOverride: override,
+        members: [
+          { name: "internal", pkgId: id("a"), title: "Internal survey", role: "source", dispatchedDeliveries: [] },
+          { name: "product", pkgId: id("c"), title: "Title in Slot Case", role: "build",
+            dispatchedDeliveries: [{ folder: "sent", title: "Sent result", dispatchCount: 2 }] },
+          { name: "revision", pkgId: id("b"), title: "Revised survey", role: "source", dispatchedDeliveries: [] },
+          { name: "unavailable", pkgId: id("f"), title: null, role: null, dispatchedDeliveries: [] },
+        ],
+      });
+      expect(slots.get("official")?.consistencyIssues).toEqual([finding]);
+      expect(slots.get("plans")).toMatchObject({
+        targetTitle: "Revised survey", targetRole: "source", targetCase: one, divergenceOverride: null, members: [],
+      });
+      expect(slots.get("plans")?.consistencyIssues).toEqual([finding]);
+      expect(slots.get("reference")?.consistencyIssues).toEqual([]);
+      expect(slots.get("missing")).toMatchObject({
+        targetTitle: null, targetRole: null, targetCase: null, members: [], consistencyIssues: [], linkHealthy: false,
+      });
+
+      const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:official"));
+      expect(graph.nodes.find(({ pkgId }) => pkgId === id("c"))?.title).toBe("Title in Slot Case");
+      expect(graph.nodes.some(({ pkgId }) => pkgId === id("f"))).toBe(false);
+      expect((await fetch(new URL("/api/star-map?focus=slot:missing", server.url))).status).toBe(404);
     } finally {
       await server.stop(true);
     }

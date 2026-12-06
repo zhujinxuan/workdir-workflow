@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
-import type { ViewerEdge, ViewerNode, ViewerStarMap } from "../src/schemas/viewer.ts";
-import { createTaskScope, initialPopover, projectGraph, reducePopover, selectDeliveries } from "../src/viewer/ui/state.ts";
+import type { ViewerEdge, ViewerNode, ViewerStarMap, ViewerTimeline } from "../src/schemas/viewer.ts";
+import {
+  createTaskScope, filterTimelineDeliveries, initialPopover, initialTimelineTab, projectGraph, reducePopover, selectDeliveries,
+} from "../src/viewer/ui/state.ts";
 
 test("Delivery selection keeps the newest active folder primary without toggling away the last one", () => {
   const focused = selectDeliveries([], "first", false);
@@ -51,7 +53,7 @@ const overlayGraph: ViewerStarMap = {
 const packageIds = (graph: Pick<ViewerStarMap, "nodes">) => graph.nodes.map(({ pkgId }) => pkgId);
 
 test("the focused Delivery folds only unreferenced trials, not other Deliveries or Current Slots", () => {
-  const focused = projectGraph(overlayGraph, [], new Set(), false, [{ pkg_id: id("2") }]);
+  const focused = projectGraph(overlayGraph, [], new Set(), false, [{ slot: "official", pkg_id: id("2") }]);
   expect(packageIds(focused)).toEqual(["a", "e"].map(id));
   expect(focused.shared.size).toBe(0);
   expect([...focused.folds]).toEqual([[id("e"), 1]]);
@@ -88,7 +90,7 @@ test("a per-Package expansion restores the transitive prior trials and their act
 });
 
 test("global expansion adds every selected branch's trials without adding an unrelated Delivery", () => {
-  const slots = [{ pkg_id: id("2") }];
+  const slots = [{ slot: "official", pkg_id: id("2") }];
   const expanded = projectGraph(overlayGraph, ["left", "right"], new Set(), true, slots);
   expect(packageIds(expanded)).toEqual(["a", "b", "9", "c", "d", "e", "f"].map(id));
   expect(expanded.edges).toContainEqual(input("b", "9", "trial-data"));
@@ -99,7 +101,7 @@ test("global expansion adds every selected branch's trials without adding an unr
 
 test("a selected Delivery with no available Packages does not fall back to other Deliveries or Current Slots", () => {
   const graph = { ...overlayGraph, focus: "unavailable" };
-  const focused = projectGraph(graph, ["unavailable"], new Set(), true, [{ pkg_id: id("2") }]);
+  const focused = projectGraph(graph, ["unavailable"], new Set(), true, [{ slot: "official", pkg_id: id("2") }]);
   expect(focused.nodes).toEqual([]);
   expect(focused.edges).toEqual([]);
 });
@@ -127,7 +129,7 @@ test("without Deliveries, a superseded Current Slot target and its inputs are vi
       input("b", "c", "baseline"), input("a", "b", "original-data"),
     ],
   };
-  const slots = [{ pkg_id: id("c") }];
+  const slots = [{ slot: "official", pkg_id: id("c") }];
   const current = projectGraph(graph, [], new Set(), false, slots);
   expect(packageIds(current)).toEqual(["1", "a", "b", "d", "c"].map(id));
   expect(current.edges).toEqual([
@@ -136,6 +138,69 @@ test("without Deliveries, a superseded Current Slot target and its inputs are vi
   ]);
   expect(current.folds.size).toBe(0);
   expect(projectGraph(graph, [], new Set(), true, slots)).toEqual(current);
+});
+
+test("an explicitly focused Current Slot shows its own input closure instead of remembered Delivery selections", () => {
+  const graph: ViewerStarMap = {
+    ...overlayGraph,
+    focus: "slot:generation-inputs",
+    edges: [...overlayGraph.edges, input("b", "2", "internal-baseline")],
+  };
+  const slots = [{ slot: "generation-inputs", pkg_id: id("2") }, { slot: "other", pkg_id: id("d") }];
+  const focused = projectGraph(graph, ["left", "right"], new Set(), false, slots);
+  expect(packageIds(focused)).toEqual(["b", "2"].map(id));
+  expect(focused.edges).toEqual([input("b", "2", "internal-baseline")]);
+  expect(focused.shared.size).toBe(0);
+  expect(packageIds(projectGraph({ ...graph, focus: "slot:missing" }, ["left"], new Set(), false, slots))).toEqual([]);
+});
+
+type TimelineDelivery = ViewerTimeline["deliveries"][number];
+const createdAt = "2026-11-30T08:00:00.000Z";
+function delivery(
+  folder: string, title: string, dispatches: TimelineDelivery["dispatches"] = [],
+  doNotSend: TimelineDelivery["doNotSend"] = null,
+): TimelineDelivery {
+  return { folder, title, dispatches, doNotSend, createdAt, pkgId: id("e"), caseName: null, chapterLines: [],
+    deliverablePath: `deliveries/${folder}/deliverable` };
+}
+
+const sent = delivery("review-pack", "Final package", [
+  { id: "d01", sent_at: createdAt, recipient: "Reviewer", channel: "mail", note: "First batch", operator: "Engineer",
+    pruned: false, explorerPath: "deliveries/review-pack/deliverable" },
+  { id: "d02", sent_at: createdAt, recipient: "Team", channel: "sftp", note: "Second batch", operator: "Engineer",
+    pruned: false, explorerPath: "deliveries/review-pack/deliverable" },
+]);
+const pending = delivery("next", "Next package");
+const cancelled = delivery("old", "Old trial", [], { markedAt: createdAt, reason: "Superseded" });
+
+test("the initial Timeline prefers dispatched Deliveries, then Current Slots, then All", () => {
+  const slots: ViewerTimeline["slots"] = [{
+    slot: "official", pkg_id: id("e"), note: "Official baseline", updated_at: createdAt, outPath: "registry/current/official/out",
+    linkHealthy: true, targetTitle: "Official", targetRole: "build", targetCase: "case", members: [],
+    consistencyIssues: [], divergenceOverride: null,
+  }];
+  expect(initialTimelineTab({ deliveries: [pending, sent, cancelled], slots })).toBe("dispatched");
+  expect(initialTimelineTab({ deliveries: [pending, cancelled], slots })).toBe("slots");
+  expect(initialTimelineTab({ deliveries: [pending, cancelled], slots: [] })).toBe("all");
+});
+
+test("Dispatched only includes sent Deliveries and combines recipient, channel, and text on one send", () => {
+  const all = [sent, pending, cancelled];
+  const visible = (recipient = "", channel = "", query = "") =>
+    filterTimelineDeliveries(all, { tab: "dispatched", dispatch: { recipient, channel, query } });
+  expect(visible()).toEqual([sent]);
+  expect(visible("Reviewer", "sftp")).toEqual([]);
+  expect(visible("Reviewer", "mail", "  First BATCH ")).toEqual([sent]);
+  expect(visible("Reviewer", "mail", "Second batch")).toEqual([]);
+  expect(visible("Reviewer", "mail", "FINAL package")).toEqual([sent]);
+  expect(visible("", "", "Next package")).toEqual([]);
+});
+
+test("All Timeline's filters distinguish pending from explicitly do-not-send Deliveries", () => {
+  const all = [sent, pending, cancelled];
+  expect(filterTimelineDeliveries(all, { tab: "all", mode: "all" })).toEqual(all);
+  expect(filterTimelineDeliveries(all, { tab: "all", mode: "hide-do-not-send" })).toEqual([sent, pending]);
+  expect(filterTimelineDeliveries(all, { tab: "all", mode: "pending" })).toEqual([pending]);
 });
 
 test("re-entering a dispatch popover renews its leave grace and supersedes old timers", () => {

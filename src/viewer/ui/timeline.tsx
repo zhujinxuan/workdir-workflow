@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from "preact/hooks";
 import type { ViewerTimeline } from "../../schemas/viewer.ts";
 import { handoff } from "./api.ts";
-import { initialPopover, POPOVER_GRACE_MS, reducePopover } from "./state.ts";
+import { CurrentSlots } from "./current-slots.tsx";
+import {
+  deliveryStatus, filterTimelineDeliveries, initialPopover, POPOVER_GRACE_MS, reducePopover,
+  type AllDeliveryFilter, type DispatchFilter, type TimelineTab,
+} from "./state.ts";
 import "./timeline.css";
 
 type Delivery = ViewerTimeline["deliveries"][number];
@@ -10,15 +14,21 @@ type Slot = ViewerTimeline["slots"][number];
 
 interface TimelineProps {
   timeline: ViewerTimeline;
+  tab: TimelineTab;
   collapsed: boolean;
   selection: readonly string[];
   highlighted: ReadonlySet<string>;
-  jumpTo: { readonly folder: string } | null;
+  jumpTo: { readonly folder: string; readonly focus?: true } | null;
   chapter: number | null;
+  focusedSlot: string | null;
+  activeNode: string | null;
   onCollapse: () => void;
+  onTab: (tab: TimelineTab) => void;
   onDelivery: (folder: string, additive: boolean) => void;
   onChapter: (line: number | null) => void;
   onHoverDelivery: (folder: string | null) => void;
+  onSlot: (slot: Slot, memberPkgId?: string) => void;
+  onDispatchedDelivery: (folder: string) => void;
 }
 
 type TimelineEntry =
@@ -26,12 +36,21 @@ type TimelineEntry =
   | { kind: "delivery"; date: string; timestamp: number; delivery: Delivery };
 
 const naturalOrder = new Intl.Collator("en", { numeric: true });
+const TABS: readonly { id: TimelineTab; label: string }[] = [
+  { id: "dispatched", label: "已发送" }, { id: "slots", label: "当前基线" }, { id: "all", label: "全部" },
+];
+const ALL_FILTERS: readonly { id: AllDeliveryFilter; label: string }[] = [
+  { id: "all", label: "全部" }, { id: "hide-do-not-send", label: "隐藏明确不发送" }, { id: "pending", label: "仅待发" },
+];
+const STATUS_LABEL = { dispatched: "已发送", pending: "待发", "do-not-send": "明确不发送" };
+const NO_DISPATCH_FILTER: DispatchFilter = { recipient: "", channel: "", query: "" };
+const NO_DELIVERIES: readonly Delivery[] = [];
 
-function orderTimeline(timeline: ViewerTimeline): TimelineEntry[] {
-  const entries: TimelineEntry[] = timeline.chapters.map((chapter) => ({
+function orderTimeline(deliveries: readonly Delivery[], chapters: readonly Chapter[]): TimelineEntry[] {
+  const entries: TimelineEntry[] = chapters.map((chapter) => ({
     kind: "chapter", date: chapter.headingDate, chapter,
   }));
-  for (const delivery of timeline.deliveries) {
+  for (const delivery of deliveries) {
     const timestamp = Date.parse(delivery.createdAt);
     entries.push({ kind: "delivery", date: new Date(timestamp).toISOString().slice(0, 10), timestamp, delivery });
   }
@@ -48,12 +67,12 @@ function orderTimeline(timeline: ViewerTimeline): TimelineEntry[] {
   });
 }
 
-function DeliveryChoice({ delivery, checked, slots, onDelivery }: {
+function DeliveryChoice({ delivery, checked, onDelivery }: {
   delivery: Delivery;
   checked: boolean;
-  slots?: readonly Slot[] | undefined;
   onDelivery: TimelineProps["onDelivery"];
 }) {
+  const status = deliveryStatus(delivery);
   return (
     <div class="timeline-choice">
       <input
@@ -70,9 +89,7 @@ function DeliveryChoice({ delivery, checked, slots, onDelivery }: {
       >
         {delivery.title}
       </button>
-      {slots && slots.length > 0 && (
-        <span class="timeline-current" title={slots.map((slot) => slot.slot).join(", ")}>Current Slot</span>
-      )}
+      <span class="timeline-status" data-status={status}>{STATUS_LABEL[status]}</span>
     </div>
   );
 }
@@ -110,9 +127,29 @@ function DispatchRecords({ delivery, openExplorer }: { delivery: Delivery; openE
 }
 
 export function Timeline({
-  timeline, collapsed, selection, highlighted, jumpTo, chapter, onCollapse, onDelivery, onChapter, onHoverDelivery,
+  timeline, tab, collapsed, selection, highlighted, jumpTo, chapter, focusedSlot, activeNode,
+  onCollapse, onTab, onDelivery, onChapter, onHoverDelivery, onSlot, onDispatchedDelivery,
 }: TimelineProps) {
-  const entries = useMemo(() => orderTimeline(timeline), [timeline]);
+  const [allFilter, setAllFilter] = useState<AllDeliveryFilter>("all");
+  const [dispatchFilter, setDispatchFilter] = useState(NO_DISPATCH_FILTER);
+  const dispatchOptions = useMemo(() => {
+    const recipients = new Set<string>();
+    const channels = new Set<string>();
+    for (const { dispatches } of timeline.deliveries) {
+      for (const { recipient, channel } of dispatches) {
+        recipients.add(recipient);
+        channels.add(channel);
+      }
+    }
+    return { recipients: [...recipients].sort(naturalOrder.compare), channels: [...channels].sort(naturalOrder.compare) };
+  }, [timeline]);
+  const visibleDeliveries = useMemo(() => tab === "slots" ? NO_DELIVERIES : filterTimelineDeliveries(
+    timeline.deliveries,
+    tab === "all" ? { tab, mode: allFilter } : { tab, dispatch: dispatchFilter },
+  ), [timeline, tab, allFilter, dispatchFilter]);
+  const entries = useMemo(() => orderTimeline(visibleDeliveries, tab === "all" ? timeline.chapters : []),
+    [timeline, tab, visibleDeliveries]);
+  const visibleFolders = useMemo(() => new Set(visibleDeliveries.map((delivery) => delivery.folder)), [visibleDeliveries]);
   const deliveryByFolder = useMemo(() => new Map(timeline.deliveries.map((delivery) => [delivery.folder, delivery])), [timeline]);
   const slotsByPackage = useMemo(() => {
     const byPackage = new Map<string, Slot[]>();
@@ -134,10 +171,11 @@ export function Timeline({
   const [position, setPosition] = useState<{ left: number; top: number }>();
   const expiry = useRef<number | null>(null);
   const rail = useRef<HTMLElement>(null);
+  const lastJump = useRef<TimelineProps["jumpTo"]>(null);
   const anchor = useRef<HTMLLIElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
-  const openFolder = collapsed ? null : popover.folder;
+  const openFolder = collapsed || popover.folder === null || !visibleFolders.has(popover.folder) ? null : popover.folder;
 
   const cancelExpiry = useCallback(() => {
     if (expiry.current !== null) window.clearTimeout(expiry.current);
@@ -176,13 +214,12 @@ export function Timeline({
   useEffect(() => cancelExpiry, [cancelExpiry]);
 
   useEffect(() => {
-    if (!collapsed) return;
-    if (popover.folder !== null) closePopover(false);
-    if (hovered.current !== null) {
+    if (openFolder === null && popover.folder !== null) closePopover(false);
+    if (hovered.current !== null && (collapsed || !visibleFolders.has(hovered.current))) {
       hovered.current = null;
       onHoverDelivery(null);
     }
-  }, [collapsed, popover.folder, closePopover, onHoverDelivery]);
+  }, [collapsed, openFolder, popover.folder, visibleFolders, closePopover, onHoverDelivery]);
 
   useEffect(() => {
     if (openFolder === null) return;
@@ -222,17 +259,25 @@ export function Timeline({
       window.removeEventListener("resize", placeDialog);
       window.removeEventListener("scroll", placeDialog, true);
     };
-  }, [openFolder, chapter]);
+  }, [openFolder, chapter, entries]);
 
   useLayoutEffect(() => {
     if (openFolder !== null && popover.pinned) dialog.current?.focus({ preventScroll: true });
   }, [openFolder, popover.pinned]);
 
   useLayoutEffect(() => {
-    if (collapsed || jumpTo === null) return;
-    rail.current?.querySelector(`[data-delivery-folder="${CSS.escape(jumpTo.folder)}"]`)
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [collapsed, jumpTo]);
+    if (collapsed || jumpTo === null || jumpTo === lastJump.current || tab === "slots") return;
+    const row = rail.current?.querySelector(`[data-delivery-folder="${CSS.escape(jumpTo.folder)}"]`);
+    if (row !== null && row !== undefined) {
+      lastJump.current = jumpTo;
+      row.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (jumpTo.focus === true) row.querySelector<HTMLButtonElement>(".timeline-delivery-title")?.focus({ preventScroll: true });
+    } else if (tab === "all") {
+      setAllFilter("all");
+    } else {
+      setDispatchFilter(NO_DISPATCH_FILTER);
+    }
+  }, [collapsed, jumpTo, tab, visibleFolders]);
 
   return (
     <aside class="viewer-timeline" ref={rail} data-collapsed={collapsed} aria-label="Project Timeline">
@@ -250,27 +295,59 @@ export function Timeline({
       </header>
       {collapsed && <span class="timeline-collapsed-label" aria-hidden="true">Timeline</span>}
       {!collapsed && handoffError !== null && <p class="timeline-handoff-error" role="alert">Could not open in Explorer: {handoffError}</p>}
-      <div id={bodyId} class="timeline-scroll" hidden={collapsed}>
-        {!collapsed && (
-          <>
-            {timeline.slots.length > 0 && (
-              <section class="timeline-slots" aria-label="Current Slots">
-                <h3>Current Slots</h3>
-                <ul>
-                  {timeline.slots.map((slot) => (
-                    <li key={slot.slot}>
-                      <strong>{slot.slot}</strong>
-                      <p>{slot.note}</p>
-                      {slot.linkHealthy
-                        ? <button type="button" onClick={() => openExplorer(slot.outPath)}>Open in Explorer</button>
-                        : <span class="timeline-dispatch-meta">Slot link unavailable</span>}
-                    </li>
-                  ))}
-                </ul>
-              </section>
+      <div id={bodyId} class="timeline-body" hidden={collapsed}>
+        {!collapsed && <>
+          <div class="timeline-tabs" role="tablist" aria-label="Timeline views" onKeyDown={(event) => {
+            let next: number;
+            const index = TABS.findIndex(({ id }) => id === tab);
+            if (event.key === "ArrowLeft") next = (index + TABS.length - 1) % TABS.length;
+            else if (event.key === "ArrowRight") next = (index + 1) % TABS.length;
+            else if (event.key === "Home") next = 0;
+            else if (event.key === "End") next = TABS.length - 1;
+            else return;
+            const view = TABS[next];
+            if (view === undefined) return;
+            event.preventDefault();
+            closePopover(false);
+            onTab(view.id);
+            document.getElementById(`${bodyId}-${view.id}-tab`)?.focus();
+          }}>
+            {TABS.map(({ id, label }) => <button key={id} type="button" role="tab" id={`${bodyId}-${id}-tab`}
+              aria-selected={tab === id} aria-controls={`${bodyId}-${id}-panel`} tabIndex={tab === id ? 0 : -1}
+              onClick={() => { if (tab !== id) { closePopover(false); onTab(id); } }}>{label}</button>)}
+          </div>
+          {TABS.filter(({ id }) => id !== tab).map(({ id }) => <div key={id} id={`${bodyId}-${id}-panel`} role="tabpanel"
+            aria-labelledby={`${bodyId}-${id}-tab`} hidden />)}
+          <div id={`${bodyId}-${tab}-panel`} class="timeline-scroll" role="tabpanel" aria-labelledby={`${bodyId}-${tab}-tab`} tabIndex={0}>
+            {tab === "slots" ? <CurrentSlots slots={timeline.slots} focusedSlot={focusedSlot} activeNode={activeNode}
+              onSlot={onSlot} onDispatchedDelivery={onDispatchedDelivery} openExplorer={openExplorer} /> : <>
+            {tab === "dispatched" ? (
+              <div class="timeline-dispatch-filter" role="group" aria-label="Filter dispatched Deliveries">
+                <label>Recipient
+                  <select value={dispatchFilter.recipient} onChange={(event) => setDispatchFilter({ ...dispatchFilter, recipient: event.currentTarget.value })}>
+                    <option value="">Any recipient</option>
+                    {dispatchOptions.recipients.map((value) => <option key={value}>{value}</option>)}
+                  </select>
+                </label>
+                <label>Channel
+                  <select value={dispatchFilter.channel} onChange={(event) => setDispatchFilter({ ...dispatchFilter, channel: event.currentTarget.value })}>
+                    <option value="">Any channel</option>
+                    {dispatchOptions.channels.map((value) => <option key={value}>{value}</option>)}
+                  </select>
+                </label>
+                <label>Search
+                  <input type="search" value={dispatchFilter.query} onInput={(event) => setDispatchFilter({ ...dispatchFilter, query: event.currentTarget.value })} />
+                </label>
+              </div>
+            ) : (
+              <div class="timeline-all-filter" role="group" aria-label="Filter All Deliveries">
+                {ALL_FILTERS.map(({ id, label }) => <button key={id} type="button" aria-pressed={allFilter === id}
+                  onClick={() => setAllFilter(id)}>{label}</button>)}
+              </div>
             )}
-            {timeline.deliveries.length > 0 && <p class="timeline-hint">Click to focus. Check or Ctrl/⌘-click to compare.</p>}
-            {entries.length === 0 && <p class="timeline-hint">No Deliveries or chapters yet.</p>}
+            {visibleDeliveries.length > 0 && <p class="timeline-hint">Click to focus. Check or Ctrl/⌘-click to compare.</p>}
+            {visibleDeliveries.length === 0 && <p class="timeline-hint" role="status">{tab === "dispatched"
+              ? "No dispatched Deliveries match the filters." : "No Deliveries to display."}</p>}
             <ol class="timeline-entries">
               {entries.map((entry) => {
                 if (entry.kind === "chapter") {
@@ -292,11 +369,11 @@ export function Timeline({
                       {expanded && (
                         <div class="timeline-chapter-content" id={chapterId}>
                           {item.bodyMarkdown && <div class="timeline-chapter-prose">{item.bodyMarkdown}</div>}
-                          {item.deliveryRefs.length > 0 && (
+                          {item.deliveryRefs.some((folder) => visibleFolders.has(folder)) && (
                             <ul class="timeline-chapter-deliveries" aria-label="Linked Deliveries">
                               {item.deliveryRefs.map((folder) => {
                                 const delivery = deliveryByFolder.get(folder);
-                                if (!delivery) return null;
+                                if (!delivery || !visibleFolders.has(folder)) return null;
                                 return (
                                   <li key={folder} data-highlighted={highlighted.has(folder)} onPointerEnter={(event) => {
                                     if (event.pointerType !== "touch") hoverDelivery(folder);
@@ -316,6 +393,7 @@ export function Timeline({
                 }
                 const { delivery, date } = entry;
                 const { folder, dispatches } = delivery;
+                const currentSlots = slotsByPackage.get(delivery.pkgId);
                 const checked = selected.has(folder);
                 const open = openFolder === folder;
                 return (
@@ -340,9 +418,10 @@ export function Timeline({
                       if (open && !dialog.current?.contains(document.activeElement)) scheduleExpiry();
                     }}
                   >
-                    <DeliveryChoice delivery={delivery} checked={checked} slots={slotsByPackage.get(delivery.pkgId)} onDelivery={onDelivery} />
+                    <DeliveryChoice delivery={delivery} checked={checked} onDelivery={onDelivery} />
                     <div class="timeline-delivery-meta">
                       <time dateTime={delivery.createdAt} title={delivery.createdAt}>{date}</time>
+                      {currentSlots !== undefined && <span class="timeline-current" title={currentSlots.map((slot) => slot.slot).join(", ")}>Current Slot</span>}
                       {dispatches.length > 0 ? (
                         <button
                           type="button"
@@ -362,6 +441,9 @@ export function Timeline({
                         </button>
                       ) : <button type="button" onClick={() => openExplorer(delivery.deliverablePath)}>Open deliverable/</button>}
                     </div>
+                    {delivery.doNotSend !== null && <p class="timeline-do-not-send">
+                      {delivery.doNotSend.reason} · <time dateTime={delivery.doNotSend.markedAt}>{new Date(delivery.doNotSend.markedAt).toISOString().slice(0, 10)}</time>
+                    </p>}
                     {open && (
                       <div
                         ref={dialog}
@@ -391,8 +473,9 @@ export function Timeline({
                 );
               })}
             </ol>
-          </>
-        )}
+            </>}
+          </div>
+        </>}
       </div>
     </aside>
   );

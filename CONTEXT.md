@@ -102,6 +102,9 @@ A named folder permanently bound to one `Build` Package, with optional links to 
 **Dispatch Record**:
 A factual record of an external send: channel, recipient, operator, timestamp, optional note, and optional Outbound Bundle digest. It is not a decision or adoption milestone.
 
+**Do-not-send**:
+An explicit, irreversible decision not to dispatch a Delivery that has never been sent.
+
 **Outbound Bundle**:
 A prunable archive of dereferenced Delivery bytes prepared for external transmission; the Store retains the canonical files.
 
@@ -117,6 +120,9 @@ _Avoid_: Narrative Registry, asset dump, agent changelog
 
 **Current Slot**:
 A named, replaceable pointer and brief rationale for one authoritative `Build` or official `Source` Package.
+
+**Baseline Bundle**:
+A `Build` whose named inputs form one authoritative baseline. Its manifest identifies members that can remain internal or may also have been dispatched. A Current Slot may point to the Bundle as a single Package.
 
 **Retitle**:
 A hash-neutral display-title change across a Project's copies of one Package, or to a single Delivery.

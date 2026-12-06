@@ -201,19 +201,20 @@ export function startViewer({
           case "/api/timeline": {
             if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Timeline", "GET");
             if (url.search !== "") return errorResponse(400, "INVALID_QUERY", "The Timeline accepts no query parameters");
-            const { timeline } = readProjectTimeline(root);
+            const timeline = readProjectTimeline(root);
             return Response.json(TimelineSchema.parse(timeline), { headers: JSON_HEADERS });
           }
           case "/api/star-map": {
             if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Star-Map", "GET");
-            const query = StarMapQuerySchema.safeParse(Object.fromEntries(url.searchParams));
-            if (!query.success || url.searchParams.getAll("focus").length > 1) {
-              return errorResponse(400, "INVALID_QUERY", "Supply at most one Delivery folder as focus");
-            }
+            const query = StarMapQuerySchema.safeParse(uniqueQuery(url.searchParams));
+            if (!query.success) return errorResponse(400, "INVALID_QUERY", "Supply at most one Delivery folder or Current Slot as focus");
             const graph = readStarMap(root, query.data.focus);
-            return graph === undefined
-              ? errorResponse(404, "DELIVERY_NOT_FOUND", "Focused Delivery not found")
-              : Response.json(StarMapSchema.parse(graph), { headers: JSON_HEADERS });
+            if (graph === undefined) {
+              return query.data.focus?.startsWith("slot:")
+                ? errorResponse(404, "SLOT_NOT_FOUND", "Focused Current Slot or its target Package not found")
+                : errorResponse(404, "DELIVERY_NOT_FOUND", "Focused Delivery not found");
+            }
+            return Response.json(StarMapSchema.parse(graph), { headers: JSON_HEADERS });
           }
           default:
             return (await serveViewerAsset(request, url.pathname))

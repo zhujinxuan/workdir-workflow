@@ -6,6 +6,48 @@ export function selectDeliveries(current: readonly string[], folder: string, add
   return current.length === 1 ? [folder] : current.filter((active) => active !== folder);
 }
 
+type Delivery = ViewerTimeline["deliveries"][number];
+
+export type TimelineTab = "dispatched" | "slots" | "all";
+export type DeliveryStatus = "dispatched" | "pending" | "do-not-send";
+export type AllDeliveryFilter = "all" | "hide-do-not-send" | "pending";
+export type DispatchFilter = { recipient: string; channel: string; query: string };
+
+export function deliveryStatus(delivery: Pick<Delivery, "dispatches" | "doNotSend">): DeliveryStatus {
+  if (delivery.dispatches.length > 0) return "dispatched";
+  return delivery.doNotSend === null ? "pending" : "do-not-send";
+}
+
+export function initialTimelineTab({ deliveries, slots }: Pick<ViewerTimeline, "deliveries" | "slots">): TimelineTab {
+  if (deliveries.some(({ dispatches }) => dispatches.length > 0)) return "dispatched";
+  return slots.length > 0 ? "slots" : "all";
+}
+
+export function filterTimelineDeliveries(
+  deliveries: readonly Delivery[],
+  filter: { tab: "all"; mode: AllDeliveryFilter } | { tab: "dispatched"; dispatch: DispatchFilter },
+): readonly Delivery[] {
+  if (filter.tab === "all") {
+    if (filter.mode === "all") return deliveries;
+    return deliveries.filter((delivery) => filter.mode === "pending"
+      ? deliveryStatus(delivery) === "pending"
+      : deliveryStatus(delivery) !== "do-not-send");
+  }
+  const { recipient, channel, query } = filter.dispatch;
+  const keyword = query.trim().toLowerCase();
+  return deliveries.filter((delivery) => {
+    if (delivery.dispatches.length === 0) return false;
+    const matchesDelivery = keyword === "" || delivery.title.toLowerCase().includes(keyword)
+      || delivery.folder.toLowerCase().includes(keyword);
+    // Recipient and channel must describe the same send, not independent records.
+    return delivery.dispatches.some((record) => (recipient === "" || record.recipient === recipient)
+      && (channel === "" || record.channel === channel)
+      && (matchesDelivery || record.recipient.toLowerCase().includes(keyword)
+        || record.channel.toLowerCase().includes(keyword) || record.operator.toLowerCase().includes(keyword)
+        || record.note?.toLowerCase().includes(keyword) === true));
+  });
+}
+
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -22,10 +64,11 @@ export function projectGraph(
   selection: readonly string[],
   expanded: ReadonlySet<string>,
   showTrials: boolean,
-  currentSlots: readonly Pick<ViewerTimeline["slots"][number], "pkg_id">[],
+  currentSlots: readonly Pick<ViewerTimeline["slots"][number], "slot" | "pkg_id">[],
 ): { nodes: ViewerNode[]; edges: ViewerEdge[]; shared: ReadonlySet<string>; folds: ReadonlyMap<string, number> } {
-  const selected = new Set(selection);
-  if (selected.size === 0 && graph.focus !== null) selected.add(graph.focus);
+  const slotName = graph.focus?.startsWith("slot:") === true ? graph.focus.slice(5) : null;
+  const selected = new Set(slotName === null ? selection : []);
+  if (selected.size === 0 && graph.focus !== null && slotName === null) selected.add(graph.focus);
 
   const packages = new Map<string, ViewerNode>();
   for (const node of graph.nodes) {
@@ -70,7 +113,10 @@ export function projectGraph(
     if (owner !== undefined) addInputLineage(node.pkgId, base);
   }
 
-  if (selected.size === 0) {
+  if (slotName !== null) {
+    const target = currentSlots.find(({ slot }) => slot === slotName);
+    if (target !== undefined && packages.has(target.pkg_id)) addInputLineage(target.pkg_id, base);
+  } else if (selected.size === 0) {
     // Inferred tips exclude consumed inputs and superseded revisions; Current Slots can point to either.
     for (const id of packages.keys()) {
       if (!nonTips.has(id)) addInputLineage(id, base);

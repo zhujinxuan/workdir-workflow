@@ -4,20 +4,23 @@ import { StarMapSchema, TimelineSchema, type ViewerStarMap, type ViewerTimeline 
 import { getJson } from "./api.ts";
 import { Inspector } from "./inspector.tsx";
 import { StarMap } from "./star-map.tsx";
-import { createTaskScope, projectGraph, selectDeliveries } from "./state.ts";
+import { createTaskScope, initialTimelineTab, projectGraph, selectDeliveries, type TimelineTab } from "./state.ts";
 import { Timeline } from "./timeline.tsx";
 import "./app.css";
 
 type Load<T> = { status: "loading" } | { status: "ready"; data: T } | { status: "error"; message: string };
+const NO_DELIVERY_SELECTION: readonly string[] = [];
 
 function Viewer() {
   const [timelineLoad, setTimelineLoad] = useState<Load<ViewerTimeline>>({ status: "loading" });
   const [graphLoad, setGraphLoad] = useState<Load<ViewerStarMap>>({ status: "loading" });
   const [selection, setSelection] = useState<readonly string[]>([]);
+  const [slotFocus, setSlotFocus] = useState<string | null>(null);
+  const [tab, setTab] = useState<TimelineTab>("all");
   const [collapsed, setCollapsed] = useState(false);
   const [chapterLine, setChapterLine] = useState<number | null>(null);
   const [hoverDelivery, setHoverDelivery] = useState<string | null>(null);
-  const [deliveryJump, setDeliveryJump] = useState<{ folder: string } | null>(null);
+  const [deliveryJump, setDeliveryJump] = useState<{ folder: string; focus?: true } | null>(null);
   const [activeNode, setActiveNode] = useState<string | null>(null);
   const [showTrials, setShowTrials] = useState(false);
   const [expanded, setExpanded] = useState(() => new Set<string>());
@@ -38,9 +41,16 @@ function Viewer() {
     setTimelineLoad({ status: "loading" });
     void timelineTasks.run((signal) => getJson("/api/timeline", TimelineSchema, signal)).then((timeline) => {
       if (timeline === undefined) return;
+      const initialTab = initialTimelineTab(timeline);
+      const delivery = initialTab === "dispatched"
+        ? timeline.deliveries.find(({ dispatches }) => dispatches.length > 0)?.folder ?? null
+        : timeline.focus;
+      const slot = initialTab === "slots" ? timeline.slots.find(({ targetTitle }) => targetTitle !== null)?.slot ?? null : null;
       setTimelineLoad({ status: "ready", data: timeline });
-      setSelection(timeline.focus === null ? [] : [timeline.focus]);
-      loadGraph(timeline.focus);
+      setTab(initialTab);
+      setSelection(delivery === null ? NO_DELIVERY_SELECTION : [delivery]);
+      setSlotFocus(slot);
+      loadGraph(slot === null ? delivery : `slot:${slot}`);
     }, (error: unknown) => setTimelineLoad({
       status: "error", message: error instanceof Error ? error.message : "Unable to read the Timeline",
     }));
@@ -57,13 +67,45 @@ function Viewer() {
   function chooseDelivery(folder: string, additive: boolean) {
     setDeliveryJump(null);
     const next = selectDeliveries(selection, folder, additive);
-    if (next.length === selection.length && next.every((id, index) => id === selection[index])) return;
+    if (slotFocus === null && next.length === selection.length && next.every((id, index) => id === selection[index])) return;
     setSelection(next);
+    setSlotFocus(null);
     setActiveNode(null);
-    if (next[0] !== selection[0]) loadGraph(next[0] ?? null);
+    if (slotFocus !== null || next[0] !== selection[0]) loadGraph(next[0] ?? null);
+  }
+
+  function chooseTab(next: TimelineTab) {
+    setTab(next);
+    setDeliveryJump(null);
+    setHoverDelivery(null);
+    if (next !== "slots" && slotFocus !== null) {
+      setSlotFocus(null);
+      setActiveNode(null);
+      loadGraph(selection[0] ?? null);
+    }
+  }
+
+  function chooseSlot(slot: ViewerTimeline["slots"][number], memberPkgId?: string) {
+    if (slot.targetTitle === null) return;
+    if (memberPkgId !== undefined) setActiveNode(memberPkgId);
+    if (slotFocus === slot.slot) return;
+    setSlotFocus(slot.slot);
+    if (memberPkgId === undefined) setActiveNode(null);
+    setDeliveryJump(null);
+    setHoverDelivery(null);
+    loadGraph(`slot:${slot.slot}`);
+  }
+
+  function openDispatchedDelivery(folder: string) {
+    chooseDelivery(folder, false);
+    setTab("dispatched");
+    setDeliveryJump({ folder, focus: true });
   }
 
   function highlightDelivery(folder: string) {
+    const sent = (timeline?.deliveries.find((delivery) => delivery.folder === folder)?.dispatches.length ?? 0) > 0;
+    if (tab === "slots") setTab(sent ? "dispatched" : "all");
+    else if (tab === "dispatched" && !sent) setTab("all");
     setDeliveryJump({ folder });
     setCollapsed(false);
   }
@@ -78,7 +120,10 @@ function Viewer() {
 
   const timeline = timelineLoad.status === "ready" ? timelineLoad.data : null;
   const focusedDelivery = selection[0] ?? null;
-  const graph = graphLoad.status === "ready" && graphLoad.data.focus === focusedDelivery ? graphLoad.data : null;
+  const focusedSlot = slotFocus === null ? undefined : timeline?.slots.find(({ slot }) => slot === slotFocus);
+  const graphFocus = slotFocus === null ? focusedDelivery : `slot:${slotFocus}`;
+  const graph = graphLoad.status === "ready" && graphLoad.data.focus === graphFocus ? graphLoad.data : null;
+  const activeDeliveries = slotFocus === null ? selection : NO_DELIVERY_SELECTION;
   const projection = useMemo(() => {
     if (graph === null || timeline === null) return null;
     return projectGraph(graph, selection, expanded, showTrials, timeline.slots);
@@ -86,17 +131,18 @@ function Viewer() {
   const node = activeNode === null ? undefined : graph?.nodes.find((item) => item.pkgId === activeNode);
   const deliveryTitles = useMemo(() => {
     const titles = new Map<string, string>();
-    for (const item of timeline?.deliveries ?? []) if (selection.includes(item.folder)) titles.set(item.folder, item.title);
+    for (const item of timeline?.deliveries ?? []) if (activeDeliveries.includes(item.folder)) titles.set(item.folder, item.title);
     return titles;
-  }, [timeline, selection]);
+  }, [timeline, activeDeliveries]);
   const deliveryTargets = useMemo(() => new Map(timeline?.deliveries.map((item) => [item.folder, item.pkgId])), [timeline]);
   const highlighted = useMemo(() => {
-    const chapter = timeline?.chapters.find((item) => item.lineNumber === chapterLine);
+    if (slotFocus !== null) return new Set<string>();
+    const chapter = tab === "all" ? timeline?.chapters.find((item) => item.lineNumber === chapterLine) : undefined;
     const folders = new Set(chapter?.deliveryRefs);
     if (deliveryJump !== null) folders.add(deliveryJump.folder);
     if (hoverDelivery !== null) folders.add(hoverDelivery);
     return folders;
-  }, [timeline, chapterLine, deliveryJump, hoverDelivery]);
+  }, [timeline, tab, slotFocus, chapterLine, deliveryJump, hoverDelivery]);
 
   return (
     <div class="viewer-shell">
@@ -115,15 +161,18 @@ function Viewer() {
         </main>
       ) : (
         <div class="viewer-workspace">
-          <Timeline timeline={timeline} collapsed={collapsed} selection={selection} highlighted={highlighted} jumpTo={deliveryJump}
-            chapter={chapterLine} onCollapse={() => { setCollapsed(!collapsed); setHoverDelivery(null); }}
-            onDelivery={chooseDelivery} onChapter={setChapterLine} onHoverDelivery={setHoverDelivery} />
+          <Timeline timeline={timeline} tab={tab} collapsed={collapsed} selection={activeDeliveries} highlighted={highlighted}
+            jumpTo={deliveryJump} chapter={chapterLine} focusedSlot={slotFocus} activeNode={activeNode}
+            onCollapse={() => { setCollapsed(!collapsed); setHoverDelivery(null); }}
+            onTab={chooseTab} onDelivery={chooseDelivery} onChapter={setChapterLine} onHoverDelivery={setHoverDelivery}
+            onSlot={chooseSlot} onDispatchedDelivery={openDispatchedDelivery} />
           <main class="viewer-graph" aria-labelledby="viewer-graph-title">
             <div class="viewer-graph-toolbar">
               <div>
                 <h1 id="viewer-graph-title">Star-Map</h1>
-                <p>{focusedDelivery === null ? "Project lineage" : selection.length === 1
-                  ? deliveryTitles.get(focusedDelivery) : `${selection.length} Deliveries overlaid`}</p>
+                <p>{focusedSlot !== undefined ? `Current Slot · ${focusedSlot.slot} · ${focusedSlot.targetTitle}`
+                  : focusedDelivery === null ? "Project lineage" : selection.length === 1
+                    ? deliveryTitles.get(focusedDelivery) : `${selection.length} Deliveries overlaid`}</p>
               </div>
               <label class="viewer-trials-toggle">
                 <input type="checkbox" checked={showTrials} onChange={(event) => setShowTrials(event.currentTarget.checked)} />
@@ -135,11 +184,12 @@ function Viewer() {
                 <div class="viewer-message">
                   {graphLoad.status === "error" ? <div role="alert">
                     <p>{graphLoad.message}</p>
-                    <button type="button" onClick={() => loadGraph(focusedDelivery)}>Retry Star-Map</button>
+                    <button type="button" onClick={() => loadGraph(graphFocus)}>Retry Star-Map</button>
                   </div> : <p role="status">Loading Star-Map…</p>}
                 </div>
               ) : projection.nodes.length === 0 ? (
-                <p class="viewer-message">{focusedDelivery === null ? "No Packages to display." : "No Packages found for the selected Deliveries."}</p>
+                <p class="viewer-message">{slotFocus !== null ? "No Packages found for the selected Current Slot."
+                  : focusedDelivery === null ? "No Packages to display." : "No Packages found for the selected Deliveries."}</p>
               ) : (
                 <StarMap {...projection} expanded={expanded} showTrials={showTrials} selected={activeNode}
                   highlightedDeliveries={highlighted} deliveryTitles={deliveryTitles} deliveryTargets={deliveryTargets}
@@ -147,7 +197,7 @@ function Viewer() {
               )}
             </div>
           </main>
-          {node !== undefined && <Inspector key={node.packagePath} node={node} selection={selection}
+          {node !== undefined && <Inspector key={node.packagePath} node={node} selection={activeDeliveries}
             onClose={() => setActiveNode(null)} onInput={(pkgId) => {
               if (graph?.nodes.some((item) => item.pkgId === pkgId)) setActiveNode(pkgId);
             }} />}

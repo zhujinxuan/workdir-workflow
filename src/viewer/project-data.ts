@@ -5,6 +5,7 @@ import { readDeliveryYaml } from "../core/delivery.ts";
 import { parseTimelineMarkdown } from "../core/timeline.ts";
 import { lineageDepth } from "../core/lineage.ts";
 import { findMarkdownH1 } from "../core/markdown-heading.ts";
+import { analyzeSlotConsistency } from "../core/slot-consistency.ts";
 import type { DeliveryVerification } from "../schemas/delivery.ts";
 import { PackageManifestSchema, type PackageManifest, type Sha256Prefixed } from "../schemas/package.ts";
 import { ViewerPathSchema, type VerifyPreview, type ViewerEdge, type ViewerNode, type ViewerStarMap, type ViewerTimeline } from "../schemas/viewer.ts";
@@ -12,10 +13,10 @@ import { projectRelativePath, resolveViewerPath, ViewerPathError } from "./paths
 
 type Delivery = ViewerTimeline["deliveries"][number];
 
-interface ProjectTimeline {
-  readonly timeline: ViewerTimeline;
-  readonly attachments: ReadonlyMap<string, readonly DeliveryVerification[]>;
-}
+type Slot = ViewerTimeline["slots"][number];
+type SlotRecord = Omit<Slot, "targetTitle" | "targetRole" | "targetCase" | "members" | "consistencyIssues"> & {
+  readonly targetPath: string | undefined;
+};
 
 function inspect(projectDir: string, relative: string) {
   try {
@@ -44,16 +45,21 @@ function metadataRelative(projectDir: string, parent: string, persisted: string)
   return projectRelativePath(projectDir, path.resolve(projectDir, parent, persisted));
 }
 
-function deliveryCase(projectDir: string, deliveryDir: string, persisted: string): string | null {
-  const relative = metadataRelative(projectDir, deliveryDir, persisted);
-  const target = relative === undefined ? undefined : inspect(projectDir, relative);
-  if (!target?.stat.isDirectory()) return null;
-  const storePath = projectRelativePath(projectDir, target.absolute)?.split("/");
-  if (storePath?.length !== 4 || storePath[1] !== "store" || storePath[3] !== "out") return null;
-  return storePath[0] ?? null;
+function packagePathForOutput(projectDir: string, target: { absolute: string; stat: fs.Stats } | undefined): string | undefined {
+  if (!target?.stat.isDirectory()) return undefined;
+  const relative = projectRelativePath(projectDir, target.absolute);
+  const parts = relative?.split("/");
+  return relative !== undefined && parts?.length === 4 && parts[1] === "store" && parts[3] === "out"
+    ? relative.slice(0, -"/out".length) : undefined;
 }
 
-export function readProjectTimeline(projectDir: string): ProjectTimeline {
+function deliveryCase(projectDir: string, deliveryDir: string, persisted: string): string | null {
+  const relative = metadataRelative(projectDir, deliveryDir, persisted);
+  const targetPath = packagePathForOutput(projectDir, relative === undefined ? undefined : inspect(projectDir, relative));
+  return targetPath === undefined ? null : targetPath.slice(0, targetPath.indexOf("/"));
+}
+
+function readDeliveries(projectDir: string) {
   const deliveries: Delivery[] = [];
   const attachments = new Map<string, readonly DeliveryVerification[]>();
   for (const folder of folders(projectDir, "deliveries")) {
@@ -69,6 +75,10 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
       pkgId: data.build.pkg_id,
       caseName: deliveryCase(projectDir, directory, data.build.relpath),
       deliverablePath,
+      doNotSend: data.do_not_send === undefined ? null : {
+        markedAt: data.do_not_send.marked_at,
+        reason: data.do_not_send.reason,
+      },
       dispatches: data.dispatches.map((dispatch) => {
         const bundle = dispatch.bundle_file === undefined ? undefined : metadataRelative(projectDir, directory, dispatch.bundle_file);
         const available = bundle !== undefined && file(projectDir, bundle) !== undefined;
@@ -83,7 +93,10 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
     attachments.set(folder, data.verifications);
   }
   deliveries.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || compareText(a.folder, b.folder));
+  return { deliveries, attachments };
+}
 
+function readTimelineChapters(projectDir: string, deliveries: Delivery[]): ViewerTimeline["chapters"] {
   const deliveryByFolder = new Map(deliveries.map((delivery) => [delivery.folder, delivery]));
   const markdown = file(projectDir, "registry/timeline.md");
   const chapters = markdown === undefined ? [] : parseTimelineMarkdown(fs.readFileSync(markdown.absolute, "utf8"));
@@ -105,8 +118,11 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
     }
     chapter.deliveryRefs = [...refs];
   }
+  return chapters;
+}
 
-  const slots: ViewerTimeline["slots"] = [];
+function readSlots(projectDir: string): SlotRecord[] {
+  const slots: SlotRecord[] = [];
   for (const folder of listSlotNames(path.join(projectDir, "registry", "current"))) {
     const directory = `registry/current/${folder}`;
     const storage = resolveSlotStorage(path.join(projectDir, directory));
@@ -115,7 +131,7 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
     if (stored === undefined) continue;
     const metadata = file(projectDir, `${stored}/slot.yaml`);
     if (metadata === undefined) continue;
-    const { schema: _schema, pkg_relpath, ...data } = readSlotYaml(metadata.absolute);
+    const { schema: _schema, pkg_relpath, divergence_override, ...data } = readSlotYaml(metadata.absolute);
     if (data.slot !== folder) continue;
     const outPath = `${directory}/out`;
     const actual = inspect(projectDir, `${stored}/out`);
@@ -123,6 +139,8 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
     const expected = relative === undefined ? undefined : inspect(projectDir, relative);
     slots.push({
       ...data,
+      targetPath: packagePathForOutput(projectDir, expected),
+      divergenceOverride: divergence_override ?? null,
       outPath,
       linkHealthy: !storage.needsRepair && actual?.stat.isDirectory() === true && expected?.stat.isDirectory() === true &&
         path.relative(actual.absolute, expected.absolute) === "" &&
@@ -130,7 +148,7 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
     });
   }
 
-  return { timeline: { project: path.basename(projectDir), focus: deliveries[0]?.folder ?? null, deliveries, chapters, slots }, attachments };
+  return slots;
 }
 
 interface PackageCopy {
@@ -197,6 +215,72 @@ function packageCopies(projectDir: string): Map<Sha256Prefixed, PackageCopy[]> {
   return copiesById;
 }
 
+function selectSlotTarget(slot: SlotRecord, copies: readonly PackageCopy[] | undefined) {
+  if (copies === undefined) return undefined;
+  const bound = copies.find((copy) => copy.packagePath === slot.targetPath);
+  const copy = preferredCopy(copies, bound?.caseName ?? null);
+  return { copy, caseName: bound?.caseName ?? copy.caseName };
+}
+
+export function readProjectTimeline(projectDir: string): ViewerTimeline {
+  const { deliveries } = readDeliveries(projectDir);
+  const chapters = readTimelineChapters(projectDir, deliveries);
+  const timeline: ViewerTimeline = {
+    project: path.basename(projectDir), focus: deliveries[0]?.folder ?? null, deliveries, chapters, slots: [],
+  };
+  const slots = readSlots(projectDir);
+  if (slots.length === 0) return timeline;
+
+  const copiesById = packageCopies(projectDir);
+  const dispatchedById = new Map<Sha256Prefixed, Slot["members"][number]["dispatchedDeliveries"]>();
+  for (const { pkgId, folder, title, dispatches } of deliveries) {
+    if (dispatches.length === 0) continue;
+    const summary = { folder, title, dispatchCount: dispatches.length };
+    const dispatched = dispatchedById.get(pkgId);
+    if (dispatched === undefined) dispatchedById.set(pkgId, [summary]);
+    else dispatched.push(summary);
+  }
+  const projectedByName = new Map<string, Slot>();
+  for (const slot of slots) {
+    const target = selectSlotTarget(slot, copiesById.get(slot.pkg_id));
+    const { targetPath: _targetPath, ...record } = slot;
+    const members: Slot["members"] = [];
+    if (target !== undefined) {
+      const inputs = target.copy.manifest.identity.inputs;
+      for (const [name, { pkg: pkgId }] of Object.entries(inputs).sort(([a], [b]) => compareText(a, b))) {
+        const copies = copiesById.get(pkgId);
+        const member = copies === undefined ? undefined : preferredCopy(copies, target.caseName);
+        members.push({
+          name, pkgId,
+          title: member === undefined ? null : member.title ?? member.manifest.meta.slug,
+          role: member?.manifest.identity.role ?? null,
+          dispatchedDeliveries: dispatchedById.get(pkgId) ?? [],
+        });
+      }
+    }
+    const projected: Slot = {
+      ...record,
+      targetTitle: target === undefined ? null : target.copy.title ?? target.copy.manifest.meta.slug,
+      targetRole: target?.copy.manifest.identity.role ?? null,
+      targetCase: target?.caseName ?? null,
+      members, consistencyIssues: [],
+    };
+    projectedByName.set(slot.slot, projected);
+    timeline.slots.push(projected);
+  }
+
+  const findings = analyzeSlotConsistency(
+    slots.map(({ slot, pkg_id }) => ({ name: slot, pkgId: pkg_id })),
+    (id) => copiesById.get(id)?.[0]?.manifest,
+  );
+  for (const finding of findings) {
+    const roots = new Set(finding.left.roots);
+    for (const name of finding.right.roots) roots.add(name);
+    for (const name of roots) projectedByName.get(name)?.consistencyIssues.push(finding);
+  }
+  return timeline;
+}
+
 function verifyPreview(projectDir: string, verify: ViewerNode, readmeSize: number | undefined): VerifyPreview | null {
   let best: VerifyPreview | null = null;
   let bestRank = Infinity;
@@ -216,14 +300,21 @@ function verifyPreview(projectDir: string, verify: ViewerNode, readmeSize: numbe
 
 /** Returns the full graph so client-side Delivery selection and trial expansion need not re-scan it. */
 export function readStarMap(projectDir: string, focus?: string): ViewerStarMap | undefined {
-  const { timeline, attachments } = readProjectTimeline(projectDir);
-  const folder = focus === "" ? null : focus ?? timeline.focus;
-  const delivery = timeline.deliveries.find((item) => item.folder === folder);
-  if (folder !== null && delivery === undefined) return undefined;
+  const { deliveries, attachments } = readDeliveries(projectDir);
+  const slots = readSlots(projectDir);
+  let graphFocus = focus ?? deliveries[0]?.folder ?? "";
+  if (graphFocus.startsWith("delivery:")) graphFocus = graphFocus.slice("delivery:".length);
+  const slot = graphFocus.startsWith("slot:") ? slots.find((item) => item.slot === graphFocus.slice("slot:".length)) : undefined;
+  const delivery = slot === undefined ? deliveries.find((item) => item.folder === graphFocus) : undefined;
+  if (graphFocus !== "" && delivery === undefined && slot === undefined) return undefined;
+  const copiesById = packageCopies(projectDir);
+  const target = slot === undefined ? undefined : selectSlotTarget(slot, copiesById.get(slot.pkg_id));
+  if (slot !== undefined && target === undefined) return undefined;
+  const focusedCase = target?.caseName ?? delivery?.caseName ?? null;
   const nodes = new Map<Sha256Prefixed, ViewerNode>();
   const preferred = new Map<Sha256Prefixed, PackageCopy>();
-  for (const [pkgId, copies] of packageCopies(projectDir)) {
-    const copy = preferredCopy(copies, delivery?.caseName ?? null);
+  for (const [pkgId, copies] of copiesById) {
+    const copy = preferredCopy(copies, focusedCase);
     const { manifest, packagePath } = copy;
     const outputs = manifest.outputs.flatMap((output) => {
       const projectPath = `${packagePath}/out/${output.path}`;
@@ -275,7 +366,7 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
   }
 
   const previews = new Map<Sha256Prefixed, VerifyPreview | null>();
-  for (const item of timeline.deliveries) {
+  for (const item of deliveries) {
     const build = nodes.get(item.pkgId);
     if (build?.role !== "build") continue;
     const reachable = [build];
@@ -308,7 +399,7 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
 
   // A Current Slot also references the inputs of its authoritative Package.
   const current = new Set<Sha256Prefixed>();
-  const pending = timeline.slots.map(({ pkg_id }) => pkg_id);
+  const pending = slots.map(({ pkg_id }) => pkg_id);
   for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
     if (current.has(id)) continue;
     current.add(id);
@@ -332,5 +423,5 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
     }
     node.foldedTrialCount = node.trialPkgIds.length;
   }
-  return { focus: folder, nodes: [...nodes.values()], edges };
+  return { focus: graphFocus || null, nodes: [...nodes.values()], edges };
 }

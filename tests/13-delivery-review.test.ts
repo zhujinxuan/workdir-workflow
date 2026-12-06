@@ -122,10 +122,11 @@ test("Delivery cancel marks an unsent ledger without changing its existing facts
       ...before,
       do_not_send: { marked_at: expect.stringMatching(/Z$/), reason },
     });
-    expect(result).toEqual({
+    const expected = {
       projectDir: delivery.projectDir, folderName: delivery.folderName, deliveryDir: delivery.deliveryDir,
       delivery: after,
-    });
+    };
+    expect(result).toEqual<typeof expected>(expected);
   });
 });
 

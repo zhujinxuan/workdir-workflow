@@ -21,7 +21,7 @@ To keep the config elsewhere, use `--config /path/to/config.json` or set `WPKG_C
 |---|---|
 | `wpkg case` | `new <slug> --project <name>`, `copy <pkg_ref>`, `doctor [--case <path>]` |
 | `wpkg pkg` | `ingest <slug> --from <path>`, `draft new/run/list/discard`, `seal <draft>`, `trace <pkg_ref>`, `diff <pkg_ref> <pkg_ref>` |
-| `wpkg project` | `deliver create/attach-verify/pack`, `dispatch`, `slot set/list`, `retitle`, `repair-links`, `doctor`, `view [project]` |
+| `wpkg project` | `deliver create/attach-verify/pack/cancel`, `dispatch`, `slot set/list/check/bundle`, `retitle`, `repair-links`, `doctor`, `view [project]` |
 | `wpkg blob` | `status`, `push [project-or-case]`, `pull <case-or-pkg-ref>`, `prune [--budget <size>] [--case <path>]` |
 
 `<pkg_ref>` accepts a full `sha256:` Package ID, unique hexadecimal prefix, Store directory name, `delivery:<folder>`, or `current:<slot>` in the relevant scope. Resolve those references to full IDs for Recipe Input Slots; a mutable Current Slot is not a compute dependency.

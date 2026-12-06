@@ -3,6 +3,7 @@ import { loadWpkgConfig } from "../../core/config.ts";
 import {
   attachVerify,
   cancelDelivery,
+  checkCurrentSlots,
   deliverBuild,
   listCurrentSlots,
   packDelivery,
@@ -12,6 +13,7 @@ import {
   setCurrentSlot,
 } from "../../core/delivery.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
+import { buildProjectSlotBundleCommand } from "./project-slot-bundle.ts";
 
 export interface ProjectRouteDeps {
   readonly runCommand: (
@@ -62,6 +64,13 @@ interface RepairLinksFlags extends GlobalFlags {
 
 interface SlotSetFlags extends GlobalFlags {
   readonly note: string;
+  readonly allowDivergence: boolean;
+  readonly reason?: string | undefined;
+  readonly project?: string | undefined;
+}
+
+interface SlotCheckFlags extends GlobalFlags {
+  readonly slot?: string | undefined;
   readonly project?: string | undefined;
 }
 
@@ -443,6 +452,17 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
           parse: (val: string) => val,
           brief: "Brief 1-line note explaining this authoritative Current Slot pointer",
         },
+        allowDivergence: {
+          kind: "boolean",
+          default: false,
+          brief: "Acknowledge divergent Package inputs; requires --reason",
+        },
+        reason: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Reason for accepting the divergence",
+          optional: true,
+        },
         project: {
           kind: "parsed",
           parse: (val: string) => val,
@@ -471,6 +491,8 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
           slot,
           pkgRef,
           note: flags.note,
+          allowDivergence: flags.allowDivergence,
+          ...(flags.reason !== undefined ? { reason: flags.reason } : {}),
           cwd: this.cwd,
           config,
           env: this.env,
@@ -483,6 +505,47 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
           data: result,
           humanText: `Set slot "${result.slot}" -> ${result.slotData.pkg_id} (${result.linkKind})`,
         };
+      });
+    },
+  });
+
+  const slotCheckCommand = buildCommand<SlotCheckFlags, string[], WpkgContext>({
+    docs: { brief: "Check Current Slot or candidate Package input graphs without writing anything" },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        slot: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Inspect this Current Slot, or simulate replacing it if candidate Packages are supplied",
+          optional: true,
+        },
+        project: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Target project name or path (defaults to searching upward from cwd)",
+          optional: true,
+        },
+      },
+      positional: {
+        kind: "array",
+        parameter: {
+          brief: "Candidate Package references or Current Slot names (defaults to all Current Slots)",
+          parse: (val: string) => val,
+        },
+      },
+    },
+    async func(this: WpkgContext, flags: SlotCheckFlags, ...refs: string[]) {
+      await deps.runCommand(this, "project slot check", () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const result = checkCurrentSlots({
+          refs,
+          cwd: this.cwd,
+          config,
+          ...(flags.project !== undefined ? { projectOption: flags.project } : {}),
+          ...(flags.slot !== undefined ? { slot: flags.slot } : {}),
+        });
+        return { data: result, humanText: "No Current Slot divergence found." };
       });
     },
   });
@@ -591,6 +654,8 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
   const projectSlotRoutes = buildRouteMap({
     routes: {
       set: slotSetCommand,
+      check: slotCheckCommand,
+      bundle: buildProjectSlotBundleCommand(deps.runCommand),
       list: slotListCommand,
     },
     docs: { brief: "Manage authoritative Project Registry Current Slots" },

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DeliveryDispatchSchema } from "./delivery.ts";
+import { DeliveryDispatchSchema, SlotCheckResultSchema } from "./delivery.ts";
 
 import { BlobMirrorDescriptorSchema } from "./blob.ts";
 import { DoctorReportSchema } from "./doctor.ts";
@@ -80,6 +80,7 @@ const errorDetails: DetailSchemas = {
   }),
   SLOT_RECOVERY_UNPROVEN: z.object({ slotDir: NonEmptyStringSchema }).strict(),
   SLOT_NAME_MISMATCH: z.object({ slotDir: NonEmptyStringSchema, slotYamlPath: NonEmptyStringSchema }).strict(),
+  SLOT_DIVERGENCE: SlotCheckResultSchema,
   FROZEN_V1_V4_WORKTREE: z.object({
     frozenDir: NonEmptyStringSchema,
     dagFile: NonEmptyStringSchema,

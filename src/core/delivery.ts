@@ -15,6 +15,7 @@ import {
   PackFormatSchema,
   RepairLinksResultSchema,
   RetitleResultSchema,
+  SlotCheckResultSchema,
   SlotListResultSchema,
   SlotSetResultSchema,
   SlotSlugSchema,
@@ -29,21 +30,24 @@ import {
   type RepairLinkItem,
   type RepairLinksResult,
   type RetitleResult,
+  type SlotCheckResult,
   type SlotListItem,
   type SlotListResult,
   type SlotSetResult,
+  type SlotSlug,
 } from "../schemas/delivery.ts";
-import type { Sha256Prefixed } from "../schemas/package.ts";
+import type { PackageManifest, Sha256Prefixed } from "../schemas/package.ts";
 import { assertArchiveSignature, publishOutboundArchive } from "./archive.ts";
 import { formatLocalDatePrefix } from "./case.ts";
 import { assertReplaceableSlot, installSlotGeneration, listSlotNames, readSlotSnapshot, repairSlotPointers, resolveSlotStorage, withSlotWriter } from "./current-slot.ts";
 import { WpkgError } from "./exit.ts";
 import { withFileLock } from "./file-lock.ts";
-import { assertNotFrozenLegacy } from "./freeze.ts";
+import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
 import { computePackageHashesAndId, hashFileBytes, stripSha256Prefix } from "./hash.ts";
 import { assertNotRealPathConflict, createDirectoryLink, isDirectoryLink, readDirectoryLinkTarget, removeDirectoryLink, replaceDirectoryLink } from "./links.ts";
 import { findMarkdownH1 } from "./markdown-heading.ts";
 import { pathContains, relativeWithin } from "./path-containment.ts";
+import { analyzeSlotConsistency, type SlotConsistencyFinding, type SlotConsistencyRoot } from "./slot-consistency.ts";
 import {
   findAllProjectPkgMatches,
   isCaseDirectory,
@@ -1070,7 +1074,142 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
   });
 }
 
-export interface SetCurrentSlotInput {
+function activeSlotRoots(projectDir: string, excluding?: string): SlotConsistencyRoot[] {
+  const currentDir = path.join(projectDir, "registry", "current");
+  assertNotFrozenLegacy([currentDir], projectDir);
+  const roots: SlotConsistencyRoot[] = [];
+  for (const name of listSlotNames(currentDir)) {
+    if (name === excluding) continue;
+    const slotDir = path.join(currentDir, name);
+    const storage = resolveSlotStorage(slotDir);
+    if (storage === undefined) continue;
+    assertNotFrozenLegacy([storage.dir], projectDir);
+    const snapshot = readSlotSnapshot(slotDir, storage);
+    if (snapshot !== undefined) roots.push({ name, pkgId: snapshot.slotData.pkg_id });
+  }
+  return roots;
+}
+
+function projectSlotFindings(projectDir: string, roots: readonly SlotConsistencyRoot[]): SlotConsistencyFinding[] {
+  if (roots.length === 0) return [];
+  const manifests = new Map<Sha256Prefixed, PackageManifest>();
+  for (const caseDir of listProjectCases(projectDir)) {
+    const storeDir = path.join(caseDir, "store");
+    if (!fs.lstatSync(storeDir, { throwIfNoEntry: false })?.isDirectory() || isFrozenLegacyDir(storeDir)) continue;
+    const caseName = path.basename(caseDir);
+    for (const entry of fs.readdirSync(storeDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".staging-")) continue;
+      const pkgDir = path.join(storeDir, entry.name);
+      const record = fs.lstatSync(path.join(pkgDir, "manifest.json"), { throwIfNoEntry: false });
+      if (!record?.isFile() || isFrozenLegacyDir(pkgDir)) continue;
+      const manifest = readStoreManifest(pkgDir);
+      if (!manifests.has(manifest.pkg_id) || manifest.meta.origin_case === caseName) {
+        manifests.set(manifest.pkg_id, manifest);
+      }
+    }
+  }
+  return analyzeSlotConsistency(roots, id => manifests.get(id));
+}
+
+function assertSlotConsistency(projectDir: string, findings: SlotConsistencyFinding[]): void {
+  if (findings.length === 0) return;
+  const lines = [`Found ${findings.length} Current Slot divergence finding(s):`];
+  for (const { left, right, signals, outputsEqual, diffSummary } of findings) {
+    lines.push(
+      `  ${left.pkgId} (${left.roots.join(", ")}) vs ${right.pkgId} (${right.roots.join(", ")}): ${signals.join(", ")}`,
+      `    Output bytes: ${outputsEqual ? "identical" : "different"} (outputsEqual=${outputsEqual})`,
+    );
+    if (diffSummary.onlyInLeft.length > 0) lines.push(`    Only in left: ${diffSummary.onlyInLeft.join(", ")}`);
+    if (diffSummary.onlyInRight.length > 0) lines.push(`    Only in right: ${diffSummary.onlyInRight.join(", ")}`);
+    if (diffSummary.modified.length > 0) lines.push(`    Modified: ${diffSummary.modified.join(", ")}`);
+  }
+  throw new WpkgError(EXIT_PRECONDITION, "SLOT_DIVERGENCE", lines.join("\n"), { projectDir, findings });
+}
+
+interface SlotConsistencyOverride {
+  readonly allowDivergence?: boolean;
+  readonly reason?: string;
+}
+
+function slotOverrideReason(input: SlotConsistencyOverride): string | undefined {
+  return input.allowDivergence ? assertNonEmptyTrimmed(input.reason ?? "", "reason") : undefined;
+}
+
+interface SlotPreflightInput extends SlotConsistencyOverride {
+  readonly projectRoot: string;
+  readonly roots: readonly SlotConsistencyRoot[];
+  readonly replacingSlot?: string;
+}
+
+/** Read-only preflight; supplying a replacement Slot also checks remaining active Slots. */
+export function preflightSlotConsistency(input: SlotPreflightInput): SlotConsistencyFinding[] {
+  const reason = slotOverrideReason(input);
+  const roots = input.replacingSlot === undefined
+    ? input.roots
+    : [...input.roots, ...activeSlotRoots(input.projectRoot, input.replacingSlot)];
+  const findings = projectSlotFindings(input.projectRoot, roots);
+  if (reason === undefined) assertSlotConsistency(input.projectRoot, findings);
+  return findings;
+}
+
+interface CheckCurrentSlotsInput {
+  readonly refs: readonly string[];
+  readonly slot?: string;
+  readonly projectOption?: string;
+  readonly cwd: string;
+  readonly config: WpkgConfig;
+}
+
+export function checkCurrentSlots(input: CheckCurrentSlotsInput): SlotCheckResult {
+  const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
+  const slot = input.slot === undefined ? undefined : parseSlotName(input.slot);
+  const active = activeSlotRoots(projectDir);
+  let roots: SlotConsistencyRoot[];
+  if (input.refs.length === 0) {
+    if (slot !== undefined && !active.some(root => root.name === slot)) {
+      throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current Slot "${slot}" is not set.`, { slot, projectDir });
+    }
+    roots = active;
+  } else {
+    roots = input.refs.map(ref => ({
+      name: slot !== undefined && input.refs.length === 1 ? slot : ref,
+      pkgId: active.find(root => root.name === ref)?.pkgId ?? resolveProjectPkgRef(projectDir, ref).pkgId,
+    }));
+    if (slot !== undefined) {
+      for (const root of active) if (root.name !== slot) roots.push(root);
+    }
+  }
+  const findings = projectSlotFindings(projectDir, roots);
+  assertSlotConsistency(projectDir, findings);
+  return SlotCheckResultSchema.parse({ projectDir, findings });
+}
+
+function parseSlotName(slot: string): SlotSlug {
+  if (slot === "assets") {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "RETIRED_REGISTRY_ASSETS",
+      `Refused: "registry/assets/" is retired in wpkg v5. Use official Source packages and named registry/current/<slot>/ pointers instead.`,
+      { slot },
+    );
+  }
+  const parsedSlot = SlotSlugSchema.safeParse(slot);
+  if (!parsedSlot.success) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_SLOT_SLUG",
+      `Invalid slot slug "${slot}": ${parsedSlot.error.issues.map((i) => i.message).join("; ")}`,
+      { slot },
+    );
+  }
+  return parsedSlot.data;
+}
+
+export function validateCurrentSlotSelection(slot: string, note: string): { slot: SlotSlug; note: string } {
+  return { slot: parseSlotName(slot), note: assertNonEmptyTrimmed(note, "note") };
+}
+
+export interface SetCurrentSlotInput extends SlotConsistencyOverride {
   readonly slot: string;
   readonly pkgRef: string;
   readonly note: string;
@@ -1082,25 +1221,8 @@ export interface SetCurrentSlotInput {
 }
 
 export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
-  if (input.slot === "assets") {
-    throw new WpkgError(
-      EXIT_USAGE_OR_FREEZE,
-      "RETIRED_REGISTRY_ASSETS",
-      `Refused: "registry/assets/" is retired in wpkg v5. Use official Source packages and named registry/current/<slot>/ pointers instead.`,
-      { slot: input.slot },
-    );
-  }
-  const parsedSlot = SlotSlugSchema.safeParse(input.slot);
-  if (!parsedSlot.success) {
-    throw new WpkgError(
-      EXIT_USAGE_OR_FREEZE,
-      "INVALID_SLOT_SLUG",
-      `Invalid slot slug "${input.slot}": ${parsedSlot.error.issues.map((i) => i.message).join("; ")}`,
-      { slot: input.slot },
-    );
-  }
-  const slot = parsedSlot.data;
-  const note = assertNonEmptyTrimmed(input.note, "note");
+  const { slot, note } = validateCurrentSlotSelection(input.slot, input.note);
+  const reason = slotOverrideReason(input);
   const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
   const resolved = resolveProjectPkgRef(projectDir, input.pkgRef);
 
@@ -1118,8 +1240,11 @@ export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
   const outLink = path.join(slotDir, "out");
   const targetOutDir = path.join(resolved.pkgDir, "out");
 
-  assertNotFrozenLegacy([targetOutDir], input.cwd);
-  return withSlotWriter(slotDir, input.cwd, () => {
+  // Keep the decision and publication under the same Project lock, and retain
+  // the per-Slot writer lock to exclude repair of this specific pointer.
+  const projectLock = path.join(projectDir, ".wpkg-current-slots.lock");
+  assertNotFrozenLegacy([slotYamlPath, outLink, targetOutDir, projectLock], input.cwd);
+  return withFileLock(projectLock, () => withSlotWriter(slotDir, input.cwd, () => {
     const previous = resolveSlotStorage(slotDir);
     assertReplaceableSlot(slotDir, previous);
     if (previous !== undefined) {
@@ -1128,21 +1253,31 @@ export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
     }
     const previousPkgId = readSlotSnapshot(slotDir, previous)?.slotData.pkg_id;
     verifyLinkTargetParity(targetOutDir, resolved.pkgId, slotYamlPath);
+    const findings = preflightSlotConsistency({
+      projectRoot: projectDir,
+      roots: [{ name: slot, pkgId: resolved.pkgId }],
+      replacingSlot: slot,
+      ...(reason === undefined ? {} : { allowDivergence: true, reason }),
+    });
+    const updatedAt = (input.now ?? new Date()).toISOString();
     const slotData = SlotYamlSchema.parse({
       schema: "workdir-current-slot/v5",
       slot,
       pkg_id: resolved.pkgId,
       pkg_relpath: toPosixRelPath(slotDir, targetOutDir),
       note,
-      updated_at: (input.now ?? new Date()).toISOString(),
+      updated_at: updatedAt,
       ...(previousPkgId !== undefined ? { previous_pkg_id: previousPkgId } : {}),
+      ...(reason !== undefined && findings.length > 0
+        ? { divergence_override: { acknowledged_at: updatedAt, reason, finding_count: findings.length } }
+        : {}),
     });
     const options = input.env === undefined ? {} : { env: input.env };
     const link = installSlotGeneration(slotDir, previous, slotData, targetOutDir, options);
     return SlotSetResultSchema.parse({
       projectDir, slot, slotDir, slotYamlPath, outLink, linkKind: link.kind, usedFallback: link.usedFallback, slotData,
     });
-  });
+  }));
 }
 
 export interface ListCurrentSlotsInput {

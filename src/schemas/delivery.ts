@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SlotConsistencyFindingSchema } from "../core/slot-consistency.ts";
 import { Sha256PrefixedSchema } from "./package.ts";
 
 export const MAX_DELIVERY_FOLDER_LENGTH = 40;
@@ -71,6 +72,12 @@ export const DeliveryYamlSchema = z
   .strict();
 export type DeliveryYaml = z.infer<typeof DeliveryYamlSchema>;
 
+export const SlotDivergenceOverrideSchema = z.object({
+  acknowledged_at: z.string().datetime({ offset: true }),
+  reason: z.string().trim().min(1),
+  finding_count: z.number().int().positive(),
+}).strict();
+
 export const SlotYamlSchema = z
   .object({
     schema: z.literal("workdir-current-slot/v5"),
@@ -80,6 +87,7 @@ export const SlotYamlSchema = z
     note: z.string().min(1),
     updated_at: z.string().datetime({ offset: true }),
     previous_pkg_id: Sha256PrefixedSchema.optional(),
+    divergence_override: SlotDivergenceOverrideSchema.optional(),
   })
   .strict();
 export type SlotYaml = z.infer<typeof SlotYamlSchema>;
@@ -175,6 +183,12 @@ export const SlotSetResultSchema = z
   })
   .strict();
 export type SlotSetResult = z.infer<typeof SlotSetResultSchema>;
+
+export const SlotCheckResultSchema = z.object({
+  projectDir: z.string().min(1),
+  findings: z.array(SlotConsistencyFindingSchema),
+}).strict();
+export type SlotCheckResult = z.infer<typeof SlotCheckResultSchema>;
 
 export const SlotListItemSchema = z
   .object({

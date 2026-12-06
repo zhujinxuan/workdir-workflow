@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { DeliveryDispatchSchema, SlotYamlSchema, TimelineEntrySchema } from "./delivery.ts";
+import { SlotConsistencyFindingSchema } from "../core/slot-consistency.ts";
+import { DeliveryDispatchSchema, DeliveryDoNotSendSchema, SlotDivergenceOverrideSchema, SlotSlugSchema, SlotYamlSchema, TimelineEntrySchema } from "./delivery.ts";
 import { HermeticitySchema, InputSlotSchema, PackageRoleSchema, Sha256PrefixedSchema, TreeEntrySchema } from "./package.ts";
 
 // Use project-relative POSIX paths over HTTP even on Windows. Reject Windows aliases, ADS and device names.
@@ -31,12 +32,34 @@ const ViewerDeliverySchema = z.object({
   caseName: FolderSchema.nullable(),
   deliverablePath: ViewerPathSchema,
   dispatches: z.array(ViewerDispatchSchema),
+  doNotSend: z.object({
+    markedAt: DeliveryDoNotSendSchema.shape.marked_at,
+    reason: DeliveryDoNotSendSchema.shape.reason,
+  }).strict().nullable(),
   chapterLines: z.array(z.number().int().positive()),
 }).strict();
 
-const ViewerSlotSchema = SlotYamlSchema.omit({ schema: true, pkg_relpath: true }).extend({
+const ViewerSlotMemberSchema = z.object({
+  name: z.string().min(1),
+  pkgId: Sha256PrefixedSchema,
+  title: z.string().min(1).nullable(),
+  role: PackageRoleSchema.nullable(),
+  dispatchedDeliveries: z.array(z.object({
+    folder: FolderSchema,
+    title: z.string().min(1),
+    dispatchCount: z.number().int().positive(),
+  }).strict()),
+}).strict();
+
+const ViewerSlotSchema = SlotYamlSchema.omit({ schema: true, pkg_relpath: true, divergence_override: true }).extend({
   outPath: ViewerPathSchema,
   linkHealthy: z.boolean(),
+  targetTitle: z.string().min(1).nullable(),
+  targetRole: PackageRoleSchema.nullable(),
+  targetCase: FolderSchema.nullable(),
+  members: z.array(ViewerSlotMemberSchema),
+  consistencyIssues: z.array(SlotConsistencyFindingSchema),
+  divergenceOverride: SlotDivergenceOverrideSchema.nullable(),
 }).strict();
 
 export const TimelineSchema = z.object({
@@ -94,9 +117,15 @@ const ViewerEdgeSchema = z.discriminatedUnion("kind", [
 ]);
 export type ViewerEdge = z.infer<typeof ViewerEdgeSchema>;
 
-export const StarMapQuerySchema = z.object({ focus: z.union([FolderSchema, z.literal("")]).optional() }).strict();
+const SlotFocusSchema = z.string().refine((focus) =>
+  focus.startsWith("slot:") && SlotSlugSchema.safeParse(focus.slice("slot:".length)).success);
+const DeliveryFocusSchema = z.string().refine((focus) =>
+  focus.startsWith("delivery:") && FolderSchema.safeParse(focus.slice("delivery:".length)).success);
+export const StarMapQuerySchema = z.object({
+  focus: z.union([FolderSchema, SlotFocusSchema, DeliveryFocusSchema, z.literal("")]).optional(),
+}).strict();
 export const StarMapSchema = z.object({
-  focus: FolderSchema.nullable(),
+  focus: z.union([FolderSchema, SlotFocusSchema]).nullable(),
   nodes: z.array(ViewerNodeSchema),
   edges: z.array(ViewerEdgeSchema),
 }).strict();
