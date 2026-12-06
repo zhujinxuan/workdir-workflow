@@ -11,7 +11,11 @@ description: "Use for workdir requests: create engineering Cases, ingest Source 
 
 ## Run `wpkg`
 
-Examples use the installed `wpkg` command. Otherwise invoke `bun "$SKILL/src/cli/wpkg.ts"` with the same arguments (`SKILL` is this skill's directory). Use `wpkg <group> ... --help` for exact syntax. Commands that infer scope search upward from cwd; choose the intended Case or Project explicitly when inference would be ambiguous. `--config` overrides `WPKG_CONFIG`, then the repo's [`wpkg.config.json`](wpkg.config.json).
+Examples use the installed `wpkg` command. Otherwise invoke `bun "$SKILL/src/cli/wpkg.ts"` with the same arguments (`SKILL` is this skill's directory). Use `wpkg <group> ... --help` for exact syntax. Commands that infer scope search upward from cwd; choose the intended Case or Project explicitly when inference would be ambiguous.
+
+For a fresh checkout, copy [`wpkg.config.example.json`](wpkg.config.example.json) to `wpkg.config.json` at the checkout root. The local file is Git-ignored. Set `defaultRoot` to the absolute path of your workdirs root outside the checkout: the example's `./workdirs` resolves from the command's working directory, not from the config file. Add [repo ID mappings](references/recipe.md#bind-inputs-and-runtime) only when a Recipe needs them.
+
+To keep the config elsewhere, use `--config /path/to/config.json` or set `WPKG_CONFIG`. `wpkg` picks `--config` first, then `WPKG_CONFIG`, then the checkout-root `wpkg.config.json`. Relative config file paths resolve from the command's working directory.
 
 | Group | Scope and entry points |
 |---|---|

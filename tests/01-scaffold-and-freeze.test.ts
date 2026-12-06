@@ -66,9 +66,9 @@ afterEach(() => {
 });
 
 describe("wpkg scaffold and case new", () => {
-  test("repo wpkg.config.json validates against WpkgConfigSchema and --help exposes all 4 groups", () => {
+  test("shipped wpkg.config.example.json validates against WpkgConfigSchema and --help exposes all 4 groups", () => {
     const raw = JSON.parse(
-      fs.readFileSync(path.join(REPO_ROOT, "wpkg.config.json"), "utf8"),
+      fs.readFileSync(path.join(REPO_ROOT, "wpkg.config.example.json"), "utf8"),
     );
     const parsedConfig = WpkgConfigSchema.safeParse(raw);
     expect(parsedConfig.success).toBe(true);

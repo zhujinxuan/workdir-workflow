@@ -10,6 +10,6 @@ To continue engineering work, start a [separate v5 Case](../commands/workdir-new
 |---|---|
 | `workdir-dag.yaml`, old step/axis directories | Static lineage records. Preserve original paths, including non-padded step names that outside scripts or QGIS projects may still refer to. |
 | `tasks.yaml`, `workdir-convert-journal/`, old locks and reports | Inert historical evidence; not input to `wpkg`, not cleanup candidates. |
-| `data/events.db` in the skill repository | Archived activity from the retired index service; not an authoritative workflow record or a Viewer dataset. |
+| Former repository file `data/events.db` | Archived activity from the retired index service. The file remains in Git history, not in the maintainer's checkout. It is neither authoritative workflow evidence nor a runtime dependency or Viewer dataset. See [ADR-0005](../docs/adr/0005-live-frontend-retirement.md#archived-event-history). |
 
 [Frozen vocabulary](v4-frozen-glossary.md) and the [historical format spec](FORMAT-SPEC.md) explain archival records. [ADR-0010](../docs/adr/0010-v5-store-blob-cas-and-ephemeral-viewer.md) defines the current read-only Viewer.

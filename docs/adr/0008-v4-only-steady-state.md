@@ -18,3 +18,5 @@ ADR-0003's write-scope rule — migrations touch only root metadata and never re
 - A legacy workdir is either explicitly converted or explicitly still served by the old-writer island; no command silently operates across the boundary in either direction.
 - Historical evidence is never destroyed for compatibility: conversion journals, `data/events.db` (ADR-0005's archived event history) and all pre-existing files stay byte-untouched.
 - Documentation that predates this cutover (lazy v3 migration, `format: v2` lint expectations) describes retired behavior and must not be followed on a v4 runtime.
+
+> **Later checkout cleanup:** The event database was a repository artifact, not part of a frozen workdir. Its retention in the checkout was superseded as noted in [ADR-0005](0005-live-frontend-retirement.md#archived-event-history).

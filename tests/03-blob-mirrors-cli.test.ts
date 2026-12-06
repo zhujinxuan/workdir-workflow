@@ -11,7 +11,6 @@ import {
   DEFAULT_BLOB_CACHE_BUDGET_BYTES,
   MirrorConfigSchema,
   MirrorMarkerSchema,
-  WpkgConfigSchema,
 } from "../src/schemas/config.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { PackageManifestSchema } from "../src/schemas/package.ts";
@@ -168,7 +167,7 @@ afterEach(() => {
 });
 
 describe("mirror config schemas and opportunistic ingest mirror sync", () => {
-  test("strict Zod schemas validate mirror config, rustfsKeepPath, mirror markers, and repo wpkg.config.json", () => {
+  test("strict Zod schemas validate mirror config, rustfsKeepPath, mirror markers, and blob cache config", () => {
     expect(DEFAULT_BLOB_CACHE_BUDGET_BYTES).toBe(10 * 1024 * 1024 * 1024);
 
     const parsedMirrorCfg = MirrorConfigSchema.parse({
@@ -194,11 +193,6 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
 
     expect(BlobCacheConfigSchema.parse({ budgetBytes: 1024 }).budgetBytes).toBe(1024);
     expect(() => BlobCacheConfigSchema.parse({ budgetBytes: -1 })).toThrow();
-
-    const repoConfigRaw = JSON.parse(
-      fs.readFileSync(path.join(REPO_ROOT, "wpkg.config.json"), "utf8"),
-    );
-    expect(WpkgConfigSchema.parse(repoConfigRaw).defaultRoot.length).toBeGreaterThan(0);
   });
 
   test("ingest succeeds offline with advisory, then online ingest pushes to simulated rustfs + UUID HDD idempotently without mutating manifest.json", () => {

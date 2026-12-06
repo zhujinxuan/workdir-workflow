@@ -20,6 +20,8 @@ Reusable filesystem behavior moved out of server-named modules so a future gener
 
 `data/events.db` is left byte-untouched as archived liveness/activity history. Its pruning and runtime reads stopped with the server; no maintained runtime reader exists, and nothing imports events into v4 provenance, freshness or readiness. Events never become authoritative workflow evidence.
 
+> **Supersession — checkout retention only:** The maintainer's checkout no longer contains `data/events.db`; the file remains in earlier Git revisions. The original retirement decision stands: the archived activity is neither authoritative workflow evidence nor a runtime dependency.
+
 ## Evidence limits — a deliberately breaking cutover
 
 Absence of external consumers is not provable and was not proven. External clients, bookmarks, other machines and uninspected startup mechanisms remain **unknown**; this retirement must not be described as proven consumer-free. Only actually discovered running instances and startup entries were addressed: at cutover nothing listened on the configured port (12721) and no Startup-folder, Run-key or shell-profile entry referenced the server, so nothing had to be stopped or disabled — and no claim is made about undiscovered mechanisms elsewhere. Any consumer relying on the old HTTP surface breaks by design.
