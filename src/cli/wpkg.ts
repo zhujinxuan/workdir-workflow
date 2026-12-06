@@ -29,6 +29,7 @@ import { buildCaseRoutes } from "./routes/case.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
 import { buildPkgInspectionCommands } from "./routes/pkg-inspect.ts";
 import { buildProjectRoutes } from "./routes/project.ts";
+import { buildProjectViewCommand } from "./routes/project-view.ts";
 
 interface PkgIngestFlags extends GlobalFlags {
   readonly from: string;
@@ -97,7 +98,7 @@ const projectRoutes = buildProjectRoutes({
     "project doctor",
     "Read-only integrity check across all Cases, Deliveries, and Slots",
   ),
-  viewCommand: makeStubCommand("project view", "Launch ephemeral read-only local HTTP Viewer"),
+  viewCommand: buildProjectViewCommand(runWpkgCommand),
 });
 
 const caseRoutes = buildCaseRoutes({

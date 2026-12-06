@@ -1,0 +1,309 @@
+import { expect, test } from "bun:test";
+import fs from "node:fs";
+import { request } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+import { runWpkgCli } from "../src/cli/wpkg.ts";
+import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { PackageManifestSchema, type PackageRole } from "../src/schemas/package.ts";
+import { StarMapSchema, TimelineSchema, ViewerSessionSchema } from "../src/schemas/viewer.ts";
+import { startViewer, type ViewerLaunch } from "../src/viewer/server.ts";
+
+const id = (hex: string) => `sha256:${hex.repeat(64)}`;
+const stamp = "2026-11-30T08:00:00.000Z";
+const one = "2026-11-27-reference";
+const two = "2026-11-30-production";
+
+function write(root: string, relative: string, text: string) {
+  const file = path.join(root, relative);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+function addPackage(project: string, options: {
+  caseName: string; hex: string; slug: string; role: PackageRole; title?: string; origin?: string;
+  previous?: string; input?: string; files?: Record<string, string>; dehydrated?: boolean;
+}) {
+  const { caseName, hex, slug, role, title, origin, previous, input, files = {} } = options;
+  const directory = `${caseName}/store/${slug}-${hex.repeat(8)}`;
+  const outputs = Object.entries(files).map(([name, bytes]) => ({
+    path: name, size: Buffer.byteLength(bytes), sha256: `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`,
+  }));
+  const manifest = PackageManifestSchema.parse({
+    schema: "workdir-pkg-manifest/v5", pkg_id: id(hex),
+    identity: {
+      schema: "workdir-pkg-spec/v5", role, inputs: input ? { upstream: { pkg: id(input) } } : {},
+      params: {}, config_tree: [], ...(role === "source" ? { source_tree: outputs, out_tree: outputs } : {}),
+      impl: { mode: "hosted", runtime: { kind: "system", name: "bun", version: "1" } },
+    },
+    hashes: { inputs: id("0"), spec: id("0"), impl: id("0") },
+    meta: {
+      slug, created_at: stamp, created_host: "fixture", origin_workdirs_root: project,
+      origin_case: origin ?? caseName, hermeticity: role === "build" ? "assumed-pure" : "pure",
+      ...(previous ? { revised_from: id(previous) } : {}),
+    },
+    outputs,
+  });
+  fs.mkdirSync(path.join(project, caseName, "drafts"), { recursive: true });
+  fs.mkdirSync(path.join(project, directory, "out"), { recursive: true });
+  write(project, `${directory}/manifest.json`, JSON.stringify(manifest));
+  if (title !== undefined) write(project, `${directory}/README.md`, title);
+  for (const [name, bytes] of Object.entries(files)) {
+    if (!options.dehydrated) write(project, `${directory}/out/${name}`, bytes);
+  }
+  return directory;
+}
+
+function linkDirectory(project: string, relative: string, target: string) {
+  const link = path.join(project, relative);
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+}
+
+function treeSnapshot(dir: string, root = dir): unknown[] {
+  return fs.readdirSync(dir).sort().map((name) => {
+    const absolute = path.join(dir, name);
+    const relative = path.relative(root, absolute);
+    const stat = fs.lstatSync(absolute);
+    const common = [relative, stat.mtimeMs, stat.mode];
+    if (stat.isSymbolicLink()) return [...common, fs.readlinkSync(absolute)];
+    if (stat.isDirectory()) return [...common, treeSnapshot(absolute, root)];
+    return [...common, new Bun.CryptoHasher("sha256").update(fs.readFileSync(absolute)).digest("hex")];
+  });
+}
+
+async function getJson(url: URL, relative: string): Promise<unknown> {
+  const response = await fetch(new URL(relative, url));
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
+test("derives current Timeline and merged Star-Map from a mixed Project without writing", async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-"));
+  try {
+    const both = { hex: "a", slug: "source", role: "source", files: { "raw.csv": "x\n1\n" } } as const;
+    addPackage(project, { ...both, caseName: one, title: "\uFEFF# From the origin\r\n", dehydrated: true });
+    addPackage(project, { ...both, caseName: two, origin: one, title: "# Not the origin" });
+    const middleOptions = { hex: "2", slug: "middle", role: "build", origin: "another-project-case", input: "1" } as const;
+    const middle = addPackage(project, { ...middleOptions, caseName: one, title: "# Newest outside focus" });
+    const focusedMiddle = addPackage(project, { ...middleOptions, caseName: two, title: "# Delivery Case" });
+    fs.utimesSync(path.join(project, middle, "README.md"), new Date("2026-12-02"), new Date("2026-12-02"));
+    fs.utimesSync(path.join(project, focusedMiddle, "README.md"), new Date("2026-12-01"), new Date("2026-12-01"));
+    addPackage(project, { caseName: two, hex: "1", slug: "base", role: "build", input: "a", title: "```md\n# Not a title\n```" });
+    addPackage(project, { caseName: two, hex: "3", slug: "layer3", role: "build", input: "2" });
+    addPackage(project, { caseName: two, hex: "4", slug: "layer4", role: "build", input: "3" });
+    addPackage(project, { caseName: two, hex: "e", slug: "oldest", role: "build", input: "4" });
+    addPackage(project, { caseName: two, hex: "d", slug: "trial", role: "build", input: "4", previous: "e" });
+    const result = addPackage(project, { caseName: two, hex: "5", slug: "result", role: "build", input: "4", previous: "d" });
+    const verify = addPackage(project, {
+      caseName: two, hex: "b", slug: "check", role: "verify", input: "5", title: "# QA",
+      files: { "a.html": "alternate", "index.html": "preferred", "aa.png": "image", "report.md": "notes" },
+    });
+    const verifyAlt = addPackage(project, {
+      caseName: two, hex: "f", slug: "check-alt", role: "verify", input: "5",
+      files: { "z.html": "not first", "a/nested.html": "first", "report.md": "notes" },
+    });
+    const verifyImage = addPackage(project, {
+      caseName: two, hex: "6", slug: "check-image", role: "verify", input: "5",
+      files: { "chart.svg": "image", "report.md": "notes" },
+    });
+    const verifyReport = addPackage(project, {
+      caseName: two, hex: "7", slug: "check-report", role: "verify", input: "5", title: "# QA",
+      files: { "report.md": "notes" },
+    });
+    const verifyReadme = addPackage(project, {
+      caseName: two, hex: "8", slug: "check-readme", role: "verify", input: "5", title: "# QA",
+    });
+    addPackage(project, { caseName: "2026-11-01-frozen", hex: "c", role: "source", slug: "frozen" });
+    write(project, "2026-11-01-frozen/workdir-dag.yaml", "schema: frozen");
+    addPackage(project, { caseName: two, hex: "9", role: "build", slug: "frozen-package" });
+    write(project, `${two}/store/frozen-package-99999999/workdir-dag.yaml`, "schema: frozen");
+
+    const delivered = "2026-11-30-result";
+    const earlier = "2026-11-27-reference";
+    const delivery = `deliveries/${delivered}`;
+    const slot = "registry/current/official";
+    const outPath = (packagePath: string) => `../../${packagePath}/out`;
+    write(project, `${delivery}/delivery.yaml`, YAML.stringify({
+      schema: "workdir-delivery/v5", title: "Production result", created_at: stamp,
+      build: { pkg_id: id("5"), relpath: outPath(result) },
+      verifications: [
+        { name: "QA", pkg_id: id("b"), relpath: outPath(verify), attached_at: stamp },
+        { name: "Alternate QA", pkg_id: id("f"), relpath: outPath(verifyAlt), attached_at: stamp },
+        { name: "Image QA", pkg_id: id("6"), relpath: outPath(verifyImage), attached_at: stamp },
+        { name: "Report QA", pkg_id: id("7"), relpath: outPath(verifyReport), attached_at: stamp },
+        { name: "README QA", pkg_id: id("8"), relpath: outPath(verifyReadme), attached_at: stamp },
+      ],
+      dispatches: [
+        { id: "d01", sent_at: stamp, recipient: "Reviewer", channel: "mail", operator: "Engineer", bundle_file: "outbound/live.zip" },
+        { id: "d02", sent_at: stamp, recipient: "Team", channel: "mail", operator: "Engineer", bundle_file: "outbound/pruned.zip" },
+      ],
+    }));
+    write(project, `deliveries/${earlier}/delivery.yaml`, YAML.stringify({
+      schema: "workdir-delivery/v5", created_at: "2026-11-27T08:00:00.000Z",
+      build: { pkg_id: id("2"), relpath: outPath(middle) }, verifications: [], dispatches: [],
+    }));
+    linkDirectory(project, `${delivery}/deliverable`, path.join(project, result, "out"));
+    write(project, `${delivery}/outbound/live.zip`, "archive");
+    write(project, "registry/timeline.md", `\uFEFF## 2026-11 — Background\n\n[See the delivery](../deliveries/${delivered})\n\n## 2026-11-30 — Decision\n\n[delivery:${earlier}]\n`);
+    write(project, `${slot}/slot.yaml`, YAML.stringify({
+      schema: "workdir-current-slot/v5", slot: "official", pkg_id: id("5"),
+      pkg_relpath: `../../../${result}/out`, note: "Official baseline", updated_at: stamp,
+    }));
+    linkDirectory(project, `${slot}/out`, path.join(project, result, "out"));
+    const before = treeSnapshot(project);
+    const server = startViewer({ projectDir: project, port: 0 });
+    try {
+      const timeline = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
+      expect(timeline.focus).toBe(delivered);
+      expect(timeline.deliveries.map(({ folder, caseName }) => [folder, caseName])).toEqual([[delivered, two], [earlier, one]]);
+      expect(timeline.deliveries[0]?.dispatches.map(({ pruned, explorerPath }) => [pruned, explorerPath])).toEqual([
+        [false, `${delivery}/outbound/live.zip`], [true, `${delivery}/deliverable`],
+      ]);
+      expect(timeline.deliveries[0]?.chapterLines).toEqual([1]);
+      expect(timeline.chapters.map(({ headingDate, deliveryRefs }) => [headingDate, deliveryRefs])).toEqual([
+        ["2026-11", [delivered]], ["2026-11-30", [earlier]],
+      ]);
+      expect(timeline.slots).toMatchObject([{ slot: "official", pkg_id: id("5"), linkHealthy: true }]);
+      const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map"));
+      const find = (hex: string) => graph.nodes.find(({ pkgId }) => pkgId === id(hex));
+      expect(graph.nodes.filter(({ pkgId }) => pkgId === id("a"))).toHaveLength(1);
+      expect(find("a")).toMatchObject({ title: "From the origin", cases: [one, two], dehydrated: true, depth: 0, deliveryFolders: [delivered, earlier] });
+      expect(find("2")?.title).toBe("Delivery Case");
+      expect(find("1")?.title).toBe("base");
+      expect(find("5")).toMatchObject({
+        depth: 5, deep: true, hermeticity: "assumed-pure", trialPkgIds: [id("d"), id("e")], foldedTrialCount: 2,
+        verifications: [
+          { pkgId: id("b"), preview: { path: `${verify}/out/index.html`, size: 9 } },
+          { pkgId: id("f"), preview: { path: `${verifyAlt}/out/a/nested.html`, size: 5 } },
+          { pkgId: id("6"), preview: { path: `${verifyImage}/out/chart.svg` } },
+          { pkgId: id("7"), preview: { path: `${verifyReport}/out/report.md` } },
+          { pkgId: id("8"), preview: { path: `${verifyReadme}/README.md` } },
+        ],
+      });
+      expect(find("c")).toBeUndefined();
+      expect(find("9")).toBeUndefined();
+      expect(graph.edges).toContainEqual({ from: id("4"), to: id("5"), kind: "input", slot: "upstream" });
+      expect(graph.edges).toContainEqual({ from: id("d"), to: id("5"), kind: "revised_from" });
+      const refocused = StarMapSchema.parse(await getJson(server.url, `/api/star-map?focus=${earlier}`));
+      expect(refocused.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
+      const latest = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus="));
+      expect(latest.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
+      expect((await fetch(new URL("/api/star-map?focus=..%2Foutside", server.url))).status).toBe(400);
+      expect((await fetch(new URL("/api/star-map?focus=not-a-delivery", server.url))).status).toBe(404);
+    } finally {
+      await server.stop(true);
+    }
+    expect(treeSnapshot(project)).toEqual(before);
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+function postWithHost(url: URL, host: string): Promise<number | undefined> {
+  const { promise, resolve, reject } = Promise.withResolvers<number | undefined>();
+  const body = JSON.stringify({ path: "notes.md" });
+  const outgoing = request(new URL("/api/open-file", url), {
+    method: "POST", headers: { host, origin: url.origin, "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+  }, (response) => {
+    response.resume();
+    resolve(response.statusCode);
+  });
+  outgoing.on("error", reject);
+  outgoing.end(body);
+  return promise;
+}
+
+test("only same-origin confined handoffs reach the launcher and default apps never receive commands", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-os-"));
+  const project = path.join(root, "project");
+  try {
+    const readme = write(project, "notes.md", "# Notes");
+    const bundle = write(project, "deliveries/ready/outbound/bundle.zip", "archive");
+    const outside = write(root, "outside/secret.md", "private");
+    write(project, "run.ps1", "exit 1");
+    write(project, "run.exe", "command");
+    write(project, "run.cmd", "exit /b 1");
+    write(project, "run.lnk", "shortcut");
+    write(project, "scripts/runner.txt", "exit 1");
+    write(project, "legacy/workdir-dag.yaml", "schema: frozen");
+    write(project, "legacy/notes.md", "frozen");
+    linkDirectory(project, "escape", path.dirname(outside));
+    linkDirectory(project, "internal-alias", path.join(project, "scripts"));
+    const launches: ViewerLaunch[] = [];
+    const before = treeSnapshot(project);
+    const server = startViewer({ projectDir: project, launcher: (launch) => { launches.push(launch); } });
+    try {
+      const post = (route: string, target: unknown, headers: Record<string, string> = {}, origin = server.url.origin) =>
+        fetch(new URL(`/api/${route}`, server.url), {
+          method: "POST", headers: { "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}), ...headers },
+          body: JSON.stringify(target),
+        });
+      expect((await post("open-file", { path: "notes.md" })).status).toBe(200);
+      expect((await post("open-explorer", { path: "deliveries/ready/outbound/bundle.zip" })).status).toBe(200);
+      expect((await post("open-explorer", { path: "." })).status).toBe(200);
+      for (const invalid of ["../outside/secret.md", "deliveries/../notes.md", outside, "C:/outside/secret.md", "notes.md:evil.ps1", "run.cmd.", "NUL.txt"]) {
+        expect((await post("open-file", { path: invalid })).status).toBe(400);
+      }
+      for (const forbidden of ["escape/secret.md", "legacy/notes.md", "run.ps1", "run.exe", "run.cmd", "run.lnk", "scripts/runner.txt", "internal-alias/runner.txt"]) {
+        expect((await post("open-file", { path: forbidden })).status).toBe(403);
+      }
+      expect((await post("open-explorer", { path: "escape" })).status).toBe(403);
+      expect((await fetch(new URL("/api/open-file", server.url))).status).toBe(405);
+      expect((await post("open-file", { path: "notes.md", extra: true })).status).toBe(400);
+      expect((await post("open-file", { path: "notes.md" }, { "Content-Type": "text/plain" })).status).toBe(400);
+      for (const origin of ["", "null", "https://example.test"]) {
+        expect((await post("open-file", { path: "notes.md" }, {}, origin)).status).toBe(403);
+      }
+      expect((await post("open-file", { path: "notes.md" }, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+      expect(await postWithHost(server.url, `localhost:${server.url.port}`)).toBe(403);
+      expect(launches).toEqual([
+        { kind: "open-file", path: fs.realpathSync(readme) },
+        { kind: "open-explorer", path: fs.realpathSync(bundle), select: true },
+        { kind: "open-explorer", path: fs.realpathSync(project), select: false },
+      ]);
+    } finally {
+      await server.stop(true);
+    }
+    expect(treeSnapshot(project)).toEqual(before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("project view prints one ready URL while still serving and stops on signal", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-cli-"));
+  try {
+    const project = path.join(root, "project");
+    fs.mkdirSync(path.join(project, "registry"), { recursive: true });
+    const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot: root }));
+    let stdout = "";
+    let stderr = "";
+    const ready = Promise.withResolvers<void>();
+    const execution = runWpkgCli(["project", "view", project, "--config", config, "--json"], {
+      cwd: project, streams: {
+        stdout: { write: (line) => { stdout += line; ready.resolve(); } },
+        stderr: { write: (line) => { stderr += line; } },
+      },
+    });
+    await Promise.race([ready.promise, execution]);
+    try {
+      const envelope = CliEnvelopeSchema.parse(JSON.parse(stdout));
+      expect(envelope.ok).toBe(true);
+      const url = new URL(ViewerSessionSchema.parse(envelope.data).url);
+      expect(url.hostname).toBe("127.0.0.1");
+      expect(TimelineSchema.parse(await getJson(url, "/api/timeline")).deliveries).toEqual([]);
+      expect(stderr).toBe("");
+      process.emit("SIGINT", "SIGINT");
+      expect(await execution).toBe(0);
+      await expect(fetch(new URL("/api/timeline", url))).rejects.toThrow();
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await execution;
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
