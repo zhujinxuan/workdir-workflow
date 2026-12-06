@@ -6,7 +6,7 @@ import path from "node:path";
 import { inflateSync } from "node:zlib";
 import YAML from "yaml";
 import { z } from "zod";
-import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { CliEnvelopeSchema, type WpkgExitCode } from "../src/schemas/cli.ts";
 import {
   AttachVerifyResultSchema, DeliverResultSchema, DeliveryYamlSchema, DispatchResultSchema,
   PackDeliveryResultSchema, RepairLinksResultSchema, RetitleResultSchema, SlotSetResultSchema,
@@ -89,7 +89,7 @@ function fixture(root: string, project: string, onlineMirror: boolean) {
   }));
   const args = (...argv: string[]) => [process.execPath, cli, ...argv, "--json", "--config", config];
   const env = { ...process.env, WPKG_CONFIG: config, WPKG_MIRROR_SCAN_DIRS: "", WPKG_FORCE_JUNCTION: "", TZ: "UTC" };
-  function command(cwd: string, argv: string[], options: { exit?: number; forceJunction?: boolean } = {}) {
+  function command(cwd: string, argv: string[], options: { exit?: WpkgExitCode; forceJunction?: boolean } = {}) {
     const proc = Bun.spawnSync(args(...argv), {
       cwd, env: options.forceJunction ? { ...env, WPKG_FORCE_JUNCTION: "1" } : env, stdout: "pipe", stderr: "pipe",
     });
