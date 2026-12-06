@@ -10,7 +10,7 @@ export interface CaseRouteDeps {
     commandName: string,
     fn: () => Promise<CommandSuccess> | CommandSuccess,
   ) => Promise<void>;
-  readonly doctorStub: Command<WpkgContext>;
+  readonly doctorCommand: Command<WpkgContext>;
 }
 
 interface CaseNewFlags extends GlobalFlags {
@@ -140,7 +140,7 @@ export function buildCaseRoutes(deps: CaseRouteDeps): RouteMap<WpkgContext> {
     routes: {
       new: caseNewCommand,
       copy: caseCopyCommand,
-      doctor: deps.doctorStub,
+      doctor: deps.doctorCommand,
     },
     docs: { brief: "Case-scoped creation, closure copy, and health commands" },
   });

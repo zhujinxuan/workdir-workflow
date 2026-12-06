@@ -26,6 +26,7 @@ import {
 } from "./context.ts";
 import { buildBlobRoutes } from "./routes/blob.ts";
 import { buildCaseRoutes } from "./routes/case.ts";
+import { buildDoctorCommands } from "./routes/doctor.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
 import { buildPkgInspectionCommands } from "./routes/pkg-inspect.ts";
 import { buildProjectRoutes } from "./routes/project.ts";
@@ -91,18 +92,17 @@ function makeStubCommand(commandName: string, brief: string): Command<WpkgContex
   });
 }
 
+const { projectDoctor, caseDoctor } = buildDoctorCommands(runWpkgCommand);
+
 const projectRoutes = buildProjectRoutes({
   runCommand: runWpkgCommand,
-  doctorCommand: makeStubCommand(
-    "project doctor",
-    "Read-only integrity check across all Cases, Deliveries, and Slots",
-  ),
+  doctorCommand: projectDoctor,
   viewCommand: makeStubCommand("project view", "Launch ephemeral read-only local HTTP Viewer"),
 });
 
 const caseRoutes = buildCaseRoutes({
   runCommand: runWpkgCommand,
-  doctorStub: makeStubCommand("case doctor", "Read-only integrity check for a single Case"),
+  doctorCommand: caseDoctor,
 });
 
 const pkgDraftRoutes = buildPkgDraftRoutes({ runCommand: runWpkgCommand });
