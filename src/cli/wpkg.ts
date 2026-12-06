@@ -8,7 +8,6 @@ import {
   type Command,
   type StricliProcess,
 } from "@stricli/core";
-import { createCase } from "../core/case.ts";
 import { loadWpkgConfig } from "../core/config.ts";
 import { WpkgError, writeErrorOutput, writeSuccessOutput, type OutputStreams } from "../core/exit.ts";
 import { assertNotFrozenLegacy } from "../core/freeze.ts";
@@ -26,13 +25,9 @@ import {
   type WpkgContext,
 } from "./context.ts";
 import { buildBlobRoutes } from "./routes/blob.ts";
+import { buildCaseRoutes } from "./routes/case.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
-
-interface CaseNewFlags extends GlobalFlags {
-  readonly project: string;
-  readonly root?: string | undefined;
-  readonly title?: string | undefined;
-}
+import { buildProjectRoutes } from "./routes/project.ts";
 
 interface PkgIngestFlags extends GlobalFlags {
   readonly from: string;
@@ -95,98 +90,18 @@ function makeStubCommand(commandName: string, brief: string): Command<WpkgContex
   });
 }
 
-const caseNewCommand = buildCommand<CaseNewFlags, [slug: string], WpkgContext>({
-  docs: {
-    brief: "Create a new Case workspace (<root>/<project>/<YYYY-MM-DD>-<slug>/{drafts/, store/})",
-  },
-  parameters: {
-    flags: {
-      ...SHARED_GLOBAL_FLAGS,
-      project: {
-        kind: "parsed",
-        parse: (val: string) => val,
-        brief: "Target project directory name under workdirs root",
-      },
-      root: {
-        kind: "parsed",
-        parse: (val: string) => val,
-        brief: "Override defaultRoot from wpkg.config.json",
-        optional: true,
-      },
-      title: {
-        kind: "parsed",
-        parse: (val: string) => val,
-        brief: "Optional human-readable title for the new Case",
-        optional: true,
-      },
-    },
-    positional: {
-      kind: "tuple",
-      parameters: [
-        {
-          brief: "Case slug (ASCII [a-z0-9][a-z0-9-]*, <= 24 chars)",
-          parse: (val: string) => val,
-        },
-      ],
-    },
-  },
-  async func(this: WpkgContext, flags: CaseNewFlags, slug: string) {
-    await runWpkgCommand(this, "case new", () => {
-      const { config } = loadWpkgConfig(this.configPath, this.env);
-      const rootDir = flags.root ?? config.defaultRoot;
-      const created = createCase({
-        slug,
-        project: flags.project,
-        rootDir,
-        cwd: this.cwd,
-        ...(flags.title !== undefined ? { title: flags.title } : {}),
-      });
-      return {
-        data: created,
-        humanText: `Created case ${created.caseName} at ${created.caseDir}`,
-      };
-    });
-  },
+const projectRoutes = buildProjectRoutes({
+  runCommand: runWpkgCommand,
+  doctorCommand: makeStubCommand(
+    "project doctor",
+    "Read-only integrity check across all Cases, Deliveries, and Slots",
+  ),
+  viewCommand: makeStubCommand("project view", "Launch ephemeral read-only local HTTP Viewer"),
 });
 
-const projectDeliverRoutes = buildRouteMap({
-  routes: {
-    create: makeStubCommand("project deliver", "Create a new Delivery bound to a Build package"),
-    "attach-verify": makeStubCommand("project deliver attach-verify", "Attach a Verify package to an existing Delivery"),
-    pack: makeStubCommand("project deliver pack", "Export a dereferenced outbound archive from a Delivery"),
-  },
-  defaultCommand: "create",
-  docs: { brief: "Create and manage project Deliveries" },
-});
-
-const projectSlotRoutes = buildRouteMap({
-  routes: {
-    set: makeStubCommand("project slot set", "Point a registry/current/<slot> link to a Store Package"),
-    list: makeStubCommand("project slot list", "List registry/current slots in a project"),
-  },
-  docs: { brief: "Manage authoritative Project Registry Current Slots" },
-});
-
-const projectRoutes = buildRouteMap({
-  routes: {
-    deliver: projectDeliverRoutes,
-    dispatch: makeStubCommand("project dispatch", "Append an external send event to delivery.yaml"),
-    slot: projectSlotRoutes,
-    retitle: makeStubCommand("project retitle", "Update display title in README.md H1 or delivery.yaml"),
-    "repair-links": makeStubCommand("project repair-links", "Repair missing or stale Delivery and Current Slot links"),
-    doctor: makeStubCommand("project doctor", "Read-only integrity check across all Cases, Deliveries, and Slots"),
-    view: makeStubCommand("project view", "Launch ephemeral read-only local HTTP Viewer"),
-  },
-  docs: { brief: "Project-scoped delivery, registry, health, and visualization commands" },
-});
-
-const caseRoutes = buildRouteMap({
-  routes: {
-    new: caseNewCommand,
-    copy: makeStubCommand("case copy", "Copy a Package and its transitive inputs closure into a Case Store"),
-    doctor: makeStubCommand("case doctor", "Read-only integrity check for a single Case"),
-  },
-  docs: { brief: "Case-scoped creation, closure copy, and health commands" },
+const caseRoutes = buildCaseRoutes({
+  runCommand: runWpkgCommand,
+  doctorStub: makeStubCommand("case doctor", "Read-only integrity check for a single Case"),
 });
 
 const pkgDraftRoutes = buildPkgDraftRoutes({ runCommand: runWpkgCommand });

@@ -9,14 +9,20 @@ import {
   type Sha256Prefixed,
 } from "../schemas/package.ts";
 import { WpkgError } from "./exit.ts";
-import { assertNotFrozenLegacy } from "./freeze.ts";
+import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
 import { stripSha256Prefix } from "./hash.ts";
+
+export const BLOBS_DIR_NAME = ".wpkg-blobs";
 
 export interface ResolvedPackageRef {
   readonly pkgId: Sha256Prefixed;
   readonly dirName: string;
   readonly pkgDir: string;
   readonly manifest: PackageManifest;
+}
+
+export interface CrossCasePackageMatch extends ResolvedPackageRef {
+  readonly caseDir: string;
 }
 
 export function assertValidSlug(slug: string): PackageSlug {
@@ -236,4 +242,147 @@ export function resolvePkgRef(
     throw new WpkgError(EXIT_PRECONDITION, "PKG_NOT_FOUND", `No package matching "${pkgRef}" found.`);
   }
   return matched;
+}
+
+export function listCasesInProject(projectDir: string): string[] {
+  if (!isDirectory(projectDir) || isFrozenLegacyDir(projectDir)) {
+    return [];
+  }
+  const cases: string[] = [];
+  for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const candidate = path.join(projectDir, entry.name);
+    if (isFrozenLegacyDir(candidate)) {
+      continue;
+    }
+    if (isCaseDirectory(candidate)) {
+      cases.push(candidate);
+    }
+  }
+  cases.sort((a, b) => a.localeCompare(b));
+  return cases;
+}
+
+export function listCasesInRoot(workdirsRoot: string): string[] {
+  if (!isDirectory(workdirsRoot)) {
+    return [];
+  }
+  const cases: string[] = [];
+  for (const entry of fs.readdirSync(workdirsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === BLOBS_DIR_NAME || entry.name.startsWith(".")) {
+      continue;
+    }
+    const projectDir = path.join(workdirsRoot, entry.name);
+    if (isFrozenLegacyDir(projectDir)) {
+      continue;
+    }
+    cases.push(...listCasesInProject(projectDir));
+  }
+  cases.sort((a, b) => a.localeCompare(b));
+  return cases;
+}
+
+export function findPkgMatchesAcrossRoot(
+  workdirsRoot: string,
+  pkgRef: string,
+  projectFilter?: string,
+): CrossCasePackageMatch[] {
+  const resolvedRoot = path.resolve(workdirsRoot);
+  assertNotFrozenLegacy([resolvedRoot], resolvedRoot);
+
+  let caseDirs: string[];
+  if (projectFilter !== undefined) {
+    const trimmed = projectFilter.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed !== projectFilter ||
+      projectFilter === "." ||
+      projectFilter === ".." ||
+      projectFilter.includes("/") ||
+      projectFilter.includes("\\") ||
+      projectFilter.includes("\0")
+    ) {
+      throw new WpkgError(
+        EXIT_USAGE_OR_FREEZE,
+        "INVALID_PROJECT",
+        `Invalid project name "${projectFilter}": must be a non-empty single directory name without path separators.`,
+        { project: projectFilter },
+      );
+    }
+    const projectDir = path.join(resolvedRoot, projectFilter);
+    assertNotFrozenLegacy([projectDir], resolvedRoot);
+    if (!isDirectory(projectDir)) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "PROJECT_NOT_FOUND",
+        `Project directory "${projectFilter}" does not exist under ${resolvedRoot}.`,
+        { project: projectFilter, workdirsRoot: resolvedRoot },
+      );
+    }
+    caseDirs = listCasesInProject(projectDir);
+  } else {
+    caseDirs = listCasesInRoot(resolvedRoot);
+  }
+
+  const matches: CrossCasePackageMatch[] = [];
+  for (const caseDir of caseDirs) {
+    try {
+      const resolved = resolvePkgRef(caseDir, pkgRef);
+      matches.push({ ...resolved, caseDir });
+    } catch (err) {
+      if (err instanceof WpkgError && err.code === "PKG_NOT_FOUND") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (matches.length === 0) {
+    const scopeLabel =
+      projectFilter !== undefined
+        ? `project "${projectFilter}" under ${resolvedRoot}`
+        : `Cases under ${resolvedRoot}`;
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "PKG_NOT_FOUND",
+      `No package matching "${pkgRef}" found across ${scopeLabel}.`,
+      { pkgRef, workdirsRoot: resolvedRoot, ...(projectFilter !== undefined ? { project: projectFilter } : {}) },
+    );
+  }
+
+  const distinctIds = new Set(matches.map((m) => m.pkgId));
+  if (distinctIds.size > 1) {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "AMBIGUOUS_PKG_REF",
+      `Ambiguous package reference "${pkgRef}" matched multiple distinct packages under ${resolvedRoot}: ${Array.from(
+        distinctIds,
+      ).join(", ")}.`,
+      { pkgRef, pkgIds: Array.from(distinctIds) },
+    );
+  }
+
+  return matches;
+}
+
+export function resolvePkgRefAcrossRoot(
+  workdirsRoot: string,
+  pkgRef: string,
+  projectFilter?: string,
+): CrossCasePackageMatch {
+  const matches = findPkgMatchesAcrossRoot(workdirsRoot, pkgRef, projectFilter);
+  const originMatch = matches.find(
+    (m) => path.basename(m.caseDir) === m.manifest.meta.origin_case,
+  );
+  const chosen = originMatch ?? matches[0];
+  if (chosen === undefined) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "PKG_NOT_FOUND",
+      `No package matching "${pkgRef}" found across ${workdirsRoot}.`,
+    );
+  }
+  return chosen;
 }

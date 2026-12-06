@@ -1,0 +1,147 @@
+import { buildCommand, buildRouteMap, type Command, type RouteMap } from "@stricli/core";
+import { createCase } from "../../core/case.ts";
+import { loadWpkgConfig } from "../../core/config.ts";
+import { copyPackageClosure } from "../../core/store.ts";
+import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
+
+export interface CaseRouteDeps {
+  readonly runCommand: (
+    ctx: WpkgContext,
+    commandName: string,
+    fn: () => Promise<CommandSuccess> | CommandSuccess,
+  ) => Promise<void>;
+  readonly doctorStub: Command<WpkgContext>;
+}
+
+interface CaseNewFlags extends GlobalFlags {
+  readonly project: string;
+  readonly root?: string | undefined;
+  readonly title?: string | undefined;
+}
+
+interface CaseCopyFlags extends GlobalFlags {
+  readonly fromCase?: string | undefined;
+  readonly case?: string | undefined;
+  readonly project?: string | undefined;
+}
+
+export function buildCaseRoutes(deps: CaseRouteDeps): RouteMap<WpkgContext> {
+  const caseNewCommand = buildCommand<CaseNewFlags, [slug: string], WpkgContext>({
+    docs: {
+      brief: "Create a new Case workspace (<root>/<project>/<YYYY-MM-DD>-<slug>/{drafts/, store/})",
+    },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        project: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Target project directory name under workdirs root",
+        },
+        root: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Override defaultRoot from wpkg.config.json",
+          optional: true,
+        },
+        title: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Optional human-readable title for the new Case",
+          optional: true,
+        },
+      },
+      positional: {
+        kind: "tuple",
+        parameters: [
+          {
+            brief: "Case slug (ASCII [a-z0-9][a-z0-9-]*, <= 24 chars)",
+            parse: (val: string) => val,
+          },
+        ],
+      },
+    },
+    async func(this: WpkgContext, flags: CaseNewFlags, slug: string) {
+      await deps.runCommand(this, "case new", () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const rootDir = flags.root ?? config.defaultRoot;
+        const created = createCase({
+          slug,
+          project: flags.project,
+          rootDir,
+          cwd: this.cwd,
+          ...(flags.title !== undefined ? { title: flags.title } : {}),
+        });
+        return {
+          data: created,
+          humanText: `Created case ${created.caseName} at ${created.caseDir}`,
+        };
+      });
+    },
+  });
+
+  const caseCopyCommand = buildCommand<CaseCopyFlags, [pkgRef: string], WpkgContext>({
+    docs: {
+      brief: "Copy a Package and its transitive inputs closure verbatim into a Case Store",
+    },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        fromCase: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Source Case directory containing <pkg_ref> (defaults to cross-Case search)",
+          optional: true,
+        },
+        case: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Target Case directory (defaults to searching upward from cwd)",
+          optional: true,
+        },
+        project: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Restrict cross-Case lookup to a project under workdirs root",
+          optional: true,
+        },
+      },
+      positional: {
+        kind: "tuple",
+        parameters: [
+          {
+            brief: "Package reference (full or unique-prefix pkg_id or Store dirName)",
+            parse: (val: string) => val,
+          },
+        ],
+      },
+    },
+    async func(this: WpkgContext, flags: CaseCopyFlags, pkgRef: string) {
+      await deps.runCommand(this, "case copy", () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const result = copyPackageClosure({
+          pkgRef,
+          cwd: this.cwd,
+          config,
+          env: this.env,
+          ...(flags.fromCase !== undefined ? { fromCaseOption: flags.fromCase } : {}),
+          ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
+          ...(flags.project !== undefined ? { project: flags.project } : {}),
+        });
+        return {
+          data: result,
+          humanText: `Closure copy to ${result.targetCaseDir}: ${result.copiedCount} copied, ${result.reusedCount} reused (target ${result.targetPkgId})`,
+        };
+      });
+    },
+  });
+
+  return buildRouteMap({
+    routes: {
+      new: caseNewCommand,
+      copy: caseCopyCommand,
+      doctor: deps.doctorStub,
+    },
+    docs: { brief: "Case-scoped creation, closure copy, and health commands" },
+  });
+}

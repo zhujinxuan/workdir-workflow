@@ -5,7 +5,7 @@
 
 **Blocked by:** 03 — `Source Blob Cache` mirrors and `wpkg blob` CLI; 05 — `Run Witness`, `Purity Assumption`, and `Self-Check`
 
-**Status:** ready-for-agent
+**Status:** in-progress
 **Spec:** [spec.md](../../workdir-pkg-v5/spec.md)
 **Glossary:** [glossary.md](../../workdir-pkg-v5/glossary.md)
 

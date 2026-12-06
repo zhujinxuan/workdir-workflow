@@ -11,18 +11,22 @@ import {
 } from "../schemas/config.ts";
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
 import { WpkgError } from "./exit.ts";
-import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
+import { assertNotFrozenLegacy } from "./freeze.ts";
 import { hashFileBytes, stripSha256Prefix } from "./hash.ts";
 import {
+  BLOBS_DIR_NAME,
   findCaseAncestor,
+  findPkgMatchesAcrossRoot,
   isCaseDirectory,
   isDirectory,
+  listCasesInProject,
+  listCasesInRoot,
   readStoreManifest,
   resolveCaseDir,
   resolvePkgRef,
 } from "./store-ref.ts";
 
-export const BLOBS_DIR_NAME = ".wpkg-blobs";
+export { BLOBS_DIR_NAME, listCasesInProject, listCasesInRoot };
 
 const Win32VolumeItemSchema = z
   .object({
@@ -752,44 +756,6 @@ export function listCaseSourcePackages(caseDir: string): SourcePackageRecord[] {
   return records;
 }
 
-export function listCasesInProject(projectDir: string): string[] {
-  if (!isDirectory(projectDir) || isFrozenLegacyDir(projectDir)) {
-    return [];
-  }
-  const cases: string[] = [];
-  for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const candidate = path.join(projectDir, entry.name);
-    if (isFrozenLegacyDir(candidate)) {
-      continue;
-    }
-    if (isCaseDirectory(candidate)) {
-      cases.push(candidate);
-    }
-  }
-  return cases;
-}
-
-export function listCasesInRoot(workdirsRoot: string): string[] {
-  if (!isDirectory(workdirsRoot)) {
-    return [];
-  }
-  const cases: string[] = [];
-  for (const entry of fs.readdirSync(workdirsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === BLOBS_DIR_NAME || entry.name.startsWith(".")) {
-      continue;
-    }
-    const projectDir = path.join(workdirsRoot, entry.name);
-    if (isFrozenLegacyDir(projectDir)) {
-      continue;
-    }
-    cases.push(...listCasesInProject(projectDir));
-  }
-  return cases;
-}
-
 export function isBlobVerifiedOnAnyMirror(
   sha256: Sha256Prefixed,
   size: number,
@@ -1385,7 +1351,7 @@ export function rehydratePackageIfNeeded(
         throw new WpkgError(
           EXIT_PRECONDITION,
           "MIRROR_OFFLINE",
-          `Cannot rehydrate dehydrated Source file "${out.path}" (${out.sha256}): no online mirror has a verified copy.`,
+          `Cannot rehydrate dehydrated Source file "${out.path}" (${out.sha256}): no online mirror has a verified copy. Mount rustfs (with .keep sentinel) or connect a configured removable HDD mirror (with .wpkg-mirror.json), or run \`wpkg blob pull\` once online.`,
           { pkgId: manifest.pkg_id, sha256: out.sha256, path: out.path },
         );
       }
@@ -1419,52 +1385,6 @@ export function rehydratePackageIfNeeded(
     linkedFiles,
     alreadyHydrated,
   };
-}
-
-function resolvePullTargetsAcrossRoot(
-  workdirsRoot: string,
-  pkgRef: string,
-): Array<{ readonly caseDir: string; readonly pkgDir: string; readonly pkgId: Sha256Prefixed }> {
-  const matches: Array<{
-    readonly caseDir: string;
-    readonly pkgDir: string;
-    readonly pkgId: Sha256Prefixed;
-  }> = [];
-
-  for (const caseDir of listCasesInRoot(workdirsRoot)) {
-    try {
-      const resolved = resolvePkgRef(caseDir, pkgRef);
-      matches.push({ caseDir, pkgDir: resolved.pkgDir, pkgId: resolved.pkgId });
-    } catch (err) {
-      if (err instanceof WpkgError && err.code === "PKG_NOT_FOUND") {
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  if (matches.length === 0) {
-    throw new WpkgError(
-      EXIT_PRECONDITION,
-      "PKG_NOT_FOUND",
-      `No package matching "${pkgRef}" found across Cases under ${workdirsRoot}.`,
-      { pkgRef, workdirsRoot },
-    );
-  }
-
-  const distinctIds = new Set(matches.map((m) => m.pkgId));
-  if (distinctIds.size > 1) {
-    throw new WpkgError(
-      EXIT_USAGE_OR_FREEZE,
-      "AMBIGUOUS_PKG_REF",
-      `Ambiguous package reference "${pkgRef}" matched multiple distinct packages under ${workdirsRoot}: ${Array.from(
-        distinctIds,
-      ).join(", ")}.`,
-      { pkgRef, pkgIds: Array.from(distinctIds) },
-    );
-  }
-
-  return matches;
 }
 
 export function pullBlobs(options: {
@@ -1505,7 +1425,7 @@ export function pullBlobs(options: {
       const resolved = resolvePkgRef(caseAncestor, options.target);
       targetPkgDirs.push(resolved.pkgDir);
     } else {
-      const matches = resolvePullTargetsAcrossRoot(workdirsRoot, options.target);
+      const matches = findPkgMatchesAcrossRoot(workdirsRoot, options.target);
       for (const m of matches) {
         targetPkgDirs.push(m.pkgDir);
       }

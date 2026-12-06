@@ -313,6 +313,29 @@ export const PackageManifestSchema = z
   .strict();
 export type PackageManifest = z.infer<typeof PackageManifestSchema>;
 
+export const CaseCopyPackageSchema = z
+  .object({
+    pkgId: Sha256PrefixedSchema,
+    dirName: z.string().min(1),
+    role: PackageRoleSchema,
+    status: z.enum(["copied", "reused"]),
+    storeDir: z.string().min(1),
+    sourceCaseDir: z.string().min(1),
+  })
+  .strict();
+export type CaseCopyPackage = z.infer<typeof CaseCopyPackageSchema>;
+
+export const CaseCopyResultSchema = z
+  .object({
+    targetCaseDir: z.string().min(1),
+    targetPkgId: Sha256PrefixedSchema,
+    copiedCount: z.number().int().nonnegative(),
+    reusedCount: z.number().int().nonnegative(),
+    packages: z.array(CaseCopyPackageSchema),
+  })
+  .strict();
+export type CaseCopyResult = z.infer<typeof CaseCopyResultSchema>;
+
 const ALLOWED_YAML_JSON_TAGS = new Set([
   "tag:yaml.org,2002:str",
   "tag:yaml.org,2002:int",

@@ -5,15 +5,10 @@ import YAML from "yaml";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import {
-  PackageManifestSchema,
-  type PackageIdentity,
-  type PackageManifest,
-  type Sha256Prefixed,
-  type SpecYaml,
-  type TreeEntry,
-} from "../schemas/package.ts";
-import {
+  expandHomePath,
   materializeBlobHardlink,
+  rehydratePackageIfNeeded,
+  resolveWorkdirsRoot,
   storeBlobFromFile,
   syncManifestBlobsToMirrors,
   type MirrorSyncSummary,
@@ -23,23 +18,48 @@ import { assertNotFrozenLegacy } from "./freeze.ts";
 import {
   allocateShortStoreDirName,
   computePackageHashesAndId,
+  hashDirectoryTree,
   hashFileBytes,
+  shouldIgnoreScriptEntry,
 } from "./hash.ts";
+import { jcsStringify } from "./jcs.ts";
 import {
   assertValidSlug,
+  findAllProjectPkgMatches,
   isCaseDirectory,
+  listProjectCases,
   readStoreManifest,
+  resolvePkgRefAcrossRoot,
+  type CrossCasePackageMatch,
   resolveCaseDir,
   resolvePkgRef,
+  resolveProjectPkgRef,
   type ResolvedPackageRef,
 } from "./store-ref.ts";
+import {
+  CaseCopyResultSchema,
+  PackageManifestSchema,
+  parseSpecYaml,
+  type CaseCopyPackage,
+  type CaseCopyResult,
+  type PackageIdentity,
+  type PackageManifest,
+  type Sha256Prefixed,
+  type SpecYaml,
+  type TreeEntry,
+} from "../schemas/package.ts";
 
 export {
   assertValidSlug,
+  findAllProjectPkgMatches,
   isCaseDirectory,
+  listProjectCases,
   readStoreManifest,
+  resolvePkgRefAcrossRoot,
+  type CrossCasePackageMatch,
   resolveCaseDir,
   resolvePkgRef,
+  resolveProjectPkgRef,
   type ResolvedPackageRef,
 };
 
@@ -327,4 +347,359 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
     manifest,
     ...(mirrorSync !== undefined ? { mirrorSync, advisories: mirrorSync.advisories } : {}),
   };
+}
+
+export function treesEqual(a: readonly TreeEntry[], b: readonly TreeEntry[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (left === undefined || right === undefined) {
+      return false;
+    }
+    if (left.path !== right.path || left.size !== right.size || left.sha256 !== right.sha256) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function copyDirectoryTree(
+  srcDir: string,
+  destDir: string,
+  options: { readonly ignoreScriptsJunk?: boolean } = {},
+): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  const ignoreScripts = options.ignoreScriptsJunk === true;
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      const stat = fs.statSync(srcPath);
+      isDir = stat.isDirectory();
+      isFile = stat.isFile();
+    }
+    if (ignoreScripts && shouldIgnoreScriptEntry(entry.name, isDir)) {
+      continue;
+    }
+    if (isDir) {
+      copyDirectoryTree(srcPath, destPath, options);
+    } else if (isFile) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+export function verifySealedPackageIntegrity(pkgDir: string): PackageManifest {
+  const manifest = readStoreManifest(pkgDir);
+  const recomputed = computePackageHashesAndId(manifest.identity);
+  if (recomputed.pkg_id !== manifest.pkg_id) {
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "CORRUPT_MANIFEST",
+      `Package ${manifest.pkg_id} at ${pkgDir} failed manifest identity integrity check.`,
+      { pkgId: manifest.pkg_id, pkgDir },
+    );
+  }
+
+  const specPath = path.join(pkgDir, "spec.yaml");
+  if (!fs.existsSync(specPath) || !fs.statSync(specPath).isFile()) {
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "CORRUPT_STORE_ENTRY",
+      `Package ${manifest.pkg_id} at ${pkgDir} is missing spec.yaml.`,
+      { pkgId: manifest.pkg_id, pkgDir, specPath },
+    );
+  }
+  const spec = parseSpecYaml(fs.readFileSync(specPath, "utf8"));
+  if (
+    spec.role !== manifest.identity.role ||
+    jcsStringify(spec.inputs) !== jcsStringify(manifest.identity.inputs) ||
+    jcsStringify(spec.params) !== jcsStringify(manifest.identity.params)
+  ) {
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "CORRUPT_MANIFEST",
+      `Package ${manifest.pkg_id} at ${pkgDir} has spec.yaml diverging from manifest.json identity.`,
+      { pkgId: manifest.pkg_id, pkgDir },
+    );
+  }
+
+  const configTree = hashDirectoryTree(path.join(pkgDir, "config"));
+  if (!treesEqual(configTree, manifest.identity.config_tree)) {
+    throw new WpkgError(
+      EXIT_IO_OR_CORRUPT,
+      "CORRUPT_STORE_ENTRY",
+      `Package ${manifest.pkg_id} at ${pkgDir} config/ tree failed integrity check.`,
+      { pkgId: manifest.pkg_id, pkgDir },
+    );
+  }
+
+  if (manifest.identity.impl.mode === "scripted") {
+    const scriptsTree = hashDirectoryTree(path.join(pkgDir, "scripts"), {
+      ignoreScriptsJunk: true,
+    });
+    if (!treesEqual(scriptsTree, manifest.identity.impl.scripts_tree)) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_STORE_ENTRY",
+        `Package ${manifest.pkg_id} at ${pkgDir} scripts/ tree failed integrity check.`,
+        { pkgId: manifest.pkg_id, pkgDir },
+      );
+    }
+  }
+
+  if (manifest.identity.role !== "source") {
+    const outDir = path.join(pkgDir, "out");
+    if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_STORE_OUTPUT",
+        `Package ${manifest.pkg_id} at ${pkgDir} is missing out/ directory.`,
+        { pkgId: manifest.pkg_id, pkgDir, outDir },
+      );
+    }
+    const actualOutTree = hashDirectoryTree(outDir);
+    if (actualOutTree.length === 0 || !treesEqual(actualOutTree, manifest.outputs)) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_STORE_OUTPUT",
+        `Package ${manifest.pkg_id} at ${pkgDir} out/ failed integrity check against manifest.outputs.`,
+        { pkgId: manifest.pkg_id, pkgDir },
+      );
+    }
+    if (manifest.self_check !== undefined) {
+      const checkPyPath = path.join(pkgDir, "check.py");
+      if (
+        !fs.existsSync(checkPyPath) ||
+        !fs.statSync(checkPyPath).isFile() ||
+        hashFileBytes(checkPyPath).sha256 !== manifest.self_check.script_sha256
+      ) {
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT,
+          "CORRUPT_STORE_ENTRY",
+          `Package ${manifest.pkg_id} at ${pkgDir} check.py failed self_check sha256 verification.`,
+          { pkgId: manifest.pkg_id, pkgDir },
+        );
+      }
+    }
+  }
+
+  return manifest;
+}
+
+export interface CopyPackageClosureInput {
+  readonly pkgRef: string;
+  readonly fromCaseOption?: string;
+  readonly caseOption?: string;
+  readonly project?: string;
+  readonly cwd: string;
+  readonly config: WpkgConfig;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+function resolveClosureTarget(
+  input: CopyPackageClosureInput,
+  targetWorkdirsRoot: string,
+): CrossCasePackageMatch {
+  if (input.fromCaseOption !== undefined) {
+    const fromCaseDir = resolveCaseDir(input.fromCaseOption, input.cwd);
+    const resolved = resolvePkgRef(fromCaseDir, input.pkgRef);
+    return { ...resolved, caseDir: fromCaseDir };
+  }
+
+  const defaultRoot = resolveWorkdirsRoot(input.config, input.cwd);
+  try {
+    return resolvePkgRefAcrossRoot(defaultRoot, input.pkgRef, input.project);
+  } catch (err) {
+    if (
+      err instanceof WpkgError &&
+      err.code === "PKG_NOT_FOUND" &&
+      targetWorkdirsRoot !== defaultRoot
+    ) {
+      return resolvePkgRefAcrossRoot(targetWorkdirsRoot, input.pkgRef, input.project);
+    }
+    throw err;
+  }
+}
+
+export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResult {
+  const env = input.env ?? process.env;
+  const targetCaseDir = resolveCaseDir(input.caseOption, input.cwd);
+  const targetStoreDir = path.join(targetCaseDir, "store");
+  const targetWorkdirsRoot = path.resolve(targetCaseDir, "..", "..");
+
+  const targetMatch = resolveClosureTarget(input, targetWorkdirsRoot);
+
+  const visiting = new Set<Sha256Prefixed>();
+  const visited = new Set<Sha256Prefixed>();
+  const topoOrder: CrossCasePackageMatch[] = [];
+
+  function visit(node: CrossCasePackageMatch): void {
+    if (visited.has(node.pkgId)) {
+      return;
+    }
+    if (visiting.has(node.pkgId)) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "LINEAGE_CYCLE",
+        `Cycle detected in package inputs lineage at ${node.pkgId} (${node.dirName}).`,
+        { pkgId: node.pkgId, dirName: node.dirName },
+      );
+    }
+    visiting.add(node.pkgId);
+
+    const inputEntries = Object.entries(node.manifest.identity.inputs).sort(([a], [b]) =>
+      comparePosix(a, b),
+    );
+    for (const [slotName, slot] of inputEntries) {
+      let upstream: CrossCasePackageMatch;
+      try {
+        const local = resolvePkgRef(node.caseDir, slot.pkg);
+        upstream = { ...local, caseDir: node.caseDir };
+      } catch (err) {
+        if (err instanceof WpkgError && err.code === "PKG_NOT_FOUND") {
+          const nodeRoot = path.resolve(node.caseDir, "..", "..");
+          upstream = resolvePkgRefAcrossRoot(nodeRoot, slot.pkg);
+        } else {
+          throw err;
+        }
+      }
+
+      if (upstream.manifest.identity.role === "verify") {
+        throw new WpkgError(
+          EXIT_USAGE_OR_FREEZE,
+          "VERIFY_TERMINAL_LEAF_VIOLATION",
+          `Refused: Verify packages are strict terminal leaves. Package ${node.pkgId} slot "${slotName}" references Verify package ${upstream.pkgId}.`,
+          { pkgId: node.pkgId, slotName, upstreamPkgId: upstream.pkgId },
+        );
+      }
+
+      visit(upstream);
+    }
+
+    visiting.delete(node.pkgId);
+    visited.add(node.pkgId);
+    topoOrder.push(node);
+  }
+
+  visit(targetMatch);
+
+  const packages: CaseCopyPackage[] = [];
+  let copiedCount = 0;
+  let reusedCount = 0;
+
+  for (const node of topoOrder) {
+    const alloc = allocateShortStoreDirName(targetStoreDir, node.manifest.meta.slug, node.pkgId);
+    if (alloc.existingMatchPath !== undefined) {
+      verifySealedPackageIntegrity(alloc.existingMatchPath);
+      if (node.manifest.identity.role === "source") {
+        rehydratePackageIfNeeded(targetWorkdirsRoot, alloc.existingMatchPath, input.config, env);
+      }
+      reusedCount += 1;
+      packages.push({
+        pkgId: node.pkgId,
+        dirName: alloc.dirName,
+        role: node.manifest.identity.role,
+        status: "reused",
+        storeDir: alloc.existingMatchPath,
+        sourceCaseDir: node.caseDir,
+      });
+      continue;
+    }
+
+    verifySealedPackageIntegrity(node.pkgDir);
+    const nodeWorkdirsRoot = path.resolve(node.caseDir, "..", "..");
+    if (node.manifest.identity.role === "source") {
+      rehydratePackageIfNeeded(nodeWorkdirsRoot, node.pkgDir, input.config, env);
+    }
+
+    const stagingDir = path.join(targetStoreDir, `.staging-${node.manifest.meta.slug}-${process.pid}`);
+    removeTreeForce(stagingDir);
+    const finalStoreDir = path.join(targetStoreDir, alloc.dirName);
+
+    try {
+      if (node.manifest.identity.role === "source") {
+        const stagingOutDir = path.join(stagingDir, "out");
+        fs.mkdirSync(stagingOutDir, { recursive: true });
+        for (const outEntry of node.manifest.outputs) {
+          const srcOutFile = path.join(node.pkgDir, "out", outEntry.path);
+          const blob = storeBlobFromFile(targetWorkdirsRoot, srcOutFile);
+          materializeBlobHardlink(blob.blobPath, path.join(stagingOutDir, outEntry.path));
+        }
+        fs.copyFileSync(path.join(node.pkgDir, "spec.yaml"), path.join(stagingDir, "spec.yaml"));
+        fs.copyFileSync(
+          path.join(node.pkgDir, "manifest.json"),
+          path.join(stagingDir, "manifest.json"),
+        );
+        const readmeSrc = path.join(node.pkgDir, "README.md");
+        if (fs.existsSync(readmeSrc)) {
+          fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
+        }
+      } else {
+        fs.mkdirSync(stagingDir, { recursive: true });
+        fs.copyFileSync(path.join(node.pkgDir, "spec.yaml"), path.join(stagingDir, "spec.yaml"));
+        fs.copyFileSync(
+          path.join(node.pkgDir, "manifest.json"),
+          path.join(stagingDir, "manifest.json"),
+        );
+        const configSrc = path.join(node.pkgDir, "config");
+        if (fs.existsSync(configSrc)) {
+          copyDirectoryTree(configSrc, path.join(stagingDir, "config"));
+        }
+        const scriptsSrc = path.join(node.pkgDir, "scripts");
+        if (node.manifest.identity.impl.mode === "scripted" && fs.existsSync(scriptsSrc)) {
+          copyDirectoryTree(scriptsSrc, path.join(stagingDir, "scripts"), {
+            ignoreScriptsJunk: true,
+          });
+        }
+        copyDirectoryTree(path.join(node.pkgDir, "out"), path.join(stagingDir, "out"));
+        const readmeSrc = path.join(node.pkgDir, "README.md");
+        if (fs.existsSync(readmeSrc)) {
+          fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
+        }
+        const checkSrc = path.join(node.pkgDir, "check.py");
+        if (fs.existsSync(checkSrc)) {
+          fs.copyFileSync(checkSrc, path.join(stagingDir, "check.py"));
+        }
+      }
+
+      fs.renameSync(stagingDir, finalStoreDir);
+    } catch (err) {
+      removeTreeForce(stagingDir);
+      if (err instanceof WpkgError) {
+        throw err;
+      }
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CLOSURE_COPY_FAILED",
+        `Failed to copy package ${node.pkgId} (${node.dirName}) into ${finalStoreDir}: ${reason}`,
+        { pkgId: node.pkgId, finalStoreDir },
+      );
+    }
+
+    copiedCount += 1;
+    packages.push({
+      pkgId: node.pkgId,
+      dirName: alloc.dirName,
+      role: node.manifest.identity.role,
+      status: "copied",
+      storeDir: finalStoreDir,
+      sourceCaseDir: node.caseDir,
+    });
+  }
+
+  return CaseCopyResultSchema.parse({
+    targetCaseDir,
+    targetPkgId: targetMatch.pkgId,
+    copiedCount,
+    reusedCount,
+    packages,
+  });
 }
