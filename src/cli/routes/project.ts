@@ -20,7 +20,7 @@ export interface ProjectRouteDeps {
     commandName: string,
     fn: () => Promise<CommandSuccess> | CommandSuccess,
   ) => Promise<void>;
-  readonly doctorCommand?: Command<WpkgContext>;
+  readonly doctorCommand: Command<WpkgContext>;
   readonly viewCommand?: Command<WpkgContext>;
 }
 
@@ -619,13 +619,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
       slot: projectSlotRoutes,
       retitle: retitleCommand,
       "repair-links": repairLinksCommand,
-      doctor:
-        deps.doctorCommand ??
-        makeLocalStub(
-          deps,
-          "project doctor",
-          "Read-only integrity check across all Cases, Deliveries, and Slots",
-        ),
+      doctor: deps.doctorCommand,
       view:
         deps.viewCommand ??
         makeLocalStub(deps, "project view", "Launch ephemeral read-only local HTTP Viewer"),
