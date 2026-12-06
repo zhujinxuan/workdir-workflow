@@ -45,7 +45,7 @@ import {
   type SpecYaml,
   type TreeEntry,
 } from "../schemas/package.ts";
-import { rehydratePackageIfNeeded } from "./blobs.ts";
+import { assertRehydrationPaths, rehydratePackage } from "./blobs.ts";
 import { loadWpkgConfig } from "./config.ts";
 import { assertDraftTreeRemovable } from "./draft-freeze.ts";
 import { WpkgError } from "./exit.ts";
@@ -637,7 +637,7 @@ function resolveDraftInputs(
         );
       }
       if (upstream.manifest.identity.role === "source") {
-        rehydratePackageIfNeeded(workdirsRoot, upstream.pkgDir, config, env);
+        assertRehydrationPaths(workdirsRoot, upstream);
       }
       inputPackages.set(slot.pkg, upstream);
     }
@@ -652,14 +652,6 @@ function resolveDraftInputs(
     }
 
     const outDir = path.join(upstream.pkgDir, "out");
-    if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
-      throw new WpkgError(
-        EXIT_PRECONDITION,
-        "MISSING_INPUT_OUT",
-        `Upstream package ${upstream.pkgId} (slot "${slotName}") is missing out/ at ${outDir}.`,
-        { slotName, pkgId: upstream.pkgId, outDir },
-      );
-    }
 
     let resolvedPath = outDir;
     if (slot.path !== undefined) {
@@ -673,16 +665,9 @@ function resolveDraftInputs(
           { slotName, path: slot.path },
         );
       }
-      if (!fs.existsSync(candidate)) {
-        throw new WpkgError(
-          EXIT_PRECONDITION,
-          "INPUT_PATH_NOT_FOUND",
-          `Input slot "${slotName}" subpath "${slot.path}" does not exist in ${outDir}.`,
-          { slotName, pkgId: upstream.pkgId, path: slot.path, candidate },
-        );
-      }
       resolvedPath = candidate;
     }
+    assertNotFrozenLegacy([resolvedPath], caseDir);
 
     resolved[slotName] = {
       pkg_id: upstream.pkgId,
@@ -690,6 +675,33 @@ function resolveDraftInputs(
       out_dir: outDir,
       resolved_path: resolvedPath,
     };
+  }
+
+  // Every direct input is resolved and its paths checked before hydrating any Source.
+  for (const upstream of inputPackages.values()) {
+    if (upstream.manifest.identity.role === "source") {
+      rehydratePackage(workdirsRoot, upstream, config, env);
+    }
+  }
+
+  for (const [slotName, { pkg_id: pkgId, out_dir: outDir, resolved_path: resolvedPath }] of Object.entries(resolved)) {
+    if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "MISSING_INPUT_OUT",
+        `Upstream package ${pkgId} (slot "${slotName}") is missing out/ at ${outDir}.`,
+        { slotName, pkgId, outDir },
+      );
+    }
+    const slotPath = spec.inputs[slotName]?.path;
+    if (slotPath !== undefined && !fs.existsSync(resolvedPath)) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "INPUT_PATH_NOT_FOUND",
+        `Input slot "${slotName}" subpath "${slotPath}" does not exist in ${outDir}.`,
+        { slotName, pkgId, path: slotPath, candidate: resolvedPath },
+      );
+    }
   }
   return { resolvedInputs: resolved, inputPackages };
 }

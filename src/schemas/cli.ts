@@ -70,7 +70,9 @@ const errorDetails: DetailSchemas = {
   LINK_TARGET_MISSING: z.union([
     LinkExpectationSchema.extend({ targetOutDir: NonEmptyStringSchema }),
     LinkExpectationSchema.extend({ manifestPath: NonEmptyStringSchema }),
+    z.object({ targetPath: NonEmptyStringSchema }).strict(),
   ]),
+  LINK_TARGET_NOT_DIR: z.object({ targetPath: NonEmptyStringSchema }).strict(),
   LINK_TARGET_MISMATCH: LinkExpectationSchema.extend({
     pkgDir: NonEmptyStringSchema,
     actualPkgId: Sha256PrefixedSchema,
@@ -90,6 +92,7 @@ const errorDetails: DetailSchemas = {
   INVALID_CASE_DIR: z.object({ caseDir: NonEmptyStringSchema, storeDir: NonEmptyStringSchema.optional() }).strict(),
   INGEST_STORE_PACKAGE: SourcePathSchema,
   SOURCE_NOT_FOUND: SourcePathSchema,
+  SOURCE_CHANGED: SourcePathSchema,
   INVALID_SOURCE_PATH: SourcePathSchema,
   EMPTY_SOURCE_DIR: SourcePathSchema,
   INGEST_FAILED: z.object({ slug: NonEmptyStringSchema, fromAbs: NonEmptyStringSchema, caseDir: NonEmptyStringSchema }).strict(),

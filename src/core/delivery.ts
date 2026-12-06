@@ -536,6 +536,7 @@ function findRecordedBundle(
 }
 
 function readDispatchBundle(bundle: string, cwd: string) {
+  assertNonEmptyTrimmed(bundle, "bundle");
   assertNoRetiredRegistryAssetsRef(bundle);
   const candidate = path.resolve(cwd, bundle);
   assertNotFrozenLegacy([candidate], cwd);

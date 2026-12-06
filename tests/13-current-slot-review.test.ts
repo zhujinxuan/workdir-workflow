@@ -160,3 +160,32 @@ test("repair restores a missing public Slot only from the last committed selecti
   expect(fs.existsSync(last.slotDir)).toBe(false);
   expect(fs.readFileSync(path.join(selected, "out", "value.txt"), "utf8")).toBe("b");
 }));
+
+test("explicit promotion retries an interrupted initial publication without using its orphan generation", () => fixture(f => {
+  const first = f.ingest("a");
+  const retry = f.ingest("b");
+  const slotDir = path.join(f.defaultRoot, "demo", "registry", "current", "official");
+  const root = path.dirname(f.defaultRoot);
+  const preload = path.join(root, "interrupt-slot.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    const symlink = fs.symlinkSync;
+    fs.symlinkSync = (target, destination, kind) => {
+      symlink(target, destination, kind);
+      if (destination === ${JSON.stringify(slotDir)}) process.exit(73);
+    };
+  `);
+  const interrupted = Bun.spawnSync([
+    process.execPath, "--preload", preload, cli, ...f.setArgs(first.pkgId), "--config", path.join(root, "config.json"), "--json",
+  ], { cwd: root, env: { ...process.env, WPKG_FORCE_JUNCTION: process.platform === "win32" ? "1" : "0" }, stdout: "pipe", stderr: "pipe" });
+  expect(interrupted.exitCode).toBe(73);
+  const publicTarget = fs.readlinkSync(slotDir);
+  expect(fs.existsSync(slotDir)).toBe(false);
+  expect(f.call("project", "repair-links", "--project", "demo").error?.code).toBe("SLOT_RECOVERY_UNPROVEN");
+
+  const promoted = SlotSetResultSchema.parse(f.call(...f.setArgs(retry.pkgId)).data);
+  expect(fs.readlinkSync(slotDir)).toBe(publicTarget);
+  expect(promoted.slotData.pkg_id).toBe(retry.pkgId);
+  expect(promoted.slotData.previous_pkg_id).toBeUndefined();
+  expect(fs.readFileSync(path.join(promoted.outLink, "value.txt"), "utf8")).toBe("b");
+}));

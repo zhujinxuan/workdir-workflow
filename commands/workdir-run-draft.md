@@ -22,4 +22,5 @@ description: Author, run, and seal a Build or Verify Draft
    Seal reuses an intact Store hit or a matching clean Run Witness before it considers running the Recipe again. It runs the current Draft's `check.py` even on a Store hit. A failed check leaves the Draft and its witnessed output intact; fix the assertion and retry Seal without rerunning the Recipe. Do not treat a failed check or missing file as review evidence. Use `wpkg pkg draft discard "$draft_id"` only for work explicitly being abandoned.
 
    `draft run` refuses to clear `out/` if it contains a nested frozen v1–v4 tree. Seal and discard refuse a Draft containing any nested frozen tree, before removing any files. Leave the historical tree untouched.
+   Run and Seal check every Source Input's actual output and cache paths before restoring any Source bytes. A freeze refusal does not partially rehydrate earlier Inputs.
 4. Report the sealed Package ID, output paths, and actual check or review outcomes. It is not a Delivery unless one was explicitly created.

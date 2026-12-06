@@ -150,12 +150,18 @@ export function withSlotWriter<T>(slotDir: string, cwd: string, run: () => T): T
   return withFileLock(lockPath, run);
 }
 
+function isPendingSlotAlias(slotDir: string, active: string): boolean {
+  const publicPointer = readSlotPointer(slotDir);
+  return publicPointer?.name === path.basename(active) && !publicPointer.moved;
+}
+
 export function assertReplaceableSlot(slotDir: string, prior: SlotStorage | undefined): void {
   const publicOccupied = fs.lstatSync(slotDir, { throwIfNoEntry: false }) !== undefined;
-  const anchorOccupied = fs.lstatSync(activeSlotPath(slotDir), { throwIfNoEntry: false }) !== undefined;
+  const active = activeSlotPath(slotDir);
+  const anchorOccupied = fs.lstatSync(active, { throwIfNoEntry: false }) !== undefined;
   if (prior?.kind === "static" ||
       (prior?.kind === "managed" && prior.publicPointer === undefined && publicOccupied) ||
-      (prior === undefined && (publicOccupied || anchorOccupied))) {
+      (prior === undefined && (anchorOccupied || (publicOccupied && !isPendingSlotAlias(slotDir, active))))) {
     throw new WpkgError(EXIT_PRECONDITION, "REAL_PATH_CONFLICT", `Refused: '${slotDir}' is not a managed Current Slot pointer. Leave it untouched and use a new slot name.`, { slotDir });
   }
 }
@@ -221,11 +227,12 @@ export function installSlotGeneration(slotDir: string, previous: SlotStorage | u
     } else {
       // The public alias initially dangles. Both public paths become reachable
       // together when the only mutable pointer (active) is published.
-      writeSlotPointer(slotDir, path.basename(active), options);
+      const alreadyLinked = isPendingSlotAlias(slotDir, active);
+      if (!alreadyLinked) writeSlotPointer(slotDir, path.basename(active), options);
       try {
         writeSlotPointer(active, path.basename(dir), options);
       } catch (error) {
-        removeDirectoryLink(slotDir);
+        if (!alreadyLinked) removeDirectoryLink(slotDir);
         throw error;
       }
     }

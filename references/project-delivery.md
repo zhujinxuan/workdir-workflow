@@ -31,6 +31,7 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
    ```
 
    A Current Slot publishes `slot.yaml` and `out/` together as one pointer. If a real directory occupies the requested name, leave its contents untouched and choose a new name.
+   If the first promotion is interrupted before an active selection is published, rerun `slot set` with the explicitly chosen Package. Repair will not promote an unfinished generation.
 
    Author `registry/timeline.md` only from user-supplied narrative. Use `## YYYY-MM-DD — Title` or `## YYYY-MM — Title` and optionally link `../deliveries/<folder>`. A change to a Current Slot does not retarget existing Recipes or Deliveries.
 

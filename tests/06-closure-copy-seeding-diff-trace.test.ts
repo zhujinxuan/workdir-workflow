@@ -14,6 +14,7 @@ import {
   PackageDiffResultSchema,
   PackageManifestSchema,
   PackageTraceResultSchema,
+  type PackageManifest,
 } from "../src/schemas/package.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -176,6 +177,59 @@ function buildAndSealScripted(options: Parameters<typeof createScriptedDraft>[0]
     advisories: envParsed.advisories ?? [],
   };
 }
+
+function closureFreezeFixture() {
+  const tmp = makeTempDir();
+  const root = path.join(tmp, "workdirs");
+  const mount = path.join(tmp, "mirror");
+  fs.mkdirSync(mount);
+  const keep = path.join(mount, ".keep");
+  fs.writeFileSync(keep, "");
+  const config = writeTempConfig(tmp, {
+    defaultRoot: root,
+    mirrors: { rustfsRoot: path.join(mount, "wpkg-blobs"), rustfsKeepPath: keep, removableHdds: [] },
+  });
+  const origin = setupCase(tmp, "origin", "closure", config);
+  const rawFirst = path.join(tmp, "first.txt");
+  const rawLast = path.join(tmp, "last-input");
+  fs.writeFileSync(rawFirst, "first Source bytes");
+  fs.mkdirSync(path.join(rawLast, "nested"), { recursive: true });
+  fs.writeFileSync(path.join(rawLast, "nested", "last.txt"), "last Source bytes");
+  const first = ingestSource(origin, "first", rawFirst, config, tmp);
+  const last = ingestSource(origin, "last", rawLast, config, tmp);
+  const recipe = {
+    caseDir: origin,
+    slug: "closure",
+    role: "build" as const,
+    inputs: { first: { pkg: first.pkgId, path: "first.txt" }, last: { pkg: last.pkgId } },
+    scriptBody: `
+      import fs from "node:fs";
+      import path from "node:path";
+      const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));
+      fs.copyFileSync(ctx.inputs.first.resolved_path, path.join(ctx.out_dir, "result.txt"));
+    `,
+    configPath: config,
+    cwd: tmp,
+  };
+  const { seal: build } = buildAndSealScripted(recipe);
+  const frozen = path.join(tmp, "legacy");
+  fs.mkdirSync(frozen);
+  fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
+  return { tmp, root, config, origin, first, last, recipe, build, frozen };
+}
+
+function blobPath(root: string, manifest: PackageManifest): string {
+  const hex = manifest.outputs[0]!.sha256.slice("sha256:".length);
+  return path.join(root, ".wpkg-blobs", "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
+}
+
+function expectFreeze(config: string, cwd: string, ...args: string[]) {
+  const result = runWpkg([...args, "--json", "--config", config], { cwd });
+  expect(result.exitCode).toBe(2);
+  expect(parseEnvelope(result.stdout).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+}
+
+const directoryLink = process.platform === "win32" ? "junction" : "dir";
 
 afterEach(() => {
   while (tempDirs.length > 0) {
@@ -544,6 +598,143 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
         expect(fs.readFileSync(path.join(target, "store", source.dirName, "out", "raw.txt"), "utf8")).toBe(payload);
       }
     }
+  }, 30_000);
+
+  test("Draft run, Seal, and Closure Copy refuse a later frozen Source output before rehydrating an earlier Source", () => {
+    const { tmp, root, config, origin, first, last, recipe, build, frozen } = closureFreezeFixture();
+    const target = setupCase(tmp, "target", "closure", config);
+    const draft = createScriptedDraft(recipe);
+    const draftOut = path.join(draft.draftDir, "out");
+    fs.writeFileSync(path.join(draftOut, "keep.txt"), "existing draft output");
+    const originStore = path.join(origin, "store");
+    const originEntries = fs.readdirSync(originStore);
+
+    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    const firstOut = path.join(first.storeDir, "out", "first.txt");
+    const firstBlob = blobPath(root, first.manifest);
+    expect(fs.existsSync(firstOut)).toBe(false);
+    expect(fs.existsSync(firstBlob)).toBe(false);
+    const linkedOut = path.join(last.storeDir, "out", "nested");
+    fs.rmdirSync(linkedOut);
+    fs.symlinkSync(frozen, linkedOut, directoryLink);
+
+    for (const [cwd, ...args] of [
+      [origin, "pkg", "draft", "run", draft.draftId],
+      [origin, "pkg", "seal", draft.draftId],
+      [target, "case", "copy", build.pkgId, "--from-case", origin],
+    ] as const) {
+      expectFreeze(config, cwd, ...args);
+      expect(fs.existsSync(firstOut)).toBe(false);
+      expect(fs.existsSync(firstBlob)).toBe(false);
+      expect(fs.readdirSync(originStore)).toEqual(originEntries);
+      expect(fs.readdirSync(path.join(target, "store"))).toEqual([]);
+      expect(fs.readdirSync(draftOut)).toEqual(["keep.txt"]);
+      expect(fs.readFileSync(path.join(draftOut, "keep.txt"), "utf8")).toBe("existing draft output");
+      expect(fs.existsSync(path.join(draft.draftDir, ".run-witness.json"))).toBe(false);
+      expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+    }
+  }, 30_000);
+
+  test("Draft run and Seal preflight a selected Input Slot path through a frozen output alias", () => {
+    const { tmp, root, config, origin, first, build, recipe, frozen } = closureFreezeFixture();
+    const draft = createScriptedDraft({
+      ...recipe,
+      inputs: { first: recipe.inputs.first, last: { pkg: build.pkgId, path: "linked/missing.txt" } },
+    });
+    const outAlias = path.join(build.storeDir, "out", "linked");
+    fs.symlinkSync(frozen, outAlias, directoryLink);
+    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    const firstOut = path.join(first.storeDir, "out", "first.txt");
+    const firstBlob = blobPath(root, first.manifest);
+    expect(fs.existsSync(firstOut)).toBe(false);
+    expect(fs.existsSync(firstBlob)).toBe(false);
+
+    for (const command of [["pkg", "draft", "run"], ["pkg", "seal"]]) {
+      expectFreeze(config, origin, ...command, draft.draftId);
+      expect(fs.existsSync(firstOut)).toBe(false);
+      expect(fs.existsSync(firstBlob)).toBe(false);
+      expect(fs.readdirSync(path.join(draft.draftDir, "out"))).toEqual([]);
+      expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+    }
+  }, 30_000);
+
+  test("Closure Copy preflights later reused Source outputs before hydrating or installing a missing Source", () => {
+    const { tmp, root, config, origin, first, last, build, frozen } = closureFreezeFixture();
+    const target = setupCase(tmp, "target", "closure", config);
+    cli(target, config, "case", "copy", last.pkgId, "--from-case", origin);
+    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    const targetStore = path.join(target, "store");
+    const linkedOut = path.join(targetStore, last.dirName, "out", "nested");
+    fs.rmdirSync(linkedOut);
+    fs.symlinkSync(frozen, linkedOut, directoryLink);
+    const firstOut = path.join(first.storeDir, "out", "first.txt");
+    const firstBlob = blobPath(root, first.manifest);
+    expect(fs.existsSync(firstOut)).toBe(false);
+    expect(fs.existsSync(firstBlob)).toBe(false);
+
+    expectFreeze(config, target, "case", "copy", build.pkgId, "--from-case", origin);
+    expect(fs.existsSync(firstOut)).toBe(false);
+    expect(fs.existsSync(firstBlob)).toBe(false);
+    expect(fs.readdirSync(targetStore)).toEqual([last.dirName]);
+    expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+  }, 30_000);
+
+  test("Closure Copy preflights the destination cache for later Sources in another Workdirs root", () => {
+    const { tmp, root, config, origin, first, last, build, frozen } = closureFreezeFixture();
+    const targetRoot = path.join(tmp, "other-workdirs");
+    const targetConfig = writeTempConfig(tmp, { defaultRoot: targetRoot }, "target.config.json");
+    const target = setupCase(tmp, "target", "closure", targetConfig);
+    const frozenShard = path.dirname(blobPath(targetRoot, last.manifest));
+    fs.mkdirSync(path.dirname(frozenShard), { recursive: true });
+    fs.symlinkSync(frozen, frozenShard, directoryLink);
+    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    const firstOut = path.join(first.storeDir, "out", "first.txt");
+    expect(fs.existsSync(firstOut)).toBe(false);
+    expect(fs.existsSync(blobPath(root, first.manifest))).toBe(false);
+
+    // Use the online origin config: the early Source would otherwise hydrate from its verified mirror.
+    expectFreeze(config, target, "case", "copy", build.pkgId, "--from-case", origin);
+    expect(fs.existsSync(firstOut)).toBe(false);
+    expect(fs.existsSync(blobPath(root, first.manifest))).toBe(false);
+    expect(fs.existsSync(blobPath(targetRoot, first.manifest))).toBe(false);
+    expect(fs.readdirSync(path.join(target, "store"))).toEqual([]);
+    expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+  }, 30_000);
+
+  test("Closure Copy reserves colliding planned Store names in lineage order", () => {
+    const tmp = makeTempDir();
+    const config = writeTempConfig(tmp, { defaultRoot: path.join(tmp, "workdirs") });
+    const origin = setupCase(tmp, "origin", "colliding-sources", config);
+    const target = setupCase(tmp, "target", "colliding-sources", config);
+
+    // These two distinct Source identities for sample.txt share the short prefix ecc2e5f7.
+    const raw = path.join(tmp, "sample.txt");
+    fs.writeFileSync(raw, "61531");
+    const first = ingestSource(origin, "sample", raw, config, tmp);
+    fs.writeFileSync(raw, "115690");
+    const second = ingestSource(origin, "sample", raw, config, tmp);
+    const { seal: build } = buildAndSealScripted({
+      caseDir: origin,
+      slug: "combine",
+      role: "build",
+      inputs: { first: { pkg: first.pkgId }, second: { pkg: second.pkgId } },
+      scriptBody: `
+        import fs from "node:fs";
+        import path from "node:path";
+        const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));
+        fs.writeFileSync(path.join(ctx.out_dir, "result.txt"), "combined");
+      `,
+      configPath: config,
+      cwd: tmp,
+    });
+    const copied = CaseCopyResultSchema.parse(cli(target, config, "case", "copy", build.pkgId, "--from-case", origin).data);
+    expect(copied.packages.map(({ pkgId, dirName }) => [pkgId, dirName])).toEqual([
+      [first.pkgId, "sample-ecc2e5f7"],
+      [second.pkgId, "sample-ecc2e5f73b24"],
+      [build.pkgId, build.dirName],
+    ]);
+    expect(fs.readFileSync(path.join(target, "store", "sample-ecc2e5f7", "out", "sample.txt"), "utf8")).toBe("61531");
+    expect(fs.readFileSync(path.join(target, "store", "sample-ecc2e5f73b24", "out", "sample.txt"), "utf8")).toBe("115690");
   }, 30_000);
 
   test("lineage counts Build hops, uses the longest input path, and warns only above four at seal", () => {

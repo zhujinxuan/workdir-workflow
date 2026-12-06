@@ -166,6 +166,37 @@ test("Failed Verify ledger publication rolls back only the new Link and permits 
   });
 });
 
+test("an empty Dispatch bundle is a usage error in both output modes", async () => {
+  await withFixture(({ dispatch, project, ledger }, root) => {
+    const before = ledger();
+    const args = dispatch("Review", "--bundle", "");
+    const json = project(args, 2);
+    expect(json.error?.code).toBe("INVALID_USAGE");
+    const human = Bun.spawnSync([
+      process.execPath, cli, "project", ...args, "--project", "fixture", "--config", path.join(root, "config.json"),
+    ], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    expect(human.exitCode).toBe(2);
+    expect(human.stderr.toString()).toBe(`error [INVALID_USAGE]: ${json.error?.message}\n`);
+    expect(ledger()).toBe(before);
+  });
+});
+
+test("Delivery create reports a missing Build Link target as a precondition in both output modes", async () => {
+  await withFixture(({ build, project, delivery }, root) => {
+    const output = path.join(build.storeDir, "out");
+    fs.renameSync(output, path.join(build.storeDir, "unavailable"));
+    const args = ["deliver", "create", build.pkgId, "--slug", "missing-out"];
+    const json = project(args, 3);
+    expect(json.error).toMatchObject({ code: "LINK_TARGET_MISSING", details: { targetPath: output } });
+    const human = Bun.spawnSync([
+      process.execPath, cli, "project", ...args, "--project", "fixture", "--config", path.join(root, "config.json"),
+    ], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    expect(human.exitCode).toBe(3);
+    expect(human.stderr.toString()).toBe(`error [LINK_TARGET_MISSING]: ${json.error?.message}\n`);
+    expect(fs.readdirSync(path.dirname(delivery.deliveryDir))).toEqual([delivery.folderName]);
+  });
+});
+
 test("Pack publishes complete archives without hardlinks and refuses a destination created after preflight", async () => {
   await withFixture(({ pack, project, ledger }, root) => {
     const portableDir = path.join(root, "portable");

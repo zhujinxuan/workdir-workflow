@@ -5,9 +5,11 @@ import YAML from "yaml";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import {
+  assertRehydrationPaths,
+  assertSourceCachePaths,
   getBlobPath,
   materializeBlobHardlink,
-  rehydratePackageIfNeeded,
+  rehydratePackage,
   resolveWorkdirsRoot,
   storeBlobFromFile,
   storeSourceBlobBatch,
@@ -20,6 +22,7 @@ import { assertNotFrozenLegacy } from "./freeze.ts";
 import {
   allocateShortStoreDirName,
   computePackageHashesAndId,
+  createStoreDirAllocator,
   hashDirectoryTree,
   hashFileBytes,
   shouldIgnoreScriptEntry,
@@ -661,36 +664,50 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
     }
   });
 
+  const allocate = createStoreDirAllocator(targetStoreDir);
+  const destinationDigests = new Set<Sha256Prefixed>();
+  const plan = [];
+  for (const { pkg: node } of topoOrder.values()) {
+    const alloc = allocate(node.manifest.meta.slug, node.pkgId);
+    const reused = alloc.existingMatchPath !== undefined;
+    const finalStoreDir = alloc.existingMatchPath ?? path.join(targetStoreDir, alloc.dirName);
+    assertNotFrozenLegacy([finalStoreDir], input.cwd);
+
+    const pkgDir = alloc.existingMatchPath ?? node.pkgDir;
+    const manifest = pkgDir === node.pkgDir ? node.manifest : readStoreManifest(pkgDir);
+    let hydrationRoot: string | undefined;
+    if (manifest.identity.role === "source") {
+      hydrationRoot = reused ? targetWorkdirsRoot : path.resolve(node.caseDir, "..", "..");
+      assertRehydrationPaths(hydrationRoot, { pkgDir, manifest });
+      if (!reused) {
+        for (const output of manifest.outputs) destinationDigests.add(output.sha256);
+      }
+    }
+    plan.push({ node, pkgDir, manifest, hydrationRoot, reused, finalStoreDir, dirName: alloc.dirName });
+  }
+  assertSourceCachePaths(targetWorkdirsRoot, destinationDigests);
+
   const packages: CaseCopyPackage[] = [];
   let copiedCount = 0;
   let reusedCount = 0;
 
-  for (const { pkg: node } of topoOrder.values()) {
-    const alloc = allocateShortStoreDirName(targetStoreDir, node.manifest.meta.slug, node.pkgId);
-    if (alloc.existingMatchPath !== undefined) {
-      verifySealedPackageIntegrity(alloc.existingMatchPath, readStoreManifest(alloc.existingMatchPath));
-      if (node.manifest.identity.role === "source") {
-        rehydratePackageIfNeeded(targetWorkdirsRoot, alloc.existingMatchPath, input.config, env);
-      }
+  for (const { node, pkgDir, manifest, hydrationRoot, reused, finalStoreDir, dirName } of plan) {
+    verifySealedPackageIntegrity(pkgDir, manifest);
+    if (hydrationRoot !== undefined) {
+      rehydratePackage(hydrationRoot, { pkgDir, manifest }, input.config, env);
+    }
+    if (reused) {
       reusedCount += 1;
       packages.push({
         pkgId: node.pkgId,
-        dirName: alloc.dirName,
+        dirName,
         role: node.manifest.identity.role,
         status: "reused",
-        storeDir: alloc.existingMatchPath,
+        storeDir: finalStoreDir,
         sourceCaseDir: node.caseDir,
       });
       continue;
     }
-
-    verifySealedPackageIntegrity(node.pkgDir, node.manifest);
-    const nodeWorkdirsRoot = path.resolve(node.caseDir, "..", "..");
-    if (node.manifest.identity.role === "source") {
-      rehydratePackageIfNeeded(nodeWorkdirsRoot, node.pkgDir, input.config, env);
-    }
-
-    const finalStoreDir = path.join(targetStoreDir, alloc.dirName);
 
     const stagingDir = fs.mkdtempSync(path.join(targetStoreDir, `.staging-${node.manifest.meta.slug}-${process.pid}-`));
     try {
@@ -740,7 +757,7 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
     copiedCount += 1;
     packages.push({
       pkgId: node.pkgId,
-      dirName: alloc.dirName,
+      dirName,
       role: node.manifest.identity.role,
       status: "copied",
       storeDir: finalStoreDir,

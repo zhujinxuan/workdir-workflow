@@ -264,40 +264,67 @@ export function storeSourceBlobBatch(
 ): { readonly sourceTree: TreeEntry[]; readonly newBlobCount: number; readonly onlineMirrors: readonly MirrorDescriptor[] } {
   const cacheRoot = getBlobStoreRoot(workdirsRoot);
   assertCacheWritePaths(workdirsRoot, [cacheRoot]);
-  const scratchRoot = fs.realpathSync(os.tmpdir());
-  assertNotFrozenLegacy([scratchRoot], workdirsRoot);
-  const stagingDir = fs.mkdtempSync(path.join(scratchRoot, "wpkg-ingest-"));
-  let srcFilePath = stagingDir;
+  let stagingDir: string | undefined;
+  let srcFilePath = cacheRoot;
   try {
-    // Capture once. A changing original must not determine a different address
-    // from the bytes we publish after checking every managed destination.
-    const sourceTree: TreeEntry[] = [];
-    const snapshots = new Map<Sha256Prefixed, { snapshot: string; size: number; srcPath: string }>();
-    for (const { srcPath, relPath } of files) {
+    // Plan every content address with read-only I/O before creating any scratch files.
+    const cachePaths = new Map<Sha256Prefixed, string>();
+    const plan = files.map(({ srcPath, relPath }) => {
       srcFilePath = srcPath;
-      const snapshot = path.join(stagingDir, String(sourceTree.length));
-      fs.copyFileSync(srcPath, snapshot, fs.constants.COPYFILE_EXCL);
-      const { sha256, size } = hashFileBytes(snapshot);
-      sourceTree.push({ path: relPath, sha256, size });
-      if (snapshots.has(sha256)) {
-        unlinkReadOnlySafe(snapshot);
-      } else {
-        snapshots.set(sha256, { snapshot, size, srcPath });
+      const { sha256, size } = hashFileBytes(srcPath);
+      const entry: TreeEntry = { path: relPath, sha256, size };
+      const blobPath = cachePaths.has(sha256) ? undefined : getBlobPath(workdirsRoot, sha256);
+      if (blobPath !== undefined) {
+        cachePaths.set(sha256, blobPath);
       }
-    }
+      return { srcPath, entry, blobPath };
+    });
 
     const onlineMirrors = config === undefined ? [] : discoverMirrors(config, env, workdirsRoot).filter((m) => m.online);
-    assertCacheWritePaths(workdirsRoot, [...snapshots.keys()].map((sha256) => getBlobPath(workdirsRoot, sha256)));
-    assertMirrorWritePaths(workdirsRoot, snapshots.keys(), onlineMirrors);
-    let newBlobCount = 0;
-    for (const [sha256, { snapshot, size, srcPath }] of snapshots) {
+    assertCacheWritePaths(workdirsRoot, [...cachePaths.values()]);
+    assertMirrorWritePaths(workdirsRoot, cachePaths.keys(), onlineMirrors);
+    const scratchRoot = fs.realpathSync(os.tmpdir());
+    assertNotFrozenLegacy([scratchRoot], workdirsRoot);
+    stagingDir = fs.mkdtempSync(path.join(scratchRoot, "wpkg-ingest-"));
+
+    // Verify the whole batch before publishing even one blob. The addresses must
+    // come from the plan, never from bytes captured after the Freeze checks.
+    for (const [index, { srcPath, entry, blobPath }] of plan.entries()) {
       srcFilePath = srcPath;
-      const stored = publishBlobSnapshot(snapshot, getBlobPath(workdirsRoot, sha256), { sha256, size });
+      const snapshot = path.join(stagingDir, String(index));
+      let matchesPlan = false;
+      try {
+        fs.copyFileSync(srcPath, snapshot, fs.constants.COPYFILE_EXCL);
+        const { sha256, size } = hashFileBytes(snapshot);
+        matchesPlan = sha256 === entry.sha256 && size === entry.size;
+      } catch (err) {
+        if (!isErrnoException(err) || (err.code !== "ENOENT" && err.code !== "ENOTDIR" && err.code !== "EISDIR")) {
+          throw err;
+        }
+        // The input disappeared or is no longer a regular file.
+      }
+      if (!matchesPlan) {
+        throw new WpkgError(
+          EXIT_PRECONDITION,
+          "SOURCE_CHANGED",
+          `Source file "${srcPath}" changed after planning. Finish writing the inputs and retry ingest.`,
+          { fromPath: srcPath },
+        );
+      }
+      if (blobPath === undefined) {
+        unlinkReadOnlySafe(snapshot);
+      }
+    }
+    let newBlobCount = 0;
+    for (const [index, { srcPath, entry, blobPath }] of plan.entries()) {
+      if (blobPath === undefined) continue;
+      srcFilePath = srcPath;
+      const stored = publishBlobSnapshot(path.join(stagingDir, String(index)), blobPath, entry);
       if (!stored.alreadyExisted) {
         newBlobCount += 1;
       }
     }
-    return { sourceTree, newBlobCount, onlineMirrors };
+    return { sourceTree: plan.map(({ entry }) => entry), newBlobCount, onlineMirrors };
   } catch (err) {
     if (err instanceof WpkgError) {
       throw err;
@@ -310,10 +337,12 @@ export function storeSourceBlobBatch(
       { blobPath: cacheRoot, srcFilePath },
     );
   } finally {
-    for (const file of fs.readdirSync(stagingDir)) {
-      unlinkReadOnlySafe(path.join(stagingDir, file));
+    if (stagingDir !== undefined) {
+      for (const file of fs.readdirSync(stagingDir)) {
+        unlinkReadOnlySafe(path.join(stagingDir, file));
+      }
+      fs.rmdirSync(stagingDir);
     }
-    fs.rmdirSync(stagingDir);
   }
 }
 
@@ -1521,7 +1550,7 @@ interface RehydrateTarget {
   readonly manifest: PackageManifest;
 }
 
-function assertRehydrationPaths(workdirsRoot: string, { pkgDir, manifest }: RehydrateTarget): void {
+export function assertRehydrationPaths(workdirsRoot: string, { pkgDir, manifest }: RehydrateTarget): void {
   const outputs = manifest.identity.role === "source" ? manifest.outputs : [];
   assertNotFrozenLegacy(outputs.map((out) => path.join(pkgDir, "out", out.path)), pkgDir);
   const cachePaths = new Set<string>();
@@ -1547,6 +1576,13 @@ function assertRehydrationPaths(workdirsRoot: string, { pkgDir, manifest }: Rehy
   }
 }
 
+export function assertSourceCachePaths(workdirsRoot: string, digests: ReadonlySet<Sha256Prefixed>): void {
+  if (digests.size === 0) return;
+  const paths = [getBlobStoreRoot(workdirsRoot)];
+  for (const digest of digests) paths.push(getBlobPath(workdirsRoot, digest));
+  assertCacheWritePaths(workdirsRoot, paths);
+}
+
 export function rehydratePackageIfNeeded(
   workdirsRoot: string,
   pkgDir: string,
@@ -1561,7 +1597,8 @@ export function rehydratePackageIfNeeded(
   return rehydratePackage(resolvedRoot, target, config, env);
 }
 
-function rehydratePackage(
+/** Materialize a resolved Package after its paths have passed preflight. */
+export function rehydratePackage(
   resolvedRoot: string,
   { pkgDir: resolvedPkgDir, manifest }: RehydrateTarget,
   config: WpkgConfig,

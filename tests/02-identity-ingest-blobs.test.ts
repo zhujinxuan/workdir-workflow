@@ -166,15 +166,19 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     expect(sourceStatAfter.nlink).toBe(1);
   });
 
-  test("ingest addresses the installed snapshot when the original changes at the copy boundary", () => {
+  test("ingest refuses a late Source change without publishing and succeeds when retried on stable inputs", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const configPath = writeTempConfig(tmp, { defaultRoot: workdirsRoot });
     const caseDir = setupCase(tmp, "kangping", "source-drift", configPath);
-    const source = path.join(tmp, "changing.txt");
+    const sourceDir = path.join(tmp, "source");
+    fs.mkdirSync(sourceDir);
+    const first = path.join(sourceDir, "a.txt");
+    const source = path.join(sourceDir, "z.txt");
     const preload = path.join(tmp, "source-writer.mjs");
     const initial = "original bytes\n";
-    const replacement = "changed before the copy\n";
+    const replacement = "modified bytes\n";
+    fs.writeFileSync(first, "stable bytes\n");
     fs.writeFileSync(source, initial);
     fs.writeFileSync(preload, `
       import fs from "node:fs";
@@ -185,24 +189,34 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       };
     `);
 
-    const result = runWpkg(
-      ["pkg", "ingest", "changing", "--from", source, "--case", caseDir, "--json", "--config", configPath],
-      { cwd: tmp, preload },
-    );
-    expect(result.exitCode).toBe(0);
-    const data = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
-    const stored = fs.readFileSync(path.join(data.storeDir, "out", "changing.txt"));
-    const hex = createHash("sha256").update(replacement).digest("hex");
-    const expected = { path: "changing.txt", sha256: `sha256:${hex}`, size: Buffer.byteLength(replacement) };
+    const args = ["pkg", "ingest", "changing", "--from", sourceDir, "--case", caseDir, "--json", "--config", configPath];
+    const result = runWpkg(args, { cwd: tmp, preload });
+    expect(result.exitCode).toBe(3);
+    const error = CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error;
+    expect(error).toMatchObject({ code: "SOURCE_CHANGED", details: { fromPath: source } });
+    expect(error?.message).toContain(source);
+    expect(error?.message).toMatch(/retry/i);
+    const cache = path.join(workdirsRoot, ".wpkg-blobs");
+    expect(fs.existsSync(cache)).toBe(false);
+    expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
+    expect(fs.readFileSync(first, "utf8")).toBe("stable bytes\n");
     expect(fs.readFileSync(source, "utf8")).toBe(replacement);
+
+    const retry = runWpkg(args, { cwd: tmp });
+    expect(retry.exitCode).toBe(0);
+    const data = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(retry.stdout)).data);
+    const stored = fs.readFileSync(path.join(data.storeDir, "out", "z.txt"));
+    const hex = createHash("sha256").update(replacement).digest("hex");
+    const staleHex = createHash("sha256").update(initial).digest("hex");
+    const expected = { path: "z.txt", sha256: `sha256:${hex}`, size: Buffer.byteLength(replacement) };
     expect(stored.toString("utf8")).toBe(replacement);
-    expect(data.manifest.outputs).toEqual([expected]);
-    expect(data.manifest.identity.source_tree).toEqual([expected]);
-    const blobPath = path.join(workdirsRoot, ".wpkg-blobs", "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
-    expect(fs.readFileSync(blobPath)).toEqual(stored);
+    expect(data.manifest.outputs).toContainEqual(expected);
+    expect(data.manifest.identity.source_tree).toEqual(data.manifest.outputs);
+    expect(fs.readFileSync(path.join(cache, "sha256", hex.slice(0, 2), hex.slice(2, 4), hex))).toEqual(stored);
+    expect(fs.existsSync(path.join(cache, "sha256", staleHex.slice(0, 2), staleHex.slice(2, 4), staleHex))).toBe(false);
   });
 
-  test.each(["cache", "mirror"])("ingest preflights later %s destinations before publishing any Source bytes", (target) => {
+  test.each(["cache", "mirror"])("ingest preflights later %s destinations before creating OS scratch", (target) => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const cache = path.join(workdirsRoot, ".wpkg-blobs");
@@ -224,12 +238,31 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     fs.mkdirSync(path.dirname(shard), { recursive: true });
     fs.symlinkSync(frozen, shard, process.platform === "win32" ? "junction" : "dir");
 
+    const scratch = path.join(tmp, "os-temp");
+    fs.mkdirSync(scratch);
+    const preload = path.join(tmp, "guard-os-temp.mjs");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      import os from "node:os";
+      import path from "node:path";
+      const scratch = ${JSON.stringify(fs.realpathSync(scratch))};
+      if (path.relative(os.tmpdir(), scratch) !== "") throw new Error("Temporary root override did not reach ingest");
+      const mkdtemp = fs.mkdtempSync;
+      fs.mkdtempSync = (prefix, ...args) => {
+        if (path.dirname(String(prefix)) === scratch) {
+          throw new Error("Attempted to create OS scratch before ingest preflight");
+        }
+        return mkdtemp(prefix, ...args);
+      };
+    `);
+
     const result = runWpkg(
       ["pkg", "ingest", "blocked", "--from", source, "--case", caseDir, "--json", "--config", config],
-      { cwd: tmp },
+      { cwd: tmp, preload, env: { TEMP: scratch, TMP: scratch, TMPDIR: scratch } },
     );
-    expect(result.exitCode).toBe(2);
+    if (result.exitCode !== 2) throw new Error(`Expected freeze refusal (exit 2), got ${result.exitCode}: ${result.stdout}\n${result.stderr}`);
     expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.readdirSync(scratch)).toEqual([]);
     expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
     expect(fs.readdirSync(path.join(target === "cache" ? cache : mirror, "sha256"))).toEqual([path.basename(shard)]);
     expect(fs.existsSync(target === "cache" ? mirror : cache)).toBe(false);

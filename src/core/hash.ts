@@ -200,11 +200,64 @@ function readManifestPkgId(manifestPath: string): string | undefined {
   return undefined;
 }
 
+interface StoreDirAllocation {
+  readonly dirName: string;
+  readonly existingMatchPath?: string;
+}
+
 export function allocateShortStoreDirName(
   storeDir: string,
   slug: string,
   pkgId: Sha256Prefixed,
-): { readonly dirName: string; readonly existingMatchPath?: string } {
+): StoreDirAllocation {
+  return reserveStoreDirName(storeDir, readStoreDirIndex(storeDir, pkgId), slug, pkgId);
+}
+
+interface StoreDirIndex {
+  readonly occupiedDirNames: Set<string>;
+  readonly allocationsByHex: Map<string, StoreDirAllocation>;
+}
+
+/** Snapshot existing names and reserve each planned allocation without touching the Store. */
+export function createStoreDirAllocator(storeDir: string) {
+  const index = readStoreDirIndex(storeDir);
+  return (slug: string, pkgId: Sha256Prefixed) => reserveStoreDirName(storeDir, index, slug, pkgId);
+}
+
+// A one-off allocation can stop scanning as soon as it finds an existing match.
+function readStoreDirIndex(storeDir: string, stopAtPkgId?: Sha256Prefixed): StoreDirIndex {
+  const occupiedDirNames = new Set<string>();
+  const allocationsByHex = new Map<string, StoreDirAllocation>();
+
+  if (fs.existsSync(storeDir)) {
+    const entries = fs.readdirSync(storeDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".staging-")) {
+        continue;
+      }
+      occupiedDirNames.add(entry.name);
+      const entryDir = path.join(storeDir, entry.name);
+      const manifestPath = path.join(entryDir, "manifest.json");
+      if (!fs.existsSync(manifestPath)) continue;
+      const existingPkgId = readManifestPkgId(manifestPath);
+      if (existingPkgId === undefined) continue;
+      const hex = stripSha256Prefix(existingPkgId);
+      if (!allocationsByHex.has(hex)) {
+        allocationsByHex.set(hex, { dirName: entry.name, existingMatchPath: entryDir });
+      }
+      if (existingPkgId === stopAtPkgId) break;
+    }
+  }
+
+  return { occupiedDirNames, allocationsByHex };
+}
+
+function reserveStoreDirName(
+  storeDir: string,
+  { occupiedDirNames, allocationsByHex }: StoreDirIndex,
+  slug: string,
+  pkgId: Sha256Prefixed,
+): StoreDirAllocation {
   const slugResult = PackageSlugSchema.safeParse(slug);
   if (!slugResult.success) {
     throw new WpkgError(
@@ -216,39 +269,25 @@ export function allocateShortStoreDirName(
   }
 
   const fullHex = stripSha256Prefix(pkgId);
-  const occupiedDirNames = new Set<string>();
-  const otherPkgHexes: string[] = [];
-
-  if (fs.existsSync(storeDir)) {
-    const entries = fs.readdirSync(storeDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith(".staging-")) {
-        continue;
-      }
-      occupiedDirNames.add(entry.name);
-      const manifestPath = path.join(storeDir, entry.name, "manifest.json");
-      if (fs.existsSync(manifestPath)) {
-        const existingPkgId = readManifestPkgId(manifestPath);
-        if (existingPkgId !== undefined) {
-          if (existingPkgId === pkgId) {
-            return {
-              dirName: entry.name,
-              existingMatchPath: path.join(storeDir, entry.name),
-            };
-          }
-          otherPkgHexes.push(stripSha256Prefix(existingPkgId));
-        }
-      }
-    }
-  }
+  const prior = allocationsByHex.get(fullHex);
+  if (prior !== undefined) return prior;
 
   for (const len of PREFIX_LENGTHS) {
     const prefix = fullHex.slice(0, len);
     const dirName = `${slug}-${prefix}`;
-    const collidesByName = occupiedDirNames.has(dirName);
-    const collidesByPrefix = otherPkgHexes.some((otherHex) => otherHex.startsWith(prefix));
-    if (!collidesByName && !collidesByPrefix) {
-      return { dirName };
+    if (occupiedDirNames.has(dirName)) continue;
+    let collidesByPrefix = false;
+    for (const hex of allocationsByHex.keys()) {
+      if (hex.startsWith(prefix)) {
+        collidesByPrefix = true;
+        break;
+      }
+    }
+    if (!collidesByPrefix) {
+      const allocation = { dirName };
+      occupiedDirNames.add(dirName);
+      allocationsByHex.set(fullHex, allocation);
+      return allocation;
     }
   }
 
