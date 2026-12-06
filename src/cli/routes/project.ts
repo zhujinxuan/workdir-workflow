@@ -2,6 +2,7 @@ import { buildCommand, buildRouteMap, type Command, type RouteMap } from "@stric
 import { loadWpkgConfig } from "../../core/config.ts";
 import {
   attachVerify,
+  cancelDelivery,
   deliverBuild,
   listCurrentSlots,
   packDelivery,
@@ -30,6 +31,11 @@ interface DeliverCreateFlags extends GlobalFlags {
 
 interface DeliverAttachVerifyFlags extends GlobalFlags {
   readonly name?: string | undefined;
+  readonly project?: string | undefined;
+}
+
+interface DeliverCancelFlags extends GlobalFlags {
+  readonly reason: string;
   readonly project?: string | undefined;
 }
 
@@ -191,6 +197,53 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
         return {
           data: result,
           humanText: `Attached verification ${result.verificationName} (${result.linkKind}) to ${result.folderName}`,
+        };
+      });
+    },
+  });
+
+  const deliverCancelCommand = buildCommand<DeliverCancelFlags, [deliveryFolder: string], WpkgContext>({
+    docs: {
+      brief: "Permanently mark an unsent Delivery as do-not-send",
+    },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        reason: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Why this Delivery must not be sent",
+        },
+        project: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Target project name or path (defaults to searching upward from cwd)",
+          optional: true,
+        },
+      },
+      positional: {
+        kind: "tuple",
+        parameters: [
+          {
+            brief: "Delivery folder name under <project>/deliveries/",
+            parse: (val: string) => val,
+          },
+        ],
+      },
+    },
+    async func(this: WpkgContext, flags: DeliverCancelFlags, deliveryFolder: string) {
+      await deps.runCommand(this, "project deliver cancel", () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const result = cancelDelivery({
+          deliveryFolder,
+          reason: flags.reason,
+          cwd: this.cwd,
+          config,
+          ...(flags.project !== undefined ? { projectOption: flags.project } : {}),
+        });
+        return {
+          data: result,
+          humanText: `Marked Delivery ${result.folderName} as do-not-send`,
         };
       });
     },
@@ -529,6 +582,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
       create: deliverCreateCommand,
       "attach-verify": deliverAttachVerifyCommand,
       pack: deliverPackCommand,
+      cancel: deliverCancelCommand,
     },
     defaultCommand: "create",
     docs: { brief: "Create and manage project Deliveries" },

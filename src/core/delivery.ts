@@ -5,6 +5,7 @@ import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../
 import type { WpkgConfig } from "../schemas/config.ts";
 import {
   AttachVerifyResultSchema,
+  CancelDeliveryResultSchema,
   DeliveryDispatchSchema,
   DeliverResultSchema,
   DeliveryYamlSchema,
@@ -19,6 +20,7 @@ import {
   SlotSlugSchema,
   SlotYamlSchema,
   type AttachVerifyResult,
+  type CancelDeliveryResult,
   type DeliverResult,
   type DeliveryDispatch,
   type DeliveryYaml,
@@ -276,10 +278,10 @@ export function writeYamlAtomic(filePath: string, payload: unknown): void {
   }
 }
 
-function updateDelivery<T extends { readonly delivery: DeliveryYaml; readonly rollback?: () => void }>(
+function withDeliveryLock<T>(
   deliveryYamlPath: string,
   cwd: string,
-  mutate: (existing: DeliveryYaml) => T,
+  run: (existing: DeliveryYaml) => T,
 ): T {
   const lockPath = path.join(path.dirname(deliveryYamlPath), ".delivery.lock");
   assertNotFrozenLegacy([deliveryYamlPath, lockPath], cwd);
@@ -289,8 +291,16 @@ function updateDelivery<T extends { readonly delivery: DeliveryYaml; readonly ro
       `Expected a regular delivery.yaml at "${deliveryYamlPath}".`, { deliveryYamlPath },
     );
   }
-  return withFileLock(lockPath, () => {
-    const result = mutate(readDeliveryYaml(deliveryYamlPath));
+  return withFileLock(lockPath, () => run(readDeliveryYaml(deliveryYamlPath)));
+}
+
+function updateDelivery<T extends { readonly delivery: DeliveryYaml; readonly rollback?: () => void }>(
+  deliveryYamlPath: string,
+  cwd: string,
+  mutate: (existing: DeliveryYaml) => T,
+): T {
+  return withDeliveryLock(deliveryYamlPath, cwd, (existing) => {
+    const result = mutate(existing);
     try {
       writeYamlAtomic(deliveryYamlPath, result.delivery);
     } catch (error) {
@@ -502,6 +512,51 @@ function assertNonEmptyTrimmed(value: string, fieldName: string): string {
   return trimmed;
 }
 
+function assertDeliverySendable(delivery: DeliveryYaml, folderName: string): void {
+  if (delivery.do_not_send !== undefined) {
+    throw new WpkgError(
+      EXIT_PRECONDITION, "DELIVERY_DO_NOT_SEND",
+      `Delivery "${folderName}" is already marked do-not-send.`, { folderName },
+    );
+  }
+}
+
+export interface CancelDeliveryInput {
+  readonly deliveryFolder: string;
+  readonly reason: string;
+  readonly projectOption?: string;
+  readonly cwd: string;
+  readonly config: WpkgConfig;
+  readonly now?: Date;
+}
+
+export function cancelDelivery(input: CancelDeliveryInput): CancelDeliveryResult {
+  const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
+  const folderName = resolveDeliveryFolderName(input.deliveryFolder);
+  const deliveryDir = path.join(projectDir, "deliveries", folderName);
+  const deliveryYamlPath = path.join(deliveryDir, "delivery.yaml");
+  const reason = assertNonEmptyTrimmed(input.reason, "reason");
+
+  return updateDelivery(deliveryYamlPath, input.cwd, (existing) => {
+    if (existing.dispatches.length > 0) {
+      throw new WpkgError(
+        EXIT_PRECONDITION, "DELIVERY_ALREADY_DISPATCHED",
+        `Cannot mark an already-dispatched Delivery as do-not-send: "${folderName}".`, { folderName },
+      );
+    }
+    assertDeliverySendable(existing, folderName);
+    return CancelDeliveryResultSchema.parse({
+      projectDir,
+      folderName,
+      deliveryDir,
+      delivery: {
+        ...existing,
+        do_not_send: { marked_at: (input.now ?? new Date()).toISOString(), reason },
+      },
+    });
+  });
+}
+
 function resolveExistingAncestors(candidate: string): string {
   if (fs.lstatSync(candidate, { throwIfNoEntry: false }) !== undefined) {
     return fs.realpathSync.native(candidate);
@@ -535,11 +590,7 @@ function findRecordedBundle(
   return undefined;
 }
 
-function readDispatchBundle(bundle: string, cwd: string) {
-  assertNonEmptyTrimmed(bundle, "bundle");
-  assertNoRetiredRegistryAssetsRef(bundle);
-  const candidate = path.resolve(cwd, bundle);
-  assertNotFrozenLegacy([candidate], cwd);
+function readDispatchBundle(bundle: string, candidate: string) {
   const before = fs.statSync(candidate, { bigint: true, throwIfNoEntry: false });
   if (!before?.isFile()) {
     throw new WpkgError(
@@ -587,12 +638,19 @@ export function recordDispatch(input: RecordDispatchInput): DispatchResult {
   if (input.bundle === undefined && input.includeVerify === true) {
     throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_USAGE", "--include-verify requires --bundle.");
   }
-  const bundle = input.bundle === undefined ? undefined : readDispatchBundle(input.bundle, input.cwd);
+  let bundlePath: string | undefined;
+  if (input.bundle !== undefined) {
+    assertNonEmptyTrimmed(input.bundle, "bundle");
+    assertNoRetiredRegistryAssetsRef(input.bundle);
+    bundlePath = path.resolve(input.cwd, input.bundle);
+    assertNotFrozenLegacy([bundlePath], input.cwd);
+  }
   const includedVerify = input.includeVerify === true;
   const recorded = updateDelivery(deliveryYamlPath, input.cwd, (existing) => {
+    assertDeliverySendable(existing, folderName);
     let bundleFacts = {};
-    if (bundle !== undefined) {
-      const { bundleAbsPath, sha256 } = bundle;
+    if (input.bundle !== undefined && bundlePath !== undefined) {
+      const { bundleAbsPath, sha256 } = readDispatchBundle(input.bundle, bundlePath);
       const prior = findRecordedBundle(deliveryDir, existing, bundleAbsPath);
       if (prior !== undefined && (
         (prior.bundle_sha256 !== undefined && prior.bundle_sha256 !== sha256) ||
@@ -655,84 +713,85 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
   const folderName = resolveDeliveryFolderName(input.deliveryFolder);
   const deliveryDir = path.join(projectDir, "deliveries", folderName);
   const deliveryYamlPath = path.join(deliveryDir, "delivery.yaml");
-  assertNotFrozenLegacy([deliveryYamlPath], input.cwd);
-  const existing = readDeliveryYaml(deliveryYamlPath);
-
-  const pkg8 = stripSha256Prefix(existing.build.pkg_id).slice(0, 8);
-  const verifySuffix = includeVerify ? "+verify" : "";
-  const defaultDest = path.join(
-    deliveryDir,
-    "outbound",
-    `${folderName}-${pkg8}${verifySuffix}.${format}`,
-  );
-  if (input.dest !== undefined) assertNoRetiredRegistryAssetsRef(input.dest);
-  const requested = input.dest === undefined
-    ? defaultDest
-    : path.resolve(input.cwd, assertNonEmptyTrimmed(input.dest, "dest"));
-  if (process.platform === "win32" &&
-      requested.slice(path.parse(requested).root.length).split(path.sep)
-        .some((part) => WINDOWS_INVALID_FILENAME_CHARS.test(part) || /[. ]$/.test(part))) {
-    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_PACK_DESTINATION", `Invalid Windows archive path "${requested}".`, { dest: requested });
-  }
-  assertNotFrozenLegacy([requested], input.cwd);
-  const destAbs = path.join(resolveExistingAncestors(path.dirname(requested)), path.basename(requested));
-  const realProject = fs.realpathSync.native(projectDir);
   const outbound = path.join(deliveryDir, "outbound");
-  const realOutbound = path.join(realProject, "deliveries", folderName, "outbound");
-  const workdirs = path.resolve(input.config.defaultRoot);
-  const lexicalMember = relativeWithin(outbound, requested);
-  const canonicalMember = relativeWithin(realOutbound, destAbs);
-  const inOutbound = lexicalMember !== undefined && canonicalMember !== undefined && canonicalMember !== "" &&
-    path.relative(path.join(realOutbound, lexicalMember), destAbs) === "";
-  if (!inOutbound && (
-    pathContains(projectDir, requested) || pathContains(realProject, destAbs) ||
-    pathContains(workdirs, requested) || pathContains(resolveExistingAncestors(workdirs), destAbs) ||
-    hasManagedAncestor(path.dirname(destAbs))
-  )) {
-    throw new WpkgError(
-      EXIT_PRECONDITION, "PACK_DESTINATION_PROTECTED",
-      `Cannot write into Project or Store evidence at "${requested}". Use this Delivery's outbound/ or export outside the managed workdirs.`,
-      { dest: requested },
-    );
+  let requestedDest: string | undefined;
+  if (input.dest !== undefined) {
+    assertNoRetiredRegistryAssetsRef(input.dest);
+    requestedDest = path.resolve(input.cwd, assertNonEmptyTrimmed(input.dest, "dest"));
   }
-  if (fs.lstatSync(destAbs, { throwIfNoEntry: false }) !== undefined) {
-    throw new WpkgError(
-      EXIT_PRECONDITION, "PACK_DESTINATION_EXISTS",
-      `Archive destination already exists: "${requested}". Choose a new --dest.`, { dest: requested },
-    );
-  }
-  const prior = findRecordedBundle(deliveryDir, existing, destAbs);
-  if (prior !== undefined) {
-    throw new WpkgError(
-      EXIT_PRECONDITION, "PACK_DESTINATION_RECORDED",
-      `Archive destination "${requested}" is retained in the send ledger. Choose a new --dest.`,
-      { dest: requested, dispatchId: prior.id },
-    );
-  }
-  const trees = [packSource(deliveryDir, deliveryYamlPath, "deliverable", existing.build, input.cwd)];
-  if (includeVerify) {
-    if (existing.verifications.length === 0) {
-      throw new WpkgError(EXIT_PRECONDITION, "PACK_VERIFICATION_MISSING", "No Verify evidence is attached to this Delivery.");
-    }
-    for (const verification of existing.verifications) {
-      const name = normalizeSingleFolderName(verification.name, "INVALID_VERIFICATION_NAME", "verification name");
-      trees.push(packSource(deliveryDir, deliveryYamlPath, `verification/${name}`, verification, input.cwd));
-    }
-  }
-  const { fileCount, sha256: bundleSha256 } = publishOutboundArchive(destAbs, format, trees);
-  const archiveMember = relativeWithin(path.dirname(realOutbound), destAbs);
-  const bundleFile = archiveMember?.split(path.sep).join("/") ?? destAbs;
+  assertNotFrozenLegacy([requestedDest ?? outbound], input.cwd);
 
-  return PackDeliveryResultSchema.parse({
-    projectDir,
-    folderName,
-    deliveryDir,
-    format,
-    bundleFile,
-    bundleAbsPath: destAbs,
-    bundleSha256,
-    includedVerify: includeVerify,
-    fileCount,
+  // Keep cancellation and archive publication mutually exclusive.
+  return withDeliveryLock(deliveryYamlPath, input.cwd, (existing) => {
+    assertDeliverySendable(existing, folderName);
+
+    const pkg8 = stripSha256Prefix(existing.build.pkg_id).slice(0, 8);
+    const verifySuffix = includeVerify ? "+verify" : "";
+    const requested = requestedDest ?? path.join(outbound, `${folderName}-${pkg8}${verifySuffix}.${format}`);
+    if (process.platform === "win32" &&
+        requested.slice(path.parse(requested).root.length).split(path.sep)
+          .some((part) => WINDOWS_INVALID_FILENAME_CHARS.test(part) || /[. ]$/.test(part))) {
+      throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_PACK_DESTINATION", `Invalid Windows archive path "${requested}".`, { dest: requested });
+    }
+    assertNotFrozenLegacy([requested], input.cwd);
+    const destAbs = path.join(resolveExistingAncestors(path.dirname(requested)), path.basename(requested));
+    const realProject = fs.realpathSync.native(projectDir);
+    const realOutbound = path.join(realProject, "deliveries", folderName, "outbound");
+    const workdirs = path.resolve(input.config.defaultRoot);
+    const lexicalMember = relativeWithin(outbound, requested);
+    const canonicalMember = relativeWithin(realOutbound, destAbs);
+    const inOutbound = lexicalMember !== undefined && canonicalMember !== undefined && canonicalMember !== "" &&
+      path.relative(path.join(realOutbound, lexicalMember), destAbs) === "";
+    if (!inOutbound && (
+      pathContains(projectDir, requested) || pathContains(realProject, destAbs) ||
+      pathContains(workdirs, requested) || pathContains(resolveExistingAncestors(workdirs), destAbs) ||
+      hasManagedAncestor(path.dirname(destAbs))
+    )) {
+      throw new WpkgError(
+        EXIT_PRECONDITION, "PACK_DESTINATION_PROTECTED",
+        `Cannot write into Project or Store evidence at "${requested}". Use this Delivery's outbound/ or export outside the managed workdirs.`,
+        { dest: requested },
+      );
+    }
+    if (fs.lstatSync(destAbs, { throwIfNoEntry: false }) !== undefined) {
+      throw new WpkgError(
+        EXIT_PRECONDITION, "PACK_DESTINATION_EXISTS",
+        `Archive destination already exists: "${requested}". Choose a new --dest.`, { dest: requested },
+      );
+    }
+    const prior = findRecordedBundle(deliveryDir, existing, destAbs);
+    if (prior !== undefined) {
+      throw new WpkgError(
+        EXIT_PRECONDITION, "PACK_DESTINATION_RECORDED",
+        `Archive destination "${requested}" is retained in the send ledger. Choose a new --dest.`,
+        { dest: requested, dispatchId: prior.id },
+      );
+    }
+    const trees = [packSource(deliveryDir, deliveryYamlPath, "deliverable", existing.build, input.cwd)];
+    if (includeVerify) {
+      if (existing.verifications.length === 0) {
+        throw new WpkgError(EXIT_PRECONDITION, "PACK_VERIFICATION_MISSING", "No Verify evidence is attached to this Delivery.");
+      }
+      for (const verification of existing.verifications) {
+        const name = normalizeSingleFolderName(verification.name, "INVALID_VERIFICATION_NAME", "verification name");
+        trees.push(packSource(deliveryDir, deliveryYamlPath, `verification/${name}`, verification, input.cwd));
+      }
+    }
+    const { fileCount, sha256: bundleSha256 } = publishOutboundArchive(destAbs, format, trees);
+    const archiveMember = relativeWithin(path.dirname(realOutbound), destAbs);
+    const bundleFile = archiveMember?.split(path.sep).join("/") ?? destAbs;
+
+    return PackDeliveryResultSchema.parse({
+      projectDir,
+      folderName,
+      deliveryDir,
+      format,
+      bundleFile,
+      bundleAbsPath: destAbs,
+      bundleSha256,
+      includedVerify: includeVerify,
+      fileCount,
+    });
   });
 }
 

@@ -51,6 +51,13 @@ export const DeliveryDispatchSchema = z
   .strict();
 export type DeliveryDispatch = z.infer<typeof DeliveryDispatchSchema>;
 
+export const DeliveryDoNotSendSchema = z
+  .object({
+    marked_at: z.string().datetime({ offset: true }),
+    reason: z.string().min(1),
+  })
+  .strict();
+
 export const DeliveryYamlSchema = z
   .object({
     schema: z.literal("workdir-delivery/v5"),
@@ -59,6 +66,7 @@ export const DeliveryYamlSchema = z
     build: DeliveryBuildSchema,
     verifications: z.array(DeliveryVerificationSchema),
     dispatches: z.array(DeliveryDispatchSchema),
+    do_not_send: DeliveryDoNotSendSchema.optional(),
   })
   .strict();
 export type DeliveryYaml = z.infer<typeof DeliveryYamlSchema>;
@@ -125,6 +133,16 @@ export const DispatchResultSchema = z
   })
   .strict();
 export type DispatchResult = z.infer<typeof DispatchResultSchema>;
+
+export const CancelDeliveryResultSchema = z
+  .object({
+    projectDir: z.string().min(1),
+    folderName: z.string().min(1),
+    deliveryDir: z.string().min(1),
+    delivery: DeliveryYamlSchema.extend({ do_not_send: DeliveryDoNotSendSchema }),
+  })
+  .strict();
+export type CancelDeliveryResult = z.infer<typeof CancelDeliveryResultSchema>;
 
 export const PackFormatSchema = z.enum(["zip", "7z"]);
 export type PackFormat = z.infer<typeof PackFormatSchema>;

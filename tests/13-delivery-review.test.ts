@@ -7,6 +7,7 @@ import YAML from "yaml";
 import { CliEnvelopeSchema, type CliEnvelope, type WpkgExitCode } from "../src/schemas/cli.ts";
 import {
   AttachVerifyResultSchema,
+  CancelDeliveryResultSchema,
   DeliverResultSchema,
   DeliveryYamlSchema,
   DispatchResultSchema,
@@ -106,6 +107,90 @@ async function withFixture(perform: (fixture: Fixture, root: string) => void | P
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("Delivery cancel marks an unsent ledger without changing its existing facts", async () => {
+  await withFixture(({ delivery, project, ledger }) => {
+    const before = DeliveryYamlSchema.parse(YAML.parse(ledger()));
+    expect(before.do_not_send).toBeUndefined();
+    const reason = "旧试打包，不发送";
+    const result = CancelDeliveryResultSchema.parse(project([
+      "deliver", "cancel", delivery.folderName, "--reason", reason,
+    ]).data);
+    const after = DeliveryYamlSchema.parse(YAML.parse(ledger()));
+
+    expect(after).toEqual({
+      ...before,
+      do_not_send: { marked_at: expect.stringMatching(/Z$/), reason },
+    });
+    expect(result).toEqual({
+      projectDir: delivery.projectDir, folderName: delivery.folderName, deliveryDir: delivery.deliveryDir,
+      delivery: after,
+    });
+  });
+});
+
+test("Delivery cancel refuses an already-dispatched Delivery without changing its ledger", async () => {
+  await withFixture(({ delivery, dispatch, project, ledger }) => {
+    project(dispatch("Review"));
+    const dispatched = ledger();
+
+    const result = project(["deliver", "cancel", delivery.folderName, "--reason", "Too late"], 3);
+    expect(result.error).toMatchObject({
+      code: "DELIVERY_ALREADY_DISPATCHED",
+      message: expect.stringContaining("Cannot mark an already-dispatched Delivery as do-not-send"),
+    });
+    expect(ledger()).toBe(dispatched);
+  });
+});
+
+test("Delivery cancel is permanent and blocks Dispatch and Pack without archive side effects", async () => {
+  await withFixture(({ delivery, dispatch, pack, project, ledger }, root) => {
+    const cancel = ["deliver", "cancel", `delivery:${delivery.folderName}`, "--reason"];
+    project([...cancel, "Abandoned review"]);
+    const cancelled = ledger();
+    const external = path.join(root, "external", "bundle.zip");
+
+    expect(project([...cancel, "A different reason"], 3).error?.code).toBe("DELIVERY_DO_NOT_SEND");
+    expect(project(dispatch("Review"), 3).error?.code).toBe("DELIVERY_DO_NOT_SEND");
+    expect(project(dispatch("Review", "--bundle", "missing.zip"), 3).error?.code).toBe("DELIVERY_DO_NOT_SEND");
+    expect(project(pack(), 3).error?.code).toBe("DELIVERY_DO_NOT_SEND");
+    expect(project(pack("--dest", external), 3).error?.code).toBe("DELIVERY_DO_NOT_SEND");
+    expect(fs.existsSync(path.join(delivery.deliveryDir, "outbound"))).toBe(false);
+    expect(fs.existsSync(path.dirname(external))).toBe(false);
+    expect(ledger()).toBe(cancelled);
+  });
+});
+
+test("Delivery cancel, Dispatch, and Pack use the same Delivery lock", async () => {
+  await withFixture(({ delivery, dispatch, pack, project, ledger }) => {
+    const before = ledger();
+    fs.mkdirSync(path.join(delivery.deliveryDir, ".delivery.lock"));
+    const cancel = ["deliver", "cancel", delivery.folderName, "--reason", "Abandoned review"];
+
+    for (const args of [cancel, dispatch("Review"), pack()]) {
+      expect(project(args, 3).error?.code).toBe("REAL_PATH_CONFLICT");
+    }
+    expect(ledger()).toBe(before);
+    expect(fs.existsSync(path.join(delivery.deliveryDir, "outbound"))).toBe(false);
+  });
+});
+
+test("Delivery cancel refuses a blank reason or a malformed cancellation record", async () => {
+  await withFixture(({ delivery, project, ledger }) => {
+    const cancel = ["deliver", "cancel", delivery.folderName, "--reason"];
+    const before = ledger();
+    expect(project([...cancel, "   "], 2).error?.code).toBe("INVALID_USAGE");
+    expect(ledger()).toBe(before);
+
+    const malformed = YAML.stringify({
+      ...DeliveryYamlSchema.parse(YAML.parse(before)),
+      do_not_send: { marked_at: "2026-12-06T14:00:00Z", reason: "Abandoned review", unexpected: true },
+    });
+    fs.writeFileSync(delivery.deliveryYamlPath, malformed);
+    expect(project([...cancel, "Valid reason"], 4).error?.code).toBe("INVALID_DELIVERY_YAML");
+    expect(ledger()).toBe(malformed);
+  });
+});
 
 test("Failed Verify ledger publication rolls back only the new Link and permits a retry", async () => {
   await withFixture(({ delivery, sealVerify, project, ledger }, root) => {
