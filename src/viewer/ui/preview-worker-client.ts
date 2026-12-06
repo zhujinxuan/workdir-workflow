@@ -35,7 +35,8 @@ export function readWorkerPreview(request: KmlRequest, signal: AbortSignal): Pro
 export function readWorkerPreview(request: PreviewWorkerRequest, signal: AbortSignal): Promise<DelimitedSlice | KmlSlice> {
   signal.throwIfAborted();
   const { promise, resolve, reject } = Promise.withResolvers<DelimitedSlice | KmlSlice>();
-  const worker = new Worker("/assets/preview-worker.js");
+  // The same-origin asset is built as ESM; use the module loader under worker-src 'self'.
+  const worker = new Worker("/assets/preview-worker.js", { type: "module" });
   function dispose() {
     signal.removeEventListener("abort", abort);
     worker.terminate();

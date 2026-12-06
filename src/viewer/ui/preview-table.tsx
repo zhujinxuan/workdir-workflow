@@ -3,18 +3,33 @@ import type {
 } from "../../schemas/viewer.ts";
 import type { DelimitedSlice } from "./preview-worker-client.ts";
 
+function delimitedHeaders(rows: readonly string[][], width: number): readonly string[] | undefined {
+  const first = rows[0];
+  // Delimited text does not declare headers. Keep ambiguous rows in the body.
+  if (first === undefined || rows.length < 2 || rows.some((row) => row.length !== width)) return undefined;
+  const labels = new Set<string>();
+  for (const cell of first) {
+    const label = cell.trim();
+    if (label === "" || !Number.isNaN(Number(label)) || labels.has(label)) return undefined;
+    labels.add(label);
+  }
+  return first;
+}
+
 export function DelimitedPreview({ slice }: { slice: DelimitedSlice }) {
   const { rows, clippedColumns, clippedRows } = slice;
   if (rows.length === 0) return <p class="wp-preview-note">{clippedRows ? "No complete records in the preview slice." : "No records."}</p>;
   const width = rows.reduce((count, row) => Math.max(count, row.length), 0);
   const columns = Array.from({ length: width }, (_, index) => index);
+  const headers = delimitedHeaders(rows, width);
+  const records = headers === undefined ? rows : rows.slice(1);
   return <>
-    <p class="wp-preview-note">{clippedRows ? `Showing the first ${rows.length} records.` : `${rows.length} records.`}
+    <p class="wp-preview-note">{clippedRows ? `Showing the first ${records.length} records.` : `${records.length} records.`}
       {clippedColumns && ` Showing at most ${width} columns.`}</p>
     <div class="wp-preview-table-scroll" tabIndex={0} role="region" aria-label="Delimited preview rows">
       <table class="wp-preview-table">
-        <thead><tr><th scope="col">Row</th>{columns.map((i) => <th key={i} scope="col">Column {i + 1}</th>)}</tr></thead>
-        <tbody>{rows.map((row, index) => <tr key={index}>
+        <thead><tr><th scope="col">Row</th>{columns.map((i) => <th key={i} scope="col">{headers?.[i] ?? `Column ${i + 1}`}</th>)}</tr></thead>
+        <tbody>{records.map((row, index) => <tr key={index}>
           <th scope="row">{index + 1}</th>{columns.map((i) => <td key={i}>{row[i] ?? ""}</td>)}
         </tr>)}</tbody>
       </table>

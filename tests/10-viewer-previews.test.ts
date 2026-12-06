@@ -3,12 +3,14 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { getBlobPath, getMirrorBlobPath } from "../src/core/blobs.ts";
 import { PackageManifestSchema } from "../src/schemas/package.ts";
 import {
   ViewerErrorSchema, ViewerGeoPackageSchema, ViewerParquetSchema, ViewerTiandituStatusSchema,
 } from "../src/schemas/viewer.ts";
 import { startViewer, type ViewerOptions } from "../src/viewer/server.ts";
+import type { readWorkerPreview } from "../src/viewer/ui/preview-worker-client.ts";
 
 function write(root: string, relative: string, data: string | Uint8Array): string {
   const absolute = path.join(root, relative);
@@ -93,6 +95,61 @@ test("serves exact CSV and TSV byte ranges and a consistent BOM-free text repres
     expect(head.headers.get("Content-Length")).toBe("11");
     expect(await head.text()).toBe("");
     expect([...await (await fetch(raw(base, "spec.yaml"))).bytes()].slice(0, 3)).toEqual([102, 105, 114]);
+  });
+});
+
+test("the browser preview client starts the served module worker for CSV and KML", async () => {
+  await withProject(async ({ project, start }) => {
+    const csv = "hour,scaled\n1,81\n2,74\n";
+    const kml = '<kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><Point>'
+      + '<coordinates>12,34</coordinates></Point></Placemark></kml>';
+    write(project, "result.csv", csv);
+    write(project, "site.kml", kml);
+    const base = start();
+    const asset = new URL("/assets/preview-worker.js", base);
+    const response = await fetch(asset);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toStartWith("text/javascript");
+
+    const client = await Bun.build({
+      entrypoints: [path.resolve(import.meta.dir, "../src/viewer/ui/preview-worker-client.ts")],
+      target: "browser",
+      format: "cjs",
+    });
+    const entry = client.outputs[0];
+    if (!client.success || entry === undefined) throw new Error("Could not bundle the preview client");
+    const workerSource = URL.createObjectURL(await response.blob());
+    try {
+      const module: { exports: { readWorkerPreview?: typeof readWorkerPreview } } = { exports: {} };
+      // Isolate the browser constructor contract; Bun needs a Blob URL for the actual downloaded worker.
+      runInNewContext(await entry.text(), {
+        module,
+        Worker: function Worker(url: string, options?: WorkerOptions) {
+          expect(new URL(url, base).href).toBe(asset.href);
+          expect(options?.type).toBe("module");
+          return new globalThis.Worker(workerSource, options);
+        },
+      });
+      const readPreview = module.exports.readWorkerPreview;
+      if (readPreview === undefined) throw new Error("Missing browser preview client");
+      expect(await readPreview({
+        kind: "delimited", url: raw(base, "result.csv").href, size: Buffer.byteLength(csv), delimiter: ",",
+      }, AbortSignal.timeout(3000))).toEqual({
+        rows: [["hour", "scaled"], ["1", "81"], ["2", "74"]],
+        clippedColumns: false, clippedRows: false,
+      });
+      expect(await readPreview({
+        kind: "kml", url: raw(base, "site.kml").href, size: Buffer.byteLength(kml),
+      }, AbortSignal.timeout(3000))).toEqual({
+        featureCollection: {
+          type: "FeatureCollection",
+          features: [{ type: "Feature", geometry: { type: "Point", coordinates: [12, 34] }, properties: null }],
+        },
+        truncated: false,
+      });
+    } finally {
+      URL.revokeObjectURL(workerSource);
+    }
   });
 });
 
