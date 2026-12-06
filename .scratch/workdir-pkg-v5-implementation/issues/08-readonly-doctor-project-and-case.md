@@ -5,7 +5,7 @@
 
 **Blocked by:** 03 — `Source Blob Cache` mirrors and `wpkg blob` CLI; 05 — `Run Witness`, `Purity Assumption`, and `Self-Check`; 06 — Cross-Case `Closure Copy`, seeding, auto-pull, `diff`, & `trace`; 07 — Project `Delivery Zone`, `Project Registry`, `retitle`, & `repair-links`
 
-**Status:** ready-for-agent
+**Status:** in-progress
 **Spec:** [spec.md](../../workdir-pkg-v5/spec.md)
 **Glossary:** [glossary.md](../../workdir-pkg-v5/glossary.md)
 
