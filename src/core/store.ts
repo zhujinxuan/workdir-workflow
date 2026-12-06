@@ -5,7 +5,7 @@ import YAML from "yaml";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import {
-  expandHomePath,
+  getBlobPath,
   materializeBlobHardlink,
   rehydratePackageIfNeeded,
   resolveWorkdirsRoot,
@@ -22,12 +22,16 @@ import {
   hashFileBytes,
   shouldIgnoreScriptEntry,
 } from "./hash.ts";
+import { walkPackageLineage } from "./lineage.ts";
 import { jcsStringify } from "./jcs.ts";
 import {
   assertValidSlug,
   findAllProjectPkgMatches,
+  isMissingProjectPackageRef,
+  isProjectPackageRef,
   isCaseDirectory,
   listProjectCases,
+  locatePackageCase,
   readStoreManifest,
   resolvePkgRefAcrossRoot,
   type CrossCasePackageMatch,
@@ -102,6 +106,19 @@ function comparePosix(a: string, b: string): number {
   return 0;
 }
 
+function assertNotStoreInput(fromPath: string, realPath: string): void {
+  for (let dir = realPath; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    if (path.basename(dir).toLowerCase() === "store" && isCaseDirectory(path.dirname(dir))) {
+      throw new WpkgError(
+        EXIT_USAGE_OR_FREEZE,
+        "INGEST_STORE_PACKAGE",
+        `Cannot ingest Store content at ${fromPath} as a Source. Use \`wpkg case copy <pkg_ref>\` to preserve identity and lineage.`,
+        { fromPath },
+      );
+    }
+  }
+}
+
 function collectSourceFiles(fromAbs: string): SourceFileItem[] {
   let stat: fs.Stats;
   try {
@@ -115,6 +132,7 @@ function collectSourceFiles(fromAbs: string): SourceFileItem[] {
       { fromPath: fromAbs },
     );
   }
+  assertNotStoreInput(fromAbs, fs.realpathSync(fromAbs));
 
   if (stat.isFile()) {
     return [{ srcPath: fromAbs, relPath: path.basename(fromAbs) }];
@@ -137,11 +155,13 @@ function collectSourceFiles(fromAbs: string): SourceFileItem[] {
       let isDir = dirent.isDirectory();
       let isFile = dirent.isFile();
       if (dirent.isSymbolicLink()) {
+        assertNotStoreInput(fullPath, fs.realpathSync(fullPath));
         const targetStat = fs.statSync(fullPath);
         isDir = targetStat.isDirectory();
         isFile = targetStat.isFile();
       }
       if (isDir) {
+        if (dirent.name.toLowerCase() === "store") assertNotStoreInput(fullPath, fullPath);
         walk(fullPath);
       } else if (isFile) {
         const relPosix = path.relative(fromAbs, fullPath).split(path.sep).join("/");
@@ -395,10 +415,24 @@ export function copyDirectoryTree(
   }
 }
 
-export function verifySealedPackageIntegrity(pkgDir: string): PackageManifest {
-  const manifest = readStoreManifest(pkgDir);
+export function copyPackageRecipeFiles(srcDir: string, destDir: string): void {
+  fs.copyFileSync(path.join(srcDir, "spec.yaml"), path.join(destDir, "spec.yaml"));
+  for (const dir of ["config", "scripts"]) {
+    const src = path.join(srcDir, dir);
+    if (fs.existsSync(src)) copyDirectoryTree(src, path.join(destDir, dir));
+  }
+  const check = path.join(srcDir, "check.py");
+  if (fs.existsSync(check)) fs.copyFileSync(check, path.join(destDir, "check.py"));
+}
+
+function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest): void {
   const recomputed = computePackageHashesAndId(manifest.identity);
-  if (recomputed.pkg_id !== manifest.pkg_id) {
+  if (
+    recomputed.pkg_id !== manifest.pkg_id ||
+    recomputed.hashes.inputs !== manifest.hashes.inputs ||
+    recomputed.hashes.spec !== manifest.hashes.spec ||
+    recomputed.hashes.impl !== manifest.hashes.impl
+  ) {
     throw new WpkgError(
       EXIT_IO_OR_CORRUPT,
       "CORRUPT_MANIFEST",
@@ -454,7 +488,16 @@ export function verifySealedPackageIntegrity(pkgDir: string): PackageManifest {
     }
   }
 
-  if (manifest.identity.role !== "source") {
+  if (manifest.identity.role === "source") {
+    if (manifest.identity.source_tree === undefined || !treesEqual(manifest.outputs, manifest.identity.source_tree)) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_MANIFEST",
+        `Source ${manifest.pkg_id} at ${pkgDir} has outputs diverging from its identity tree.`,
+        { pkgId: manifest.pkg_id, pkgDir },
+      );
+    }
+  } else {
     const outDir = path.join(pkgDir, "out");
     if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
       throw new WpkgError(
@@ -489,8 +532,6 @@ export function verifySealedPackageIntegrity(pkgDir: string): PackageManifest {
       }
     }
   }
-
-  return manifest;
 }
 
 export interface CopyPackageClosureInput {
@@ -503,29 +544,51 @@ export interface CopyPackageClosureInput {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
-function resolveClosureTarget(
-  input: CopyPackageClosureInput,
-  targetWorkdirsRoot: string,
+export function resolveReusablePackageRef(
+  pkgRef: string,
+  config: WpkgConfig,
+  cwd: string,
+  caseDir?: string,
+  project?: string,
 ): CrossCasePackageMatch {
-  if (input.fromCaseOption !== undefined) {
-    const fromCaseDir = resolveCaseDir(input.fromCaseOption, input.cwd);
-    const resolved = resolvePkgRef(fromCaseDir, input.pkgRef);
-    return { ...resolved, caseDir: fromCaseDir };
+  if (caseDir !== undefined && project === undefined) {
+    try {
+      return locatePackageCase(resolvePkgRef(caseDir, pkgRef));
+    } catch (err) {
+      if (!isMissingProjectPackageRef(err)) throw err;
+    }
   }
+  return resolveAcrossReuseRoots(pkgRef, config, cwd, caseDir, project);
+}
 
-  const defaultRoot = resolveWorkdirsRoot(input.config, input.cwd);
+function resolveAcrossReuseRoots(
+  pkgRef: string,
+  config: WpkgConfig,
+  cwd: string,
+  caseDir?: string,
+  project?: string,
+): CrossCasePackageMatch {
+  const defaultRoot = resolveWorkdirsRoot(config, cwd);
+  const caseRoot = caseDir === undefined ? undefined : path.resolve(caseDir, "..", "..");
   try {
-    return resolvePkgRefAcrossRoot(defaultRoot, input.pkgRef, input.project);
+    return resolvePkgRefAcrossRoot(defaultRoot, pkgRef, project);
   } catch (err) {
-    if (
-      err instanceof WpkgError &&
-      err.code === "PKG_NOT_FOUND" &&
-      targetWorkdirsRoot !== defaultRoot
-    ) {
-      return resolvePkgRefAcrossRoot(targetWorkdirsRoot, input.pkgRef, input.project);
+    if (isMissingProjectPackageRef(err) && caseRoot !== undefined && caseRoot !== defaultRoot) {
+      return resolvePkgRefAcrossRoot(caseRoot, pkgRef, project);
     }
     throw err;
   }
+}
+
+function resolveClosureTarget(input: CopyPackageClosureInput, targetCaseDir: string): CrossCasePackageMatch {
+  if (input.fromCaseOption !== undefined) {
+    const fromCaseDir = resolveCaseDir(input.fromCaseOption, input.cwd);
+    return locatePackageCase(resolvePkgRef(fromCaseDir, input.pkgRef));
+  }
+  if (input.project === undefined && isProjectPackageRef(input.pkgRef)) {
+    return resolveReusablePackageRef(input.pkgRef, input.config, input.cwd, targetCaseDir);
+  }
+  return resolveAcrossReuseRoots(input.pkgRef, input.config, input.cwd, targetCaseDir, input.project);
 }
 
 export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResult {
@@ -534,70 +597,24 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
   const targetStoreDir = path.join(targetCaseDir, "store");
   const targetWorkdirsRoot = path.resolve(targetCaseDir, "..", "..");
 
-  const targetMatch = resolveClosureTarget(input, targetWorkdirsRoot);
-
-  const visiting = new Set<Sha256Prefixed>();
-  const visited = new Set<Sha256Prefixed>();
-  const topoOrder: CrossCasePackageMatch[] = [];
-
-  function visit(node: CrossCasePackageMatch): void {
-    if (visited.has(node.pkgId)) {
-      return;
+  const targetMatch = resolveClosureTarget(input, targetCaseDir);
+  const topoOrder = walkPackageLineage([targetMatch], (caseDir, pkgId) => {
+    try {
+      return locatePackageCase(resolvePkgRef(caseDir, pkgId));
+    } catch (err) {
+      if (!(err instanceof WpkgError && err.code === "PKG_NOT_FOUND")) throw err;
+      return resolvePkgRefAcrossRoot(path.resolve(caseDir, "..", ".."), pkgId);
     }
-    if (visiting.has(node.pkgId)) {
-      throw new WpkgError(
-        EXIT_IO_OR_CORRUPT,
-        "LINEAGE_CYCLE",
-        `Cycle detected in package inputs lineage at ${node.pkgId} (${node.dirName}).`,
-        { pkgId: node.pkgId, dirName: node.dirName },
-      );
-    }
-    visiting.add(node.pkgId);
-
-    const inputEntries = Object.entries(node.manifest.identity.inputs).sort(([a], [b]) =>
-      comparePosix(a, b),
-    );
-    for (const [slotName, slot] of inputEntries) {
-      let upstream: CrossCasePackageMatch;
-      try {
-        const local = resolvePkgRef(node.caseDir, slot.pkg);
-        upstream = { ...local, caseDir: node.caseDir };
-      } catch (err) {
-        if (err instanceof WpkgError && err.code === "PKG_NOT_FOUND") {
-          const nodeRoot = path.resolve(node.caseDir, "..", "..");
-          upstream = resolvePkgRefAcrossRoot(nodeRoot, slot.pkg);
-        } else {
-          throw err;
-        }
-      }
-
-      if (upstream.manifest.identity.role === "verify") {
-        throw new WpkgError(
-          EXIT_USAGE_OR_FREEZE,
-          "VERIFY_TERMINAL_LEAF_VIOLATION",
-          `Refused: Verify packages are strict terminal leaves. Package ${node.pkgId} slot "${slotName}" references Verify package ${upstream.pkgId}.`,
-          { pkgId: node.pkgId, slotName, upstreamPkgId: upstream.pkgId },
-        );
-      }
-
-      visit(upstream);
-    }
-
-    visiting.delete(node.pkgId);
-    visited.add(node.pkgId);
-    topoOrder.push(node);
-  }
-
-  visit(targetMatch);
+  });
 
   const packages: CaseCopyPackage[] = [];
   let copiedCount = 0;
   let reusedCount = 0;
 
-  for (const node of topoOrder) {
+  for (const { pkg: node } of topoOrder.values()) {
     const alloc = allocateShortStoreDirName(targetStoreDir, node.manifest.meta.slug, node.pkgId);
     if (alloc.existingMatchPath !== undefined) {
-      verifySealedPackageIntegrity(alloc.existingMatchPath);
+      verifySealedPackageIntegrity(alloc.existingMatchPath, readStoreManifest(alloc.existingMatchPath));
       if (node.manifest.identity.role === "source") {
         rehydratePackageIfNeeded(targetWorkdirsRoot, alloc.existingMatchPath, input.config, env);
       }
@@ -613,60 +630,42 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
       continue;
     }
 
-    verifySealedPackageIntegrity(node.pkgDir);
+    verifySealedPackageIntegrity(node.pkgDir, node.manifest);
     const nodeWorkdirsRoot = path.resolve(node.caseDir, "..", "..");
     if (node.manifest.identity.role === "source") {
       rehydratePackageIfNeeded(nodeWorkdirsRoot, node.pkgDir, input.config, env);
     }
 
-    const stagingDir = path.join(targetStoreDir, `.staging-${node.manifest.meta.slug}-${process.pid}`);
-    removeTreeForce(stagingDir);
     const finalStoreDir = path.join(targetStoreDir, alloc.dirName);
 
+    const stagingDir = fs.mkdtempSync(path.join(targetStoreDir, `.staging-${node.manifest.meta.slug}-${process.pid}-`));
     try {
+      copyPackageRecipeFiles(node.pkgDir, stagingDir);
+      fs.copyFileSync(path.join(node.pkgDir, "manifest.json"), path.join(stagingDir, "manifest.json"));
+      const readmeSrc = path.join(node.pkgDir, "README.md");
+      if (fs.existsSync(readmeSrc)) fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
+      const sourceOutDir = path.join(node.pkgDir, "out");
+      const stagingOutDir = path.join(stagingDir, "out");
       if (node.manifest.identity.role === "source") {
-        const stagingOutDir = path.join(stagingDir, "out");
-        fs.mkdirSync(stagingOutDir, { recursive: true });
+        fs.mkdirSync(stagingOutDir);
         for (const outEntry of node.manifest.outputs) {
-          const srcOutFile = path.join(node.pkgDir, "out", outEntry.path);
-          const blob = storeBlobFromFile(targetWorkdirsRoot, srcOutFile);
-          materializeBlobHardlink(blob.blobPath, path.join(stagingOutDir, outEntry.path));
-        }
-        fs.copyFileSync(path.join(node.pkgDir, "spec.yaml"), path.join(stagingDir, "spec.yaml"));
-        fs.copyFileSync(
-          path.join(node.pkgDir, "manifest.json"),
-          path.join(stagingDir, "manifest.json"),
-        );
-        const readmeSrc = path.join(node.pkgDir, "README.md");
-        if (fs.existsSync(readmeSrc)) {
-          fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
+          const sourceFile = path.join(sourceOutDir, outEntry.path);
+          const blobPath = getBlobPath(targetWorkdirsRoot, outEntry.sha256);
+          const targetStat = fs.statSync(blobPath, { throwIfNoEntry: false, bigint: true });
+          const sourceStat = targetStat === undefined ? undefined : fs.statSync(sourceFile, { bigint: true });
+          if (sourceStat === undefined || sourceStat.ino === 0n ||
+              sourceStat.dev !== targetStat?.dev || sourceStat.ino !== targetStat.ino) {
+            const stored = storeBlobFromFile(targetWorkdirsRoot, sourceFile);
+            if (stored.sha256 !== outEntry.sha256 || stored.size !== outEntry.size) {
+              throw new WpkgError(
+                EXIT_IO_OR_CORRUPT, "CORRUPT_STORE_OUTPUT", `Source file changed during copy: ${sourceFile}.`,
+              );
+            }
+          }
+          materializeBlobHardlink(blobPath, path.join(stagingOutDir, outEntry.path));
         }
       } else {
-        fs.mkdirSync(stagingDir, { recursive: true });
-        fs.copyFileSync(path.join(node.pkgDir, "spec.yaml"), path.join(stagingDir, "spec.yaml"));
-        fs.copyFileSync(
-          path.join(node.pkgDir, "manifest.json"),
-          path.join(stagingDir, "manifest.json"),
-        );
-        const configSrc = path.join(node.pkgDir, "config");
-        if (fs.existsSync(configSrc)) {
-          copyDirectoryTree(configSrc, path.join(stagingDir, "config"));
-        }
-        const scriptsSrc = path.join(node.pkgDir, "scripts");
-        if (node.manifest.identity.impl.mode === "scripted" && fs.existsSync(scriptsSrc)) {
-          copyDirectoryTree(scriptsSrc, path.join(stagingDir, "scripts"), {
-            ignoreScriptsJunk: true,
-          });
-        }
-        copyDirectoryTree(path.join(node.pkgDir, "out"), path.join(stagingDir, "out"));
-        const readmeSrc = path.join(node.pkgDir, "README.md");
-        if (fs.existsSync(readmeSrc)) {
-          fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
-        }
-        const checkSrc = path.join(node.pkgDir, "check.py");
-        if (fs.existsSync(checkSrc)) {
-          fs.copyFileSync(checkSrc, path.join(stagingDir, "check.py"));
-        }
+        copyDirectoryTree(sourceOutDir, stagingOutDir);
       }
 
       fs.renameSync(stagingDir, finalStoreDir);

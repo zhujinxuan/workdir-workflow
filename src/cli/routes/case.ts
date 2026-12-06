@@ -110,7 +110,7 @@ export function buildCaseRoutes(deps: CaseRouteDeps): RouteMap<WpkgContext> {
         kind: "tuple",
         parameters: [
           {
-            brief: "Package reference (full or unique-prefix pkg_id or Store dirName)",
+            brief: "Package reference (pkg_id, unique prefix, Store dirName, delivery:<folder>, or current:<slot>)",
             parse: (val: string) => val,
           },
         ],

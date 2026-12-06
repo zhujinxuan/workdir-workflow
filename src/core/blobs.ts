@@ -14,19 +14,18 @@ import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 import { hashFileBytes, stripSha256Prefix } from "./hash.ts";
 import {
-  BLOBS_DIR_NAME,
   findCaseAncestor,
   findPkgMatchesAcrossRoot,
   isCaseDirectory,
   isDirectory,
-  listCasesInProject,
+  listProjectCases,
   listCasesInRoot,
   readStoreManifest,
   resolveCaseDir,
   resolvePkgRef,
 } from "./store-ref.ts";
 
-export { BLOBS_DIR_NAME, listCasesInProject, listCasesInRoot };
+export const BLOBS_DIR_NAME = ".wpkg-blobs";
 
 const Win32VolumeItemSchema = z
   .object({
@@ -834,7 +833,7 @@ function resolvePushTarget(
     return {
       scope: "project",
       workdirsRoot: path.dirname(resolved),
-      caseDirs: listCasesInProject(resolved),
+      caseDirs: listProjectCases(resolved),
     };
   }
 

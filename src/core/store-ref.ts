@@ -10,11 +10,10 @@ import {
   type PackageSlug,
   type Sha256Prefixed,
 } from "../schemas/package.ts";
+import { validateProjectName } from "./case.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
 import { stripSha256Prefix } from "./hash.ts";
-
-export const BLOBS_DIR_NAME = ".wpkg-blobs";
 
 export interface ResolvedPackageRef {
   readonly pkgId: Sha256Prefixed;
@@ -25,6 +24,10 @@ export interface ResolvedPackageRef {
 
 export interface CrossCasePackageMatch extends ResolvedPackageRef {
   readonly caseDir: string;
+}
+
+export function locatePackageCase(pkg: ResolvedPackageRef): CrossCasePackageMatch {
+  return { ...pkg, caseDir: path.resolve(pkg.pkgDir, "..", "..") };
 }
 
 export function assertValidSlug(slug: string): PackageSlug {
@@ -383,14 +386,21 @@ function selectPreferredPackageCopy(
   return first;
 }
 
-export function resolveProjectPkgRef(
-  projectDir: string,
-  pkgRef: string,
-  preferredCaseDir?: string,
-): ResolvedPackageRef {
-  const resolvedProject = path.resolve(projectDir);
-  assertNotFrozenLegacy([resolvedProject], resolvedProject);
+export function isProjectPackageRef(pkgRef: string): boolean {
+  return pkgRef.startsWith("delivery:") || pkgRef.startsWith("current:");
+}
 
+function resolveProjectRefId(projectDir: string, pkgRef: string): string {
+  if (pkgRef.startsWith("delivery:")) {
+    return readDeliveryPkgId(projectDir, pkgRef.slice("delivery:".length));
+  }
+  if (pkgRef.startsWith("current:")) {
+    return readSlotPkgId(projectDir, pkgRef.slice("current:".length));
+  }
+  return pkgRef;
+}
+
+function assertNotRetiredPackageRef(pkgRef: string): void {
   if (pkgRef.includes("registry/assets") || pkgRef.includes("registry\\assets")) {
     throw new WpkgError(
       EXIT_USAGE_OR_FREEZE,
@@ -399,13 +409,18 @@ export function resolveProjectPkgRef(
       { pkgRef },
     );
   }
+}
 
-  let effectiveRef = pkgRef;
-  if (pkgRef.startsWith("delivery:")) {
-    effectiveRef = readDeliveryPkgId(resolvedProject, pkgRef.slice("delivery:".length));
-  } else if (pkgRef.startsWith("current:")) {
-    effectiveRef = readSlotPkgId(resolvedProject, pkgRef.slice("current:".length));
-  }
+export function resolveProjectPkgRef(
+  projectDir: string,
+  pkgRef: string,
+  preferredCaseDir?: string,
+): ResolvedPackageRef {
+  const resolvedProject = path.resolve(projectDir);
+  assertNotFrozenLegacy([resolvedProject], resolvedProject);
+
+  assertNotRetiredPackageRef(pkgRef);
+  const effectiveRef = resolveProjectRefId(resolvedProject, pkgRef);
 
   const hexPrefix = parseHexPrefixOrDirName(effectiveRef);
   const caseDirs = listProjectCases(resolvedProject);
@@ -465,19 +480,12 @@ export function resolvePkgRef(
   const resolvedCaseDir = path.resolve(caseDir);
   assertNotFrozenLegacy([resolvedCaseDir], resolvedCaseDir);
 
-  if (pkgRef.includes("registry/assets") || pkgRef.includes("registry\\assets")) {
-    throw new WpkgError(
-      EXIT_USAGE_OR_FREEZE,
-      "RETIRED_REGISTRY_ASSETS",
-      `Refused: "registry/assets/" is retired in wpkg v5.`,
-      { pkgRef },
-    );
-  }
+  assertNotRetiredPackageRef(pkgRef);
 
   const inferredProjectDir =
     projectDir !== undefined ? path.resolve(projectDir) : path.dirname(resolvedCaseDir);
 
-  if (pkgRef.startsWith("delivery:") || pkgRef.startsWith("current:")) {
+  if (isProjectPackageRef(pkgRef)) {
     return resolveProjectPkgRef(inferredProjectDir, pkgRef, resolvedCaseDir);
   }
 
@@ -526,44 +534,24 @@ export function resolvePkgRef(
   return matched;
 }
 
-export function listCasesInProject(projectDir: string): string[] {
-  if (!isDirectory(projectDir) || isFrozenLegacyDir(projectDir)) {
-    return [];
-  }
-  const cases: string[] = [];
-  for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const candidate = path.join(projectDir, entry.name);
-    if (isFrozenLegacyDir(candidate)) {
-      continue;
-    }
-    if (isCaseDirectory(candidate)) {
-      cases.push(candidate);
-    }
-  }
-  cases.sort((a, b) => a.localeCompare(b));
-  return cases;
-}
-
-export function listCasesInRoot(workdirsRoot: string): string[] {
+function listProjectsInRoot(workdirsRoot: string): string[] {
   if (!isDirectory(workdirsRoot)) {
     return [];
   }
-  const cases: string[] = [];
-  for (const entry of fs.readdirSync(workdirsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === BLOBS_DIR_NAME || entry.name.startsWith(".")) {
-      continue;
-    }
-    const projectDir = path.join(workdirsRoot, entry.name);
-    if (isFrozenLegacyDir(projectDir)) {
-      continue;
-    }
-    cases.push(...listCasesInProject(projectDir));
-  }
-  cases.sort((a, b) => a.localeCompare(b));
-  return cases;
+  return fs.readdirSync(workdirsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .map((entry) => path.join(workdirsRoot, entry.name))
+    .filter((projectDir) => !isFrozenLegacyDir(projectDir))
+    .sort(comparePosix);
+}
+
+export function listCasesInRoot(workdirsRoot: string): string[] {
+  return listProjectsInRoot(workdirsRoot).flatMap(listProjectCases);
+}
+
+export function isMissingProjectPackageRef(err: unknown): boolean {
+  return err instanceof WpkgError && (err.code === "PKG_NOT_FOUND" ||
+    err.code === "DELIVERY_NOT_FOUND" || err.code === "SLOT_NOT_FOUND");
 }
 
 export function findPkgMatchesAcrossRoot(
@@ -574,25 +562,10 @@ export function findPkgMatchesAcrossRoot(
   const resolvedRoot = path.resolve(workdirsRoot);
   assertNotFrozenLegacy([resolvedRoot], resolvedRoot);
 
-  let caseDirs: string[];
+  assertNotRetiredPackageRef(pkgRef);
+  const projects: string[] = [];
   if (projectFilter !== undefined) {
-    const trimmed = projectFilter.trim();
-    if (
-      trimmed.length === 0 ||
-      trimmed !== projectFilter ||
-      projectFilter === "." ||
-      projectFilter === ".." ||
-      projectFilter.includes("/") ||
-      projectFilter.includes("\\") ||
-      projectFilter.includes("\0")
-    ) {
-      throw new WpkgError(
-        EXIT_USAGE_OR_FREEZE,
-        "INVALID_PROJECT",
-        `Invalid project name "${projectFilter}": must be a non-empty single directory name without path separators.`,
-        { project: projectFilter },
-      );
-    }
+    validateProjectName(projectFilter);
     const projectDir = path.join(resolvedRoot, projectFilter);
     assertNotFrozenLegacy([projectDir], resolvedRoot);
     if (!isDirectory(projectDir)) {
@@ -603,21 +576,31 @@ export function findPkgMatchesAcrossRoot(
         { project: projectFilter, workdirsRoot: resolvedRoot },
       );
     }
-    caseDirs = listCasesInProject(projectDir);
+    projects.push(projectDir);
   } else {
-    caseDirs = listCasesInRoot(resolvedRoot);
+    projects.push(...listProjectsInRoot(resolvedRoot));
   }
 
   const matches: CrossCasePackageMatch[] = [];
-  for (const caseDir of caseDirs) {
-    try {
-      const resolved = resolvePkgRef(caseDir, pkgRef);
-      matches.push({ ...resolved, caseDir });
-    } catch (err) {
-      if (err instanceof WpkgError && err.code === "PKG_NOT_FOUND") {
-        continue;
+  const projectRef = isProjectPackageRef(pkgRef);
+  const prefix = projectRef ? undefined : parseHexPrefixOrDirName(pkgRef);
+  for (const projectDir of projects) {
+    let effectiveRef = pkgRef;
+    if (projectRef) {
+      try {
+        effectiveRef = resolveProjectRefId(projectDir, pkgRef);
+      } catch (err) {
+        if (projectFilter === undefined && isMissingProjectPackageRef(err)) {
+          continue;
+        }
+        throw err;
       }
-      throw err;
+    }
+    const effectivePrefix = projectRef ? stripSha256Prefix(effectiveRef) : prefix;
+    for (const caseDir of listProjectCases(projectDir)) {
+      for (const pkg of scanStoreMatches(path.join(caseDir, "store"), effectiveRef, effectivePrefix)) {
+        matches.push({ ...pkg, caseDir });
+      }
     }
   }
 

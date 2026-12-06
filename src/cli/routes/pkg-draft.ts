@@ -22,6 +22,8 @@ interface DraftNewFlags extends GlobalFlags {
   readonly mode?: string | undefined;
   readonly case?: string | undefined;
   readonly title?: string | undefined;
+  readonly from?: string | undefined;
+  readonly detach: boolean;
 }
 
 interface DraftListFlags extends GlobalFlags {
@@ -68,6 +70,17 @@ export function buildPkgDraftRoutes(deps: PkgDraftRouteDeps): RouteMap<WpkgConte
           brief: "Optional human-readable README.md H1 title (unhashed)",
           optional: true,
         },
+        from: {
+          kind: "parsed",
+          parse: (val: string) => val,
+          brief: "Seed the Recipe from a sealed Package reference",
+          optional: true,
+        },
+        detach: {
+          kind: "boolean",
+          brief: "Seed without recording a revised_from connection",
+          default: false,
+        },
       },
       positional: {
         kind: "tuple",
@@ -81,10 +94,14 @@ export function buildPkgDraftRoutes(deps: PkgDraftRouteDeps): RouteMap<WpkgConte
     },
     async func(this: WpkgContext, flags: DraftNewFlags, slug: string) {
       await deps.runCommand(this, "pkg draft new", () => {
-        loadWpkgConfig(this.configPath, this.env);
+        const { config } = loadWpkgConfig(this.configPath, this.env);
         const created = createDraft({
           slug,
           cwd: this.cwd,
+          config,
+          env: this.env,
+          detach: flags.detach,
+          ...(flags.from !== undefined ? { from: flags.from } : {}),
           ...(flags.role !== undefined ? { role: flags.role } : {}),
           ...(flags.mode !== undefined ? { mode: flags.mode } : {}),
           ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
@@ -274,6 +291,11 @@ export function buildPkgSealCommand(deps: PkgDraftRouteDeps): Command<WpkgContex
           ...(this.configPath !== undefined ? { configPath: this.configPath } : {}),
           ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
         });
+        if (result.manifest.identity.role === "build" && result.depth > 4) {
+          this.advisories.push(
+            `Shallow Lineage: Build depth ${result.depth} exceeds the recommended maximum of 4. Prefer composing upstream inputs over adding serial Build hops.`,
+          );
+        }
         const verb = result.status === "reused" ? "Reused existing Package" : "Sealed Package";
         return {
           data: result,

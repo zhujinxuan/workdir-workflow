@@ -153,6 +153,7 @@ export const SealResultSchema = z
     caseDir: z.string().min(1),
     draftId: z.string().min(1),
     manifest: PackageManifestSchema,
+    depth: z.number().int().nonnegative(),
     witnessUsed: z.boolean().optional(),
     cacheHit: z.boolean().optional(),
     selfCheck: SelfCheckSchema.optional(),

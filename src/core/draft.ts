@@ -45,6 +45,7 @@ import {
   type SpecYaml,
   type TreeEntry,
 } from "../schemas/package.ts";
+import { rehydratePackageIfNeeded } from "./blobs.ts";
 import { loadWpkgConfig } from "./config.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
@@ -54,16 +55,22 @@ import {
   hashDirectoryTree,
   hashFileBytes,
   sha256Prefixed,
-  shouldIgnoreScriptEntry,
 } from "./hash.ts";
 import { jcsStringify } from "./jcs.ts";
+import { lineageDepth, walkPackageLineage } from "./lineage.ts";
 import {
   assertValidSlug,
+  copyDirectoryTree,
+  copyPackageClosure,
+  copyPackageRecipeFiles,
   readStoreManifest,
   removeTreeForce,
   resolveCaseDir,
   resolvePkgRef,
+  resolveReusablePackageRef,
+  treesEqual,
 } from "./store.ts";
+import { locatePackageCase, type CrossCasePackageMatch } from "./store-ref.ts";
 
 export interface CreateDraftInput {
   readonly slug: string;
@@ -72,6 +79,10 @@ export interface CreateDraftInput {
   readonly caseOption?: string;
   readonly title?: string;
   readonly cwd: string;
+  readonly config: WpkgConfig;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly from?: string;
+  readonly detach?: boolean;
 }
 
 export interface ListDraftsInput {
@@ -123,6 +134,7 @@ interface PreflightContext {
   readonly spec: SpecYaml;
   readonly role: DraftRole;
   readonly resolvedInputs: Record<string, V5ContextInput>;
+  readonly inputPackages: ReadonlyMap<Sha256Prefixed, CrossCasePackageMatch>;
   readonly runtime: RuntimeResolution;
   readonly hermeticity: Hermeticity;
   readonly configDir: string;
@@ -341,8 +353,26 @@ function buildStarterSpec(role: DraftRole, mode: DraftMode): SpecYaml {
 
 export function createDraft(input: CreateDraftInput): DraftCreateResult {
   const slug = assertValidSlug(input.slug);
+  const caseDir = resolveCaseDir(input.caseOption, input.cwd);
+  if (input.detach === true && input.from === undefined) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "DETACH_WITHOUT_FROM", "--detach requires --from <pkg_ref>.");
+  }
+  const seed = input.from === undefined
+    ? undefined
+    : resolveReusablePackageRef(input.from, input.config, input.cwd, caseDir);
+  const seedSpec = seed === undefined
+    ? undefined
+    : parseSpecYaml(fs.readFileSync(path.join(seed.pkgDir, "spec.yaml"), "utf8"));
+  if (seedSpec?.role === "source") {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "SOURCE_DRAFT_SEED", "Use a Build or Verify as a Draft seed; Source has no runnable Recipe.");
+  }
+  if (seedSpec !== undefined &&
+      ((input.role !== undefined && input.role !== seedSpec.role) ||
+       (input.mode !== undefined && input.mode !== seedSpec.impl.mode))) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "SEED_RECIPE_MISMATCH", "--role and --mode must match the seeded Recipe.");
+  }
 
-  const rawRole = input.role ?? "build";
+  const rawRole = seedSpec?.role ?? input.role ?? "build";
   const roleParsed = DraftRoleSchema.safeParse(rawRole);
   if (!roleParsed.success) {
     throw new WpkgError(
@@ -354,7 +384,7 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
   }
   const role = roleParsed.data;
 
-  const rawMode = input.mode ?? "hosted";
+  const rawMode = seedSpec?.impl.mode ?? input.mode ?? "hosted";
   const modeParsed = DraftModeSchema.safeParse(rawMode);
   if (!modeParsed.success) {
     throw new WpkgError(
@@ -366,7 +396,23 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
   }
   const mode = modeParsed.data;
 
-  const caseDir = resolveCaseDir(input.caseOption, input.cwd);
+  if (seed !== undefined && seedSpec !== undefined && seed.caseDir !== caseDir) {
+    for (const { pkg } of Object.values(seedSpec.inputs)) {
+      try {
+        resolvePkgRef(caseDir, pkg);
+      } catch (err) {
+        if (!(err instanceof WpkgError && err.code === "PKG_NOT_FOUND")) throw err;
+        copyPackageClosure({
+          pkgRef: pkg,
+          fromCaseOption: seed.caseDir,
+          caseOption: caseDir,
+          cwd: input.cwd,
+          config: input.config,
+          env: input.env,
+        });
+      }
+    }
+  }
   const draftsRoot = path.join(caseDir, "drafts");
   const draft6 = generateUniqueDraft6(draftsRoot, slug);
   const draftId = `${slug}-${draft6}`;
@@ -379,11 +425,8 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
     draft_id: draftId,
     draft6,
     created_at: createdAt,
+    ...(seed !== undefined && input.detach !== true ? { revised_from: seed.pkgId } : {}),
   });
-
-  const starterSpec = buildStarterSpec(role, mode);
-  const yamlText = YAML.stringify(starterSpec);
-  parseSpecYaml(yamlText);
 
   try {
     fs.mkdirSync(path.join(draftDir, "out"), { recursive: true });
@@ -397,7 +440,13 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
       `${JSON.stringify(meta, null, 2)}\n`,
       "utf8",
     );
-    fs.writeFileSync(path.join(draftDir, "spec.yaml"), yamlText, "utf8");
+    if (seed !== undefined) {
+      copyPackageRecipeFiles(seed.pkgDir, draftDir);
+    } else {
+      const yamlText = YAML.stringify(buildStarterSpec(role, mode));
+      parseSpecYaml(yamlText);
+      fs.writeFileSync(path.join(draftDir, "spec.yaml"), yamlText, "utf8");
+    }
     if (input.title !== undefined && input.title.trim().length > 0) {
       fs.writeFileSync(path.join(draftDir, "README.md"), `# ${input.title.trim()}\n`, "utf8");
     }
@@ -420,6 +469,7 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
     mode,
     caseDir,
     draftDir,
+    ...(meta.revised_from !== undefined ? { revisedFrom: meta.revised_from } : {}),
     createdAt,
   });
 }
@@ -558,18 +608,29 @@ function assertClosedDraftRoot(draftDir: string, mode: DraftMode): void {
 function resolveDraftInputs(
   caseDir: string,
   spec: SpecYaml,
-): Record<string, V5ContextInput> {
+  config: WpkgConfig,
+  env: Readonly<Record<string, string | undefined>>,
+  workdirsRoot: string,
+): { resolvedInputs: Record<string, V5ContextInput>; inputPackages: Map<Sha256Prefixed, CrossCasePackageMatch> } {
   const resolved: Record<string, V5ContextInput> = {};
+  const inputPackages = new Map<Sha256Prefixed, CrossCasePackageMatch>();
   for (const [slotName, slot] of Object.entries(spec.inputs)) {
-    const upstream = resolvePkgRef(caseDir, slot.pkg);
-    const recomputed = computePackageHashesAndId(upstream.manifest.identity);
-    if (recomputed.pkg_id !== upstream.manifest.pkg_id) {
-      throw new WpkgError(
-        EXIT_IO_OR_CORRUPT,
-        "CORRUPT_MANIFEST",
-        `Upstream package "${slot.pkg}" (slot "${slotName}") at ${upstream.pkgDir} failed manifest identity integrity check.`,
-        { slotName, pkgId: slot.pkg, pkgDir: upstream.pkgDir },
-      );
+    let upstream = inputPackages.get(slot.pkg);
+    if (upstream === undefined) {
+      upstream = locatePackageCase(resolvePkgRef(caseDir, slot.pkg));
+      const recomputed = computePackageHashesAndId(upstream.manifest.identity);
+      if (recomputed.pkg_id !== upstream.manifest.pkg_id) {
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT,
+          "CORRUPT_MANIFEST",
+          `Upstream package "${slot.pkg}" (slot "${slotName}") at ${upstream.pkgDir} failed manifest identity integrity check.`,
+          { slotName, pkgId: slot.pkg, pkgDir: upstream.pkgDir },
+        );
+      }
+      if (upstream.manifest.identity.role === "source") {
+        rehydratePackageIfNeeded(workdirsRoot, upstream.pkgDir, config, env);
+      }
+      inputPackages.set(slot.pkg, upstream);
     }
 
     if (upstream.manifest.identity.role === "verify") {
@@ -621,7 +682,7 @@ function resolveDraftInputs(
       resolved_path: resolvedPath,
     };
   }
-  return resolved;
+  return { resolvedInputs: resolved, inputPackages };
 }
 
 function assertEnvRequired(
@@ -795,7 +856,7 @@ function runPreflight(
   const { spec, role } = readDraftSpec(resolvedDraft.draftDir);
 
   assertClosedDraftRoot(resolvedDraft.draftDir, spec.impl.mode);
-  const resolvedInputs = resolveDraftInputs(caseDir, spec);
+  const { resolvedInputs, inputPackages } = resolveDraftInputs(caseDir, spec, config, input.env, workdirsRoot);
   assertEnvRequired(spec.impl.env_required, input.env);
   const runtime = resolveRuntime(spec.impl.runtime, config, requireCleanRepo);
   const hermeticity = deriveHermeticity(spec.impl.runtime.kind, spec.impl.externals);
@@ -808,6 +869,7 @@ function runPreflight(
     spec,
     role,
     resolvedInputs,
+    inputPackages,
     runtime,
     hermeticity,
     configDir: path.join(resolvedDraft.draftDir, "config"),
@@ -1157,22 +1219,6 @@ function writeRunWitness(
   return witness;
 }
 
-function treesEqual(a: readonly TreeEntry[], b: readonly TreeEntry[]): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  for (let i = 0; i < a.length; i += 1) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined) {
-      return false;
-    }
-    if (left.path !== right.path || left.size !== right.size || left.sha256 !== right.sha256) {
-      return false;
-    }
-  }
-  return true;
-}
 
 function hasValidCleanWitness(
   draftDir: string,
@@ -1249,35 +1295,6 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
   });
 }
 
-function copyDirectoryTree(
-  srcDir: string,
-  destDir: string,
-  options: { readonly ignoreScriptsJunk?: boolean } = {},
-): void {
-  fs.mkdirSync(destDir, { recursive: true });
-  const ignoreScripts = options.ignoreScriptsJunk === true;
-  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
-  for (const entry of entries) {
-    const srcPath = path.join(srcDir, entry.name);
-    const destPath = path.join(destDir, entry.name);
-    let isDir = entry.isDirectory();
-    let isFile = entry.isFile();
-    if (entry.isSymbolicLink()) {
-      const stat = fs.statSync(srcPath);
-      isDir = stat.isDirectory();
-      isFile = stat.isFile();
-    }
-    if (ignoreScripts && shouldIgnoreScriptEntry(entry.name, isDir)) {
-      continue;
-    }
-    if (isDir) {
-      copyDirectoryTree(srcPath, destPath, options);
-    } else if (isFile) {
-      fs.copyFileSync(srcPath, destPath);
-    }
-  }
-}
-
 function buildResolvedImpl(pf: PreflightContext): ResolvedImpl {
   if (pf.spec.impl.mode === "hosted") {
     return {
@@ -1307,6 +1324,10 @@ function buildResolvedImpl(pf: PreflightContext): ResolvedImpl {
 export function sealDraft(input: SealDraftInput): SealResult {
   // Step 1: Pre-flight
   const pf = runPreflight(input, true);
+  const lineage = walkPackageLineage(pf.inputPackages.values());
+  let maxInputDepth = 0;
+  for (const node of lineage.values()) maxInputDepth = Math.max(maxInputDepth, node.depth);
+  const depth = lineageDepth(pf.role, maxInputDepth);
   const configTree = hashDirectoryTree(pf.configDir);
   const resolvedImpl = buildResolvedImpl(pf);
   const preIdentity = buildPreIdentity(pf, configTree, resolvedImpl);
@@ -1337,6 +1358,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
         caseDir: pf.caseDir,
         draftId: pf.resolvedDraft.meta.draft_id,
         manifest: existingManifest,
+        depth,
         witnessUsed: false,
         cacheHit: true,
       });
@@ -1401,6 +1423,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
       caseDir: pf.caseDir,
       draftId: pf.resolvedDraft.meta.draft_id,
       manifest: existingManifest,
+      depth,
       witnessUsed,
       cacheHit: false,
       ...(selfCheck !== undefined ? { selfCheck } : {}),
@@ -1492,6 +1515,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
     caseDir: pf.caseDir,
     draftId: pf.resolvedDraft.meta.draft_id,
     manifest,
+    depth,
     witnessUsed,
     cacheHit: false,
     ...(selfCheck !== undefined ? { selfCheck } : {}),

@@ -3,11 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { z } from "zod";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
-import { SealResultSchema } from "../src/schemas/draft.ts";
+import { DeliverResultSchema } from "../src/schemas/delivery.ts";
+import { DraftCreateResultSchema, DraftMetaSchema, DraftRunResultSchema, SealResultSchema } from "../src/schemas/draft.ts";
 import {
   CaseCopyResultSchema,
+  PackageDiffResultSchema,
   PackageManifestSchema,
+  PackageTraceResultSchema,
 } from "../src/schemas/package.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -33,7 +37,7 @@ function runWpkg(
 ) {
   const proc = Bun.spawnSync(["bun", CLI_ENTRY, ...args], {
     cwd: options.cwd ?? REPO_ROOT,
-    env: { ...process.env, TZ: "UTC", ...options.env },
+    env: { ...process.env, TZ: "UTC", WPKG_MIRROR_SCAN_DIRS: "", ...options.env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -48,6 +52,17 @@ function parseEnvelope(stdout: string) {
   return CliEnvelopeSchema.parse(JSON.parse(stdout));
 }
 
+function cli(cwd: string, configPath: string, ...args: string[]) {
+  const result = runWpkg([...args, "--json", "--config", configPath], {
+    cwd,
+    env: { WPKG_MIRROR_SCAN_DIRS: "" },
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`${args.join(" ")} failed (${result.exitCode}): ${result.stdout}\n${result.stderr}`);
+  }
+  return parseEnvelope(result.stdout);
+}
+
 function setupCase(rootDir: string, project: string, slug: string, configPath: string): string {
   const res = runWpkg(
     ["case", "new", slug, "--project", project, "--json", "--config", configPath],
@@ -56,9 +71,7 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
   if (res.exitCode !== 0) {
     throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  const env = parseEnvelope(res.stdout);
-  const data = env.data as { caseDir: string };
-  return data.caseDir;
+  return z.string().parse(z.record(z.unknown()).parse(parseEnvelope(res.stdout).data).caseDir);
 }
 
 function ingestSource(
@@ -76,14 +89,15 @@ function ingestSource(
   if (res.exitCode !== 0) {
     throw new Error(`ingest failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  return parseEnvelope(res.stdout).data as {
-    pkgId: string;
-    dirName: string;
-    storeDir: string;
+  const data = z.record(z.unknown()).parse(parseEnvelope(res.stdout).data);
+  return {
+    pkgId: z.string().parse(data.pkgId),
+    dirName: z.string().parse(data.dirName),
+    storeDir: z.string().parse(data.storeDir),
   };
 }
 
-function buildAndSealScripted(options: {
+function createScriptedDraft(options: {
   caseDir: string;
   slug: string;
   role: "build" | "verify";
@@ -119,7 +133,7 @@ function buildAndSealScripted(options: {
   if (createRes.exitCode !== 0) {
     throw new Error(`draft new failed (${createRes.exitCode}): ${createRes.stdout}\n${createRes.stderr}`);
   }
-  const draftData = parseEnvelope(createRes.stdout).data as { draftId: string; draftDir: string };
+  const draftData = DraftCreateResultSchema.parse(parseEnvelope(createRes.stdout).data);
 
   fs.writeFileSync(path.join(draftData.draftDir, "scripts", "run.ts"), options.scriptBody, "utf8");
   if (options.configFiles) {
@@ -146,6 +160,11 @@ function buildAndSealScripted(options: {
     },
   };
   fs.writeFileSync(path.join(draftData.draftDir, "spec.yaml"), YAML.stringify(spec), "utf8");
+  return draftData;
+}
+
+function buildAndSealScripted(options: Parameters<typeof createScriptedDraft>[0]) {
+  const draftData = createScriptedDraft(options);
 
   const sealRes = runWpkg(
     ["pkg", "seal", draftData.draftId, "--case", options.caseDir, "--json", "--config", options.configPath],
@@ -208,9 +227,9 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
       ["pkg", "draft", "new", "step-one", "--role", "build", "--mode", "scripted", "--case", caseA, "--json", "--config", configPath],
       { cwd: tmp },
     );
-    const revDraft = parseEnvelope(revDraftRes.stdout).data as { draftId: string; draftDir: string };
+    const revDraft = DraftCreateResultSchema.parse(parseEnvelope(revDraftRes.stdout).data);
     const revMetaPath = path.join(revDraft.draftDir, ".draft.json");
-    const revMeta = JSON.parse(fs.readFileSync(revMetaPath, "utf8")) as Record<string, unknown>;
+    const revMeta = DraftMetaSchema.parse(JSON.parse(fs.readFileSync(revMetaPath, "utf8")));
     revMeta.revised_from = build1Old.pkgId;
     fs.writeFileSync(revMetaPath, JSON.stringify(revMeta, null, 2), "utf8");
     fs.writeFileSync(
@@ -303,6 +322,9 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     expect(caseBDirs).not.toContain(build1Old.dirName);
     expect(caseBDirs).not.toContain(verify1.dirName);
 
+    expect(fs.readFileSync(path.join(caseB, "store", build2.dirName, "manifest.json"))).toEqual(
+      fs.readFileSync(path.join(build2.storeDir, "manifest.json")),
+    );
     // Identical manifest.json and pkg_id preserved verbatim (not flattened to Source)
     const copiedBuild2Manifest = PackageManifestSchema.parse(
       JSON.parse(fs.readFileSync(path.join(caseB, "store", build2.dirName, "manifest.json"), "utf8")),
@@ -317,6 +339,7 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     const srcStat = fs.statSync(copiedSrcOut);
     expect(srcStat.nlink).toBeGreaterThan(1);
     expect(srcStat.mode & 0o222).toBe(0);
+    expect(srcStat.ino).toBe(fs.statSync(path.join(srcPkg.storeDir, "out", "wind.csv")).ino);
 
     // Second copy is idempotent (reusedCount = 3, copiedCount = 0)
     const copyAgain = runWpkg(
@@ -345,5 +368,221 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
       { cwd: tmp },
     );
     expect(missingRes.exitCode).toBe(3);
-  });
+
+    for (const fromPath of [build2.storeDir, path.join(build2.storeDir, "out", "b2.txt")]) {
+      const flatten = runWpkg(
+        ["pkg", "ingest", "fake-source", "--from", fromPath, "--case", caseB, "--json", "--config", configPath],
+        { cwd: tmp },
+      );
+      expect(flatten.exitCode).toBe(2);
+      expect(parseEnvelope(flatten.stdout).error?.code).toBe("INGEST_STORE_PACKAGE");
+    }
+  }, 30_000);
+
+  test("Delivery and Current Slot refs work for closure copy, draft seeding, diff, trace, and blob pull", () => {
+    const tmp = makeTempDir();
+    const config = writeTempConfig(tmp, { defaultRoot: path.join(tmp, "workdirs") });
+    const origin = setupCase(tmp, "origin", "original", config);
+    const originSibling = setupCase(tmp, "origin", "sibling", config);
+    const target = setupCase(tmp, "consumer", "seeded", config);
+    const detachedTarget = setupCase(tmp, "consumer", "detached", config);
+    const copyCase = setupCase(tmp, "consumer", "copied", config);
+    const raw = path.join(tmp, "raw.txt");
+    fs.writeFileSync(raw, "source payload");
+    const src = ingestSource(origin, "raw", raw, config, tmp);
+    const { seal: upstream } = buildAndSealScripted({
+      caseDir: origin,
+      slug: "upstream",
+      role: "build",
+      inputs: { raw: { pkg: src.pkgId } },
+      scriptBody: `
+        import fs from "node:fs";
+        import path from "node:path";
+        const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));
+        fs.writeFileSync(path.join(ctx.out_dir, "input.txt"), "input");
+      `,
+      configPath: config,
+      cwd: tmp,
+    });
+    const recipe = {
+      caseDir: origin,
+      slug: "recipe",
+      role: "build" as const,
+      inputs: { upstream: { pkg: upstream.pkgId } },
+      params: { scale: 1 },
+      configFiles: { "nested/settings.txt": "unchanged\n" },
+      checkPy: "raise SystemExit(0)\n",
+      title: "Do not inherit",
+      scriptBody: `
+        import fs from "node:fs";
+        import path from "node:path";
+        const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));
+        fs.writeFileSync(path.join(ctx.out_dir, "result.txt"), String(ctx.params.scale));
+      `,
+      configPath: config,
+      cwd: tmp,
+    };
+    const { seal: a } = buildAndSealScripted(recipe);
+    const { seal: b } = buildAndSealScripted({ ...recipe, params: { scale: 2 } });
+    const delivery = DeliverResultSchema.parse(cli(origin, config, "project", "deliver", a.pkgId, "--slug", "export").data);
+    const deliveryRef = `delivery:${delivery.folderName}`;
+    const currentRef = "current:preferred";
+    cli(origin, config, "project", "slot", "set", "preferred", b.pkgId, "--note", "latest");
+
+    for (const [ref, pkg, detach] of [[deliveryRef, a, false], [currentRef, b, true]] as const) {
+      const pull = z.record(z.unknown()).parse(cli(tmp, config, "blob", "pull", ref).data);
+      const pulled = z.record(z.unknown()).parse(z.array(z.unknown()).parse(pull.packages)[0]);
+      expect(pulled.pkgId).toBe(pkg.pkgId);
+      const caseDir = detach ? detachedTarget : target;
+      const seed = DraftCreateResultSchema.parse(cli(caseDir, config,
+        "pkg", "draft", "new", "seed", "--from", ref, ...(detach ? ["--detach"] : []),
+      ).data);
+      expect(seed.revisedFrom).toBe(detach ? undefined : pkg.pkgId);
+      const meta = DraftMetaSchema.parse(JSON.parse(fs.readFileSync(path.join(seed.draftDir, ".draft.json"), "utf8")));
+      expect(Object.hasOwn(meta, "revised_from")).toBe(!detach);
+      for (const rel of ["spec.yaml", "config/nested/settings.txt", "scripts/run.ts", "check.py"]) {
+        expect(fs.readFileSync(path.join(seed.draftDir, rel))).toEqual(fs.readFileSync(path.join(pkg.storeDir, rel)));
+      }
+      expect(fs.existsSync(path.join(seed.draftDir, "README.md"))).toBe(false);
+      expect(fs.readdirSync(path.join(seed.draftDir, "out"))).toEqual([]);
+      expect(fs.readdirSync(path.join(caseDir, "store")).sort()).toEqual([src.dirName, upstream.dirName].sort());
+      const sealed = SealResultSchema.parse(cli(caseDir, config, "pkg", "seal", seed.draftId).data);
+      expect(sealed.pkgId).toBe(pkg.pkgId);
+      expect(sealed.manifest.meta.revised_from).toBe(detach ? undefined : pkg.pkgId);
+
+      const copied = CaseCopyResultSchema.parse(cli(copyCase, config, "case", "copy", ref,
+        ...(detach ? ["--from-case", originSibling] : ["--project", "origin"]),
+      ).data);
+      expect(copied.targetPkgId).toBe(pkg.pkgId);
+      const trace = PackageTraceResultSchema.parse(cli(tmp, config, "pkg", "trace", ref).data);
+      expect(trace.rootPkgId).toBe(pkg.pkgId);
+      expect(trace.nodes.map(({ pkgId, depth, hermeticity }) => [pkgId, depth, hermeticity])).toEqual([
+        [pkg.pkgId, 2, "assumed-pure"], [upstream.pkgId, 1, "assumed-pure"], [src.pkgId, 0, "pure"],
+      ]);
+    }
+
+    const diff = PackageDiffResultSchema.parse(cli(origin, config, "pkg", "diff", deliveryRef, currentRef).data);
+    expect(diff).toEqual({
+      pkgA: a.pkgId,
+      pkgB: b.pkgId,
+      sections: {
+        spec: {
+          a: { params: { scale: 1 }, config_tree: a.manifest.identity.config_tree },
+          b: { params: { scale: 2 }, config_tree: a.manifest.identity.config_tree },
+        },
+      },
+    });
+    const changed = buildAndSealScripted({
+      ...recipe,
+      inputs: {},
+      scriptBody: `${recipe.scriptBody}\n// changed implementation`,
+    }).seal;
+    const expanded = PackageDiffResultSchema.parse(cli(origin, config, "pkg", "diff", deliveryRef, changed.pkgId).data);
+    expect(Object.keys(expanded.sections)).toEqual(["inputs", "impl"]);
+    expect(expanded.sections.inputs?.b.inputs).toEqual({});
+    expect(expanded.sections.impl?.a).not.toEqual(expanded.sections.impl?.b);
+    expect(PackageDiffResultSchema.parse(cli(origin, config, "pkg", "diff", deliveryRef, a.pkgId).data).sections).toEqual({});
+  }, 30_000);
+
+  test("draft run, seal, and closure copy hydrate Source bytes online and fail with mount guidance offline", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    const mount = path.join(tmp, "simulated-rustfs");
+    const keep = path.join(mount, ".keep");
+    fs.mkdirSync(mount);
+    fs.writeFileSync(keep, "");
+    const config = writeTempConfig(tmp, {
+      defaultRoot: root,
+      mirrors: { rustfsRoot: path.join(mount, "wpkg-blobs"), rustfsKeepPath: keep, removableHdds: [] },
+    });
+    const origin = setupCase(tmp, "origin", "dehydrate", config);
+    const target = setupCase(tmp, "consumer", "hydrate", config);
+    const raw = path.join(tmp, "raw.txt");
+    const payload = "exact source bytes\n";
+    fs.writeFileSync(raw, payload);
+    const source = ingestSource(origin, "hydrate-me", raw, config, tmp, { WPKG_MIRROR_SCAN_DIRS: "" });
+    const srcOut = path.join(source.storeDir, "out", "raw.txt");
+    const draft = createScriptedDraft({
+      caseDir: origin,
+      slug: "consume",
+      role: "build",
+      inputs: { raw: { pkg: source.pkgId, path: "raw.txt" } },
+      scriptBody: `
+        import fs from "node:fs";
+        import path from "node:path";
+        const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));
+        fs.copyFileSync(ctx.inputs.raw.resolved_path, path.join(ctx.out_dir, "result.txt"));
+      `,
+      configPath: config,
+      cwd: tmp,
+    });
+
+    const commands = [
+      { cwd: origin, args: ["pkg", "draft", "run", draft.draftId] },
+      { cwd: origin, args: ["pkg", "seal", draft.draftId] },
+      { cwd: target, args: ["case", "copy", source.pkgId] },
+    ];
+    for (const { cwd, args } of commands) {
+      cli(tmp, config, "blob", "prune", "--budget", "0B");
+      expect(fs.existsSync(srcOut)).toBe(false);
+      fs.unlinkSync(keep);
+      const offline = runWpkg([...args, "--json", "--config", config], { cwd, env: { WPKG_MIRROR_SCAN_DIRS: "" } });
+      expect(offline.exitCode).toBe(3);
+      const error = parseEnvelope(offline.stdout).error;
+      expect(error?.code).toBe("MIRROR_OFFLINE");
+      expect(error?.message).toContain("Mount rustfs");
+      expect(fs.existsSync(srcOut)).toBe(false);
+      fs.writeFileSync(keep, "");
+      const online = cli(cwd, config, ...args);
+      expect(fs.readFileSync(srcOut, "utf8")).toBe(payload);
+      if (online.command === "pkg draft run") {
+        const run = DraftRunResultSchema.parse(online.data);
+        expect(fs.readFileSync(path.join(run.outDir, "result.txt"), "utf8")).toBe(payload);
+      } else if (online.command === "pkg seal") {
+        const seal = SealResultSchema.parse(online.data);
+        expect(seal.witnessUsed).toBe(true);
+        expect(fs.readFileSync(path.join(seal.storeDir, "out", "result.txt"), "utf8")).toBe(payload);
+      } else {
+        const copy = CaseCopyResultSchema.parse(online.data);
+        expect(copy.targetPkgId).toBe(source.pkgId);
+        expect(fs.readFileSync(path.join(target, "store", source.dirName, "out", "raw.txt"), "utf8")).toBe(payload);
+      }
+    }
+  }, 30_000);
+
+  test("lineage counts Build hops, uses the longest input path, and warns only above four at seal", () => {
+    const tmp = makeTempDir();
+    const config = writeTempConfig(tmp, { defaultRoot: path.join(tmp, "workdirs") });
+    const cwd = setupCase(tmp, "depth", "chain", config);
+    const raw = path.join(tmp, "raw.txt");
+    fs.writeFileSync(raw, "payload");
+    const src = ingestSource(cwd, "raw", raw, config, tmp);
+    const recipe = {
+      caseDir: cwd,
+      role: "build" as const,
+      scriptBody: `
+        import fs from "node:fs";
+        import path from "node:path";
+        const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT!, "utf8"));
+        fs.writeFileSync(path.join(ctx.out_dir, "result.txt"), "output");
+      `,
+      configPath: config,
+      cwd,
+    };
+    let prior = src.pkgId;
+    for (let depth = 1; depth <= 5; depth++) {
+      const result = buildAndSealScripted({
+        ...recipe, slug: `build-${depth}`, inputs: { upstream: { pkg: prior }, raw: { pkg: src.pkgId } },
+      });
+      expect(result.seal.depth).toBe(depth);
+      expect(result.advisories.some((message) => message.includes("Shallow Lineage"))).toBe(depth === 5);
+      prior = result.seal.pkgId;
+    }
+    const verify = buildAndSealScripted({ ...recipe, slug: "qa", role: "verify", inputs: { target: { pkg: prior } } });
+    expect(verify.seal.depth).toBe(5);
+    expect(verify.advisories).toEqual([]);
+    const trace = PackageTraceResultSchema.parse(cli(cwd, config, "pkg", "trace", verify.seal.pkgId).data);
+    expect(trace.nodes.map((node) => node.depth).sort((a, b) => b - a)).toEqual([5, 5, 4, 3, 2, 1, 0]);
+    expect(trace.nodes.filter((node) => node.pkgId === src.pkgId)).toHaveLength(1);
+  }, 30_000);
 });

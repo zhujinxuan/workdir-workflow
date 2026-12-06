@@ -336,6 +336,37 @@ export const CaseCopyResultSchema = z
   .strict();
 export type CaseCopyResult = z.infer<typeof CaseCopyResultSchema>;
 
+const DiffInputsSchema = PackageIdentitySchema.pick({ inputs: true, source_tree: true }).strict();
+const DiffSpecSchema = PackageIdentitySchema.pick({ params: true, config_tree: true }).strict();
+
+export const PackageDiffResultSchema = z
+  .object({
+    pkgA: Sha256PrefixedSchema,
+    pkgB: Sha256PrefixedSchema,
+    sections: z.object({
+      inputs: z.object({ a: DiffInputsSchema, b: DiffInputsSchema }).strict().optional(),
+      spec: z.object({ a: DiffSpecSchema, b: DiffSpecSchema }).strict().optional(),
+      impl: z.object({ a: ResolvedImplSchema, b: ResolvedImplSchema }).strict().optional(),
+    }).strict(),
+  })
+  .strict();
+export type PackageDiffResult = z.infer<typeof PackageDiffResultSchema>;
+
+export const PackageTraceResultSchema = z
+  .object({
+    rootPkgId: Sha256PrefixedSchema,
+    nodes: z.array(z.object({
+      pkgId: Sha256PrefixedSchema,
+      dirName: z.string().min(1),
+      role: PackageRoleSchema,
+      depth: z.number().int().nonnegative(),
+      hermeticity: HermeticitySchema,
+      inputs: PackageIdentitySchema.shape.inputs,
+    }).strict()),
+  })
+  .strict();
+export type PackageTraceResult = z.infer<typeof PackageTraceResultSchema>;
+
 const ALLOWED_YAML_JSON_TAGS = new Set([
   "tag:yaml.org,2002:str",
   "tag:yaml.org,2002:int",

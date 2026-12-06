@@ -27,6 +27,7 @@ import {
 import { buildBlobRoutes } from "./routes/blob.ts";
 import { buildCaseRoutes } from "./routes/case.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
+import { buildPkgInspectionCommands } from "./routes/pkg-inspect.ts";
 import { buildProjectRoutes } from "./routes/project.ts";
 
 interface PkgIngestFlags extends GlobalFlags {
@@ -170,8 +171,7 @@ const pkgRoutes = buildRouteMap({
     ingest: pkgIngestCommand,
     draft: pkgDraftRoutes,
     seal: buildPkgSealCommand({ runCommand: runWpkgCommand }),
-    diff: makeStubCommand("pkg diff", "3-way compare two Store Packages via manifest.json"),
-    trace: makeStubCommand("pkg trace", "Walk reverse lineage upstream from a Package"),
+    ...buildPkgInspectionCommands(runWpkgCommand),
   },
   docs: { brief: "Package ingestion, Draft lifecycle, Seal, diff, and lineage commands" },
 });
