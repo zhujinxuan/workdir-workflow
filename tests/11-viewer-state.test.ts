@@ -37,27 +37,28 @@ const overlayGraph: ViewerStarMap = {
   focus: "left",
   nodes: [
     node("f", 2, ["right"], ["9"]), node("b", 0), node("d", 1, ["right", "other"], ["c"]),
-    node("1", 2, ["other"]), node("e", 2, ["left"], ["d", "c"]), node("c", 1),
+    node("1", 2, ["other"]), node("e", 2, ["left"], ["c"]), node("c", 1), node("2", 1, [], ["c"]),
     node("a", 0, ["left", "right", "other"]), node("9", 1),
   ],
   edges: [
     revision("d", "e"), input("b", "c", "older-data"), input("d", "f", "accepted-trial"),
     input("a", "e", "alternate"), leftInput, input("a", "d", "baseline"), input("d", "1", "trial"),
-    revision("c", "d"), input("a", "f", "baseline"), input("b", "9", "trial-data"), revision("9", "f"),
+    revision("2", "d"), revision("c", "2"), input("a", "f", "baseline"),
+    input("b", "9", "trial-data"), revision("9", "f"),
   ],
 };
 
 const packageIds = (graph: Pick<ViewerStarMap, "nodes">) => graph.nodes.map(({ pkgId }) => pkgId);
 
-test("the focused Delivery hides trials and ignores memberships outside the selection", () => {
+test("the focused Delivery folds only unreferenced trials, not other Deliveries or Current Slots", () => {
   const focused = projectGraph(overlayGraph, [], new Set(), false);
   expect(packageIds(focused)).toEqual(["a", "e"].map(id));
   expect(focused.shared.size).toBe(0);
-  expect([...focused.folds]).toEqual([[id("e"), 2]]);
+  expect([...focused.folds]).toEqual([[id("e"), 1]]);
   expect(focused.edges).toEqual([input("a", "e", "alternate"), leftInput]);
 });
 
-test("an overlay converges once per Package, retaining a trial required by another selected Delivery", () => {
+test("an explicit overlay converges once per Package and includes the previously delivered revision", () => {
   const graph: ViewerStarMap = {
     ...overlayGraph,
     nodes: [...overlayGraph.nodes, node("a", 0, ["left", "right", "other"])].reverse(),
@@ -80,10 +81,10 @@ test("a per-Package expansion restores the transitive prior trials and their act
   expect([...expanded.shared]).toEqual([id("a")]);
   expect(expanded.folds.get(id("e"))).toBe(1);
   expect(expanded.edges).toContainEqual(input("b", "c", "older-data"));
-  expect(expanded.edges).toContainEqual(revision("c", "d"));
+  expect(expanded.edges).not.toContainEqual(revision("2", "d"));
   const expandedLeftOnly = projectGraph(overlayGraph, ["left"], new Set([id("e")]), false);
-  expect(packageIds(expandedLeftOnly)).toEqual(["a", "b", "c", "d", "e"].map(id));
-  expect(expandedLeftOnly.edges).toContainEqual(revision("d", "e"));
+  expect(packageIds(expandedLeftOnly)).toEqual(["a", "b", "c", "e"].map(id));
+  expect(expandedLeftOnly.edges).not.toContainEqual(revision("d", "e"));
 });
 
 test("global expansion adds every selected branch's trials without adding an unrelated Delivery", () => {
@@ -92,6 +93,7 @@ test("global expansion adds every selected branch's trials without adding an unr
   expect(expanded.edges).toContainEqual(input("b", "9", "trial-data"));
   expect(expanded.edges).toContainEqual(revision("9", "f"));
   expect([...expanded.shared]).toEqual([id("a")]);
+  expect(packageIds(projectGraph(overlayGraph, ["left"], new Set(), true))).toEqual(["a", "b", "c", "e"].map(id));
 });
 
 test("a Project without Deliveries starts at its current tips and folds unreferenced revision history", () => {

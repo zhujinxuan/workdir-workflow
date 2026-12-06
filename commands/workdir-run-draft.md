@@ -19,5 +19,5 @@ description: Author, run, and seal a Build or Verify Draft
    wpkg pkg seal "$draft_id"
    ```
 
-   Seal may reuse a valid Run Witness or run the Recipe cleanly. Edit a failed or incomplete Draft and retry; do not treat failed checks or missing files as review evidence. Use `wpkg pkg draft discard "$draft_id"` only for work explicitly being abandoned.
+   Seal reuses an intact Store hit or a matching clean Run Witness before it considers running the Recipe again. It runs the current Draft's `check.py` even on a Store hit. A failed check leaves the Draft and its witnessed output intact; fix the assertion and retry Seal without rerunning the Recipe. Do not treat a failed check or missing file as review evidence. Use `wpkg pkg draft discard "$draft_id"` only for work explicitly being abandoned.
 4. Report the sealed Package ID, output paths, and actual check or review outcomes. It is not a Delivery unless one was explicitly created.

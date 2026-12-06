@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,16 +28,9 @@ import {
 
 export const BLOBS_DIR_NAME = ".wpkg-blobs";
 
-const Win32VolumeItemSchema = z
-  .object({
-    DeviceID: z.string().nullable().optional(),
-    DriveLetter: z.string().nullable().optional(),
-    Name: z.string().nullable().optional(),
-    Label: z.string().nullable().optional(),
-  })
-  .strict();
-
-const Win32VolumeListSchema = z.union([Win32VolumeItemSchema, z.array(Win32VolumeItemSchema)]);
+const LinuxMountsSchema = z.object({
+  filesystems: z.array(z.object({ target: z.string(), uuid: z.string().nullable() }).strict()),
+}).strict();
 
 export interface MirrorDescriptor {
   readonly kind: "rustfs" | "hdd";
@@ -69,13 +63,52 @@ function ensureReadOnly(filePath: string): void {
   }
 }
 
+function openWindowsDeletionApi() {
+  const lib = dlopen("kernel32.dll", {
+    CreateFileW: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr],
+      returns: FFIType.u64,
+    },
+    SetFileInformationByHandle: {
+      args: [FFIType.u64, FFIType.i32, FFIType.ptr, FFIType.u32],
+      returns: FFIType.i32,
+    },
+    CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+  });
+  const flags = new Uint32Array([0x01 | 0x02 | 0x10]); // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+  return (filePath: string): boolean => {
+    const widePath = Buffer.from(`${path.toNamespacedPath(filePath)}\0`, "utf16le");
+    const handle = lib.symbols.CreateFileW(widePath, 0x00010000, 0x07, null, 3, 0x00200000, null);
+    if (handle === 0xffffffffffffffffn) {
+      return false;
+    }
+    try {
+      const fileDispositionInfoEx = 21;
+      return lib.symbols.SetFileInformationByHandle(handle, fileDispositionInfoEx, flags, flags.byteLength) !== 0;
+    } finally {
+      lib.symbols.CloseHandle(handle);
+    }
+  };
+}
+
+let unlinkWindowsFile: ((filePath: string) => boolean) | undefined;
+
 export function unlinkReadOnlySafe(filePath: string): void {
   try {
-    fs.chmodSync(filePath, 0o666);
-  } catch {
-    // ignore chmod failures if file is missing or on restricted FS
+    fs.unlinkSync(filePath);
+    return;
+  } catch (err) {
+    if (process.platform !== "win32" || !isErrnoException(err) ||
+        (err.code !== "EACCES" && err.code !== "EPERM")) {
+      throw err;
+    }
+
+    // Bun uses DeleteFileW, which refuses +R files. Delete only this name
+    // instead of clearing +R on the inode shared by every Source hardlink.
+    if (!(unlinkWindowsFile ??= openWindowsDeletionApi())(filePath)) {
+      throw err;
+    }
   }
-  fs.unlinkSync(filePath);
 }
 
 export function expandHomePath(inputPath: string): string {
@@ -110,62 +143,51 @@ export interface StoreBlobResult {
   readonly alreadyExisted: boolean;
 }
 
-export function storeBlobFromFile(workdirsRoot: string, srcFilePath: string): StoreBlobResult {
-  const { size, sha256, hex } = hashFileBytes(srcFilePath);
-  const blobPath = getBlobPath(workdirsRoot, hex);
-
-  if (fs.existsSync(blobPath)) {
-    const existing = hashFileBytes(blobPath);
-    if (existing.size !== size || existing.sha256 !== sha256) {
+export function storeBlobFromFile(
+  workdirsRoot: string,
+  srcFilePath: string,
+  expected?: Pick<TreeEntry, "sha256" | "size">,
+): StoreBlobResult {
+  const cacheRoot = getBlobStoreRoot(workdirsRoot);
+  let stagingDir: string | undefined;
+  let blobPath: string | undefined;
+  try {
+    fs.mkdirSync(cacheRoot, { recursive: true });
+    stagingDir = fs.mkdtempSync(path.join(cacheRoot, ".staging-"));
+    const snapshot = path.join(stagingDir, "blob");
+    fs.copyFileSync(srcFilePath, snapshot, fs.constants.COPYFILE_EXCL);
+    const { size, sha256, hex } = hashFileBytes(snapshot);
+    if (expected !== undefined && (size !== expected.size || sha256 !== expected.sha256)) {
       throw new WpkgError(
         EXIT_IO_OR_CORRUPT,
-        "CORRUPT_BLOB",
-        `Existing cached blob at ${blobPath} failed integrity check (expected ${sha256}, found ${existing.sha256}).`,
-        { blobPath, expected: sha256, actual: existing.sha256 },
+        "CORRUPT_MIRROR_BLOB",
+        `Mirror copy at ${srcFilePath} changed after verification (expected ${expected.sha256}, found ${sha256}).`,
       );
     }
-    ensureReadOnly(blobPath);
-    return {
-      blobPath,
-      sha256,
-      hex,
-      size,
-      alreadyExisted: true,
-    };
-  }
 
-  fs.mkdirSync(path.dirname(blobPath), { recursive: true });
-  const tmpPath = `${blobPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-  try {
-    fs.copyFileSync(srcFilePath, tmpPath);
-    fs.chmodSync(tmpPath, 0o444);
+    blobPath = getBlobPath(workdirsRoot, hex);
+    fs.mkdirSync(path.dirname(blobPath), { recursive: true });
+    ensureReadOnly(snapshot);
     try {
-      fs.renameSync(tmpPath, blobPath);
-    } catch (renameErr) {
-      if (fs.existsSync(blobPath)) {
-        const existing = hashFileBytes(blobPath);
-        if (existing.size === size && existing.sha256 === sha256) {
-          ensureReadOnly(blobPath);
-          return {
-            blobPath,
-            sha256,
-            hex,
-            size,
-            alreadyExisted: true,
-          };
-        }
+      // Publish without replacing a matching inode already linked into another Case.
+      fs.linkSync(snapshot, blobPath);
+      return { blobPath, sha256, hex, size, alreadyExisted: false };
+    } catch (err) {
+      if (!isErrnoException(err) || err.code !== "EEXIST") {
+        throw err;
       }
-      throw renameErr;
+      const existing = hashFileBytes(blobPath);
+      if (existing.size !== size || existing.sha256 !== sha256) {
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT,
+          "CORRUPT_BLOB",
+          `Existing cached blob at ${blobPath} failed integrity check (expected ${sha256}, found ${existing.sha256}).`,
+          { blobPath, expected: sha256, actual: existing.sha256 },
+        );
+      }
+      ensureReadOnly(blobPath);
+      return { blobPath, sha256, hex, size, alreadyExisted: true };
     }
-    ensureReadOnly(blobPath);
-    return {
-      blobPath,
-      sha256,
-      hex,
-      size,
-      alreadyExisted: false,
-    };
   } catch (err) {
     if (err instanceof WpkgError) {
       throw err;
@@ -174,16 +196,16 @@ export function storeBlobFromFile(workdirsRoot: string, srcFilePath: string): St
     throw new WpkgError(
       EXIT_IO_OR_CORRUPT,
       "BLOB_STORE_ERROR",
-      `Failed to store blob at ${blobPath}: ${reason}`,
-      { blobPath, srcFilePath },
+      `Failed to store blob from ${srcFilePath}: ${reason}`,
+      { blobPath: blobPath ?? cacheRoot, srcFilePath },
     );
   } finally {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        unlinkReadOnlySafe(tmpPath);
-      } catch {
-        // ignore cleanup error
+    if (stagingDir !== undefined) {
+      const snapshot = path.join(stagingDir, "blob");
+      if (fs.existsSync(snapshot)) {
+        unlinkReadOnlySafe(snapshot);
       }
+      fs.rmdirSync(stagingDir);
     }
   }
 }
@@ -225,7 +247,7 @@ export function materializeBlobHardlink(
 
 interface CandidateMount {
   readonly mountRoot: string;
-  readonly osVolumeUuid?: string;
+  readonly osVolumeUuid: string;
 }
 
 function splitScanDirsEnv(raw: string): string[] {
@@ -253,130 +275,89 @@ function splitScanDirsEnv(raw: string): string[] {
   return resolved;
 }
 
-function extractVolumeUuid(deviceId: string | null | undefined): string | undefined {
-  if (!deviceId) {
-    return undefined;
-  }
-  const match = /\\Volume\{([0-9a-fA-F-]+)\}/i.exec(deviceId);
-  return match?.[1]?.toLowerCase();
-}
-
 function discoverWindowsVolumeMounts(): CandidateMount[] {
+  const proc = Bun.spawnSync(["mountvol.exe"], { stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) {
+    return [];
+  }
   const mounts: CandidateMount[] = [];
-  const seenRoots = new Set<string>();
-
-  try {
-    const proc = Bun.spawnSync(
-      [
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Get-CimInstance Win32_Volume | Where-Object { $_.DriveLetter -or ($_.Name -and -not $_.Name.StartsWith('\\\\?\\')) } | Select-Object DeviceID, DriveLetter, Name, Label | ConvertTo-Json -Compress",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    if (proc.exitCode === 0) {
-      const stdout = proc.stdout.toString("utf8").trim();
-      if (stdout.length > 0) {
-        const rawJson: unknown = JSON.parse(stdout);
-        const parsed = Win32VolumeListSchema.safeParse(rawJson);
-        if (parsed.success) {
-          const items = Array.isArray(parsed.data) ? parsed.data : [parsed.data];
-          for (const item of items) {
-            const rawRoot = item.Name ?? item.DriveLetter;
-            if (!rawRoot || rawRoot.startsWith("\\\\?\\")) {
-              continue;
-            }
-            const mountRoot = path.resolve(rawRoot);
-            if (!seenRoots.has(mountRoot)) {
-              seenRoots.add(mountRoot);
-              const uuid = extractVolumeUuid(item.DeviceID);
-              mounts.push({
-                mountRoot,
-                ...(uuid !== undefined ? { osVolumeUuid: uuid } : {}),
-              });
-            }
-          }
-          if (mounts.length > 0) {
-            return mounts;
-          }
-        }
-      }
+  let osVolumeUuid: string | undefined;
+  for (const line of proc.stdout.toString("utf8").split(/\r?\n/)) {
+    const text = line.trim();
+    const volume = /^\\\\\?\\Volume\{([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\}\\$/i.exec(text);
+    if (volume?.[1] !== undefined) {
+      osVolumeUuid = volume[1];
+    } else if (osVolumeUuid !== undefined && /^[A-Za-z]:\\/.test(text)) {
+      mounts.push({ mountRoot: path.resolve(text), osVolumeUuid });
+    } else {
+      osVolumeUuid = undefined;
     }
-  } catch {
-    // fallback to mountvol below
   }
-
-  try {
-    const proc = Bun.spawnSync(["mountvol"], { stdout: "pipe", stderr: "pipe" });
-    if (proc.exitCode === 0) {
-      const lines = proc.stdout.toString("utf8").split(/\r?\n/);
-      let currentUuid: string | undefined;
-      for (const line of lines) {
-        const volMatch = /\\\\\?\\Volume\{([0-9a-fA-F-]+)\}\\?/i.exec(line);
-        if (volMatch?.[1]) {
-          currentUuid = volMatch[1].toLowerCase();
-          continue;
-        }
-        const trimmed = line.trim();
-        if (currentUuid !== undefined && /^[A-Za-z]:\\/.test(trimmed)) {
-          const mountRoot = path.resolve(trimmed);
-          if (!seenRoots.has(mountRoot)) {
-            seenRoots.add(mountRoot);
-            mounts.push({ mountRoot, osVolumeUuid: currentUuid });
-          }
-        } else if (trimmed.length === 0) {
-          currentUuid = undefined;
-        }
-      }
-    }
-  } catch {
-    // ignore mountvol failure
-  }
-
   return mounts;
 }
 
-function discoverPosixVolumeMounts(): CandidateMount[] {
-  const candidates: CandidateMount[] = [];
-  const seen = new Set<string>();
-  const parentBases =
-    process.platform === "darwin"
-      ? ["/Volumes"]
-      : ["/mnt", "/media", `/run/media/${os.userInfo().username}`];
+function discoverLinuxVolumeMounts(): CandidateMount[] {
+  const proc = Bun.spawnSync(["findmnt", "--json", "--list", "--output", "TARGET,UUID"], {
+    stdout: "pipe", stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) {
+    return [];
+  }
+  const parsed = LinuxMountsSchema.parse(JSON.parse(proc.stdout.toString("utf8")));
+  return parsed.filesystems.flatMap(({ target, uuid }) =>
+    uuid && path.isAbsolute(target) ? [{ mountRoot: path.resolve(target), osVolumeUuid: uuid }] : [],
+  );
+}
 
-  for (const base of parentBases) {
-    if (!fs.existsSync(base)) {
+function discoverMacVolumeMounts(roots: readonly string[]): CandidateMount[] {
+  const mounts: CandidateMount[] = [];
+  for (const mountRoot of roots) {
+    const disk = Bun.spawnSync(["/usr/sbin/diskutil", "info", "-plist", mountRoot], {
+      stdout: "pipe", stderr: "pipe",
+    });
+    if (disk.exitCode !== 0) {
       continue;
     }
-    try {
-      for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
-        if (!entry.isDirectory()) {
-          continue;
-        }
-        const mountRoot = path.resolve(base, entry.name);
-        if (!seen.has(mountRoot)) {
-          seen.add(mountRoot);
-          candidates.push({ mountRoot });
-        }
+    const mount = Bun.spawnSync(["/usr/bin/plutil", "-extract", "MountPoint", "raw", "-o", "-", "-"], {
+      stdin: disk.stdout, stdout: "pipe", stderr: "pipe",
+    });
+    if (mount.exitCode !== 0 || mount.stdout.toString("utf8").trim() !== mountRoot) {
+      continue;
+    }
+    const uuid = Bun.spawnSync(["/usr/bin/plutil", "-extract", "VolumeUUID", "raw", "-o", "-", "-"], {
+      stdin: disk.stdout, stdout: "pipe", stderr: "pipe",
+    });
+    if (uuid.exitCode === 0) {
+      const osVolumeUuid = uuid.stdout.toString("utf8").trim();
+      if (osVolumeUuid) {
+        mounts.push({ mountRoot, osVolumeUuid });
       }
-    } catch {
-      // ignore unreadable mount parent
     }
   }
-  return candidates;
+  return mounts;
 }
 
 function getCandidateMountRoots(env: Readonly<Record<string, string | undefined>>): CandidateMount[] {
-  const override = env.WPKG_MIRROR_SCAN_DIRS;
-  if (override !== undefined) {
-    return splitScanDirsEnv(override).map((mountRoot) => ({ mountRoot }));
+  const configuredScanDirs = env.WPKG_MIRROR_SCAN_DIRS;
+  const roots = configuredScanDirs === undefined ? undefined : splitScanDirsEnv(configuredScanDirs);
+  if (roots?.length === 0) {
+    return [];
   }
-  if (process.platform === "win32") {
-    return discoverWindowsVolumeMounts();
+  try {
+    if (process.platform === "darwin") {
+      return discoverMacVolumeMounts(roots ?? fs.readdirSync("/Volumes").map((name) => path.join("/Volumes", name)));
+    }
+    const mounts = process.platform === "win32"
+      ? discoverWindowsVolumeMounts()
+      : process.platform === "linux"
+        ? discoverLinuxVolumeMounts()
+        : [];
+    return roots === undefined
+      ? mounts
+      : mounts.filter(({ mountRoot }) => roots.some((root) => path.relative(mountRoot, root) === ""));
+  } catch {
+    return [];
   }
-  return discoverPosixVolumeMounts();
 }
 
 function resolveHddMirrorRoot(mountRoot: string): string {
@@ -397,32 +378,37 @@ function matchConfiguredHdd(
 ): MirrorDescriptor {
   const targetUuid = configured.mirror_uuid.trim().toLowerCase();
   for (const mount of mounts) {
+    const osVolumeUuid = mount.osVolumeUuid.trim().toLowerCase();
+    if (osVolumeUuid !== targetUuid) {
+      continue;
+    }
     const markerPath = path.join(mount.mountRoot, ".wpkg-mirror.json");
-    if (!fs.existsSync(markerPath)) {
-      continue;
-    }
-    let parsedMarker: unknown;
     try {
-      parsedMarker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+      if (!fs.lstatSync(markerPath).isFile()) {
+        continue;
+      }
+      const markerResult = MirrorMarkerSchema.safeParse(JSON.parse(fs.readFileSync(markerPath, "utf8")));
+      if (!markerResult.success || markerResult.data.mirror_uuid.trim().toLowerCase() !== targetUuid) {
+        continue;
+      }
+      const mirrorRoot = resolveHddMirrorRoot(mount.mountRoot);
+      const realMount = fs.realpathSync(mount.mountRoot);
+      const realMirror = fs.realpathSync(mirrorRoot);
+      if (!pathContains(realMount, realMirror) || fs.statSync(realMount).dev !== fs.statSync(realMirror).dev) {
+        continue;
+      }
+      return {
+        kind: "hdd",
+        id: configured.mirror_uuid,
+        label: configured.label ?? markerResult.data.label ?? configured.mirror_uuid,
+        online: true,
+        mountRoot: mount.mountRoot,
+        mirrorRoot,
+        osVolumeUuid,
+      };
     } catch {
-      continue;
+      // Unreadable marker or a mount disappearing during discovery is offline.
     }
-    const markerResult = MirrorMarkerSchema.safeParse(parsedMarker);
-    if (!markerResult.success) {
-      continue;
-    }
-    if (markerResult.data.mirror_uuid.trim().toLowerCase() !== targetUuid) {
-      continue;
-    }
-    return {
-      kind: "hdd",
-      id: configured.mirror_uuid,
-      label: configured.label ?? markerResult.data.label ?? configured.mirror_uuid,
-      online: true,
-      mountRoot: mount.mountRoot,
-      mirrorRoot: resolveHddMirrorRoot(mount.mountRoot),
-      ...(mount.osVolumeUuid !== undefined ? { osVolumeUuid: mount.osVolumeUuid } : {}),
-    };
   }
   return {
     kind: "hdd",
@@ -432,9 +418,47 @@ function matchConfiguredHdd(
   };
 }
 
+function pathContains(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function canonicalLocation(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch (err) {
+    const parent = path.dirname(filePath);
+    if (!isErrnoException(err) || err.code !== "ENOENT" || parent === filePath ||
+        fs.lstatSync(filePath, { throwIfNoEntry: false }) !== undefined) {
+      throw err;
+    }
+    return path.join(canonicalLocation(parent), path.basename(filePath));
+  }
+}
+
+function sameFile(a: fs.BigIntStats, b: fs.BigIntStats | undefined): boolean {
+  return b !== undefined && a.dev === b.dev && (a.ino === 0n || b.ino === 0n || a.ino === b.ino);
+}
+
+function isIndependentMirrorRoot(cacheRoot: string, mirrorRoot: string): boolean {
+  try {
+    const local = canonicalLocation(cacheRoot);
+    const mirror = canonicalLocation(mirrorRoot);
+    if (pathContains(local, mirror) || pathContains(mirror, local)) {
+      return false;
+    }
+    const mirrorStat = fs.statSync(mirror, { bigint: true, throwIfNoEntry: false });
+    return mirrorStat === undefined || (mirrorStat.isDirectory() &&
+      !sameFile(mirrorStat, fs.statSync(local, { bigint: true, throwIfNoEntry: false })));
+  } catch {
+    return false;
+  }
+}
+
 export function discoverMirrors(
   config: WpkgConfig,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  workdirsRoot = path.resolve(expandHomePath(config.defaultRoot)),
 ): MirrorDescriptor[] {
   if (config.mirrors === undefined) {
     return [];
@@ -471,7 +495,7 @@ export function discoverMirrors(
     kind: "rustfs",
     id: "rustfs",
     label: "rustfs",
-    online: rustfsOnline,
+    online: rustfsOnline && isIndependentMirrorRoot(getBlobStoreRoot(workdirsRoot), rustfsRoot),
     mirrorRoot: rustfsRoot,
     keepPath,
   });
@@ -481,24 +505,43 @@ export function discoverMirrors(
   if (hdds.length > 0) {
     const candidateMounts = getCandidateMountRoots(env);
     for (const hdd of hdds) {
-      mirrors.push(matchConfiguredHdd(hdd, candidateMounts));
+      const mirror = matchConfiguredHdd(hdd, candidateMounts);
+      mirrors.push(mirror.mirrorRoot !== undefined && !isIndependentMirrorRoot(getBlobStoreRoot(workdirsRoot), mirror.mirrorRoot)
+        ? { ...mirror, online: false }
+        : mirror);
     }
   }
 
   return mirrors;
 }
 
-export function inspectMirrorBlob(
-  mirrorBlobPath: string,
+function inspectMirrorBlob(
+  workdirsRoot: string,
+  mirror: MirrorDescriptor,
   expectedSha256: Sha256Prefixed,
   expectedSize: number,
+  otherLocalPaths: readonly string[] = [],
 ): "missing" | "verified" | "corrupt" {
-  if (!fs.existsSync(mirrorBlobPath)) {
+  if (!mirror.online || mirror.mirrorRoot === undefined) {
     return "missing";
   }
   try {
-    const stat = fs.statSync(mirrorBlobPath);
-    if (!stat.isFile() || stat.size !== expectedSize) {
+    const mirrorRoot = canonicalLocation(mirror.mirrorRoot);
+    const mirrorBlobPath = canonicalLocation(getMirrorBlobPath(mirror.mirrorRoot, expectedSha256));
+    const localBlobPath = getBlobPath(workdirsRoot, expectedSha256);
+    if (!pathContains(mirrorRoot, mirrorBlobPath) ||
+        pathContains(canonicalLocation(getBlobStoreRoot(workdirsRoot)), mirrorBlobPath) ||
+        path.relative(canonicalLocation(localBlobPath), mirrorBlobPath) === "") {
+      return "corrupt";
+    }
+    const stat = fs.statSync(mirrorBlobPath, { bigint: true, throwIfNoEntry: false });
+    if (stat === undefined) {
+      return "missing";
+    }
+    if (!stat.isFile() || stat.size !== BigInt(expectedSize) ||
+        sameFile(stat, fs.statSync(localBlobPath, { bigint: true, throwIfNoEntry: false })) ||
+        otherLocalPaths.some((file) => sameFile(stat, fs.statSync(file, { bigint: true, throwIfNoEntry: false }))) ||
+        (mirror.mountRoot !== undefined && stat.dev !== fs.statSync(mirror.mountRoot, { bigint: true }).dev)) {
       return "corrupt";
     }
     const actual = hashFileBytes(mirrorBlobPath);
@@ -511,8 +554,8 @@ export function inspectMirrorBlob(
   }
 }
 
-export function copyLocalBlobToMirror(
-  localBlobPath: string,
+function copyLocalBlobToMirror(
+  workdirsRoot: string,
   mirror: MirrorDescriptor,
   sha256: Sha256Prefixed,
   size: number,
@@ -526,7 +569,7 @@ export function copyLocalBlobToMirror(
     );
   }
   const destPath = getMirrorBlobPath(mirror.mirrorRoot, sha256);
-  const state = inspectMirrorBlob(destPath, sha256, size);
+  const state = inspectMirrorBlob(workdirsRoot, mirror, sha256, size);
   if (state === "verified") {
     return "skipped";
   }
@@ -534,7 +577,7 @@ export function copyLocalBlobToMirror(
     throw new WpkgError(
       EXIT_IO_OR_CORRUPT,
       "CORRUPT_MIRROR_BLOB",
-      `Mirror "${mirror.label}" has corrupt blob at ${destPath} (expected ${sha256}, size ${size}).`,
+      `Mirror "${mirror.label}" lacks an independent, intact copy at ${destPath} (expected ${sha256}, size ${size}).`,
       { mirrorId: mirror.id, destPath, expectedSha256: sha256, expectedSize: size },
     );
   }
@@ -542,11 +585,11 @@ export function copyLocalBlobToMirror(
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    fs.copyFileSync(localBlobPath, tmpPath);
+    fs.copyFileSync(getBlobPath(workdirsRoot, sha256), tmpPath);
     try {
       fs.renameSync(tmpPath, destPath);
     } catch (renameErr) {
-      if (inspectMirrorBlob(destPath, sha256, size) === "verified") {
+      if (inspectMirrorBlob(workdirsRoot, mirror, sha256, size) === "verified") {
         return "skipped";
       }
       throw renameErr;
@@ -580,7 +623,7 @@ export function syncManifestBlobsToMirrors(
   config: WpkgConfig,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): MirrorSyncSummary {
-  const mirrors = discoverMirrors(config, env);
+  const mirrors = discoverMirrors(config, env, workdirsRoot);
   const onlineMirrors = mirrors.filter((m) => m.online);
   if (onlineMirrors.length === 0) {
     return {
@@ -610,7 +653,7 @@ export function syncManifestBlobsToMirrors(
       continue;
     }
     for (const mirror of onlineMirrors) {
-      const action = copyLocalBlobToMirror(localBlobPath, mirror, entry.sha256, entry.size);
+      const action = copyLocalBlobToMirror(workdirsRoot, mirror, entry.sha256, entry.size);
       if (action === "copied") {
         copiedCount += 1;
         bytesCopied += entry.size;
@@ -755,17 +798,15 @@ export function listCaseSourcePackages(caseDir: string): SourcePackageRecord[] {
   return records;
 }
 
-export function isBlobVerifiedOnAnyMirror(
+function isBlobVerifiedOnAnyMirror(
+  workdirsRoot: string,
   sha256: Sha256Prefixed,
   size: number,
   onlineMirrors: readonly MirrorDescriptor[],
+  otherLocalPaths?: readonly string[],
 ): MirrorDescriptor | undefined {
   for (const mirror of onlineMirrors) {
-    if (!mirror.online || mirror.mirrorRoot === undefined) {
-      continue;
-    }
-    const mirrorPath = getMirrorBlobPath(mirror.mirrorRoot, sha256);
-    if (inspectMirrorBlob(mirrorPath, sha256, size) === "verified") {
+    if (inspectMirrorBlob(workdirsRoot, mirror, sha256, size, otherLocalPaths) === "verified") {
       return mirror;
     }
   }
@@ -863,7 +904,7 @@ export function pushBlobs(options: {
     targetCases = resolved.caseDirs;
   }
 
-  const mirrors = discoverMirrors(options.config, env);
+  const mirrors = discoverMirrors(options.config, env, workdirsRoot);
   const onlineMirrors = mirrors.filter((m) => m.online);
   if (onlineMirrors.length === 0) {
     throw new WpkgError(
@@ -874,13 +915,7 @@ export function pushBlobs(options: {
     );
   }
 
-  interface BlobTargetItem {
-    readonly sha256: Sha256Prefixed;
-    readonly size: number;
-    readonly localPath: string;
-  }
-
-  const items: BlobTargetItem[] = [];
+  const items: Pick<TreeEntry, "sha256" | "size">[] = [];
   if (scope === "global") {
     for (const local of scanLocalBlobs(workdirsRoot)) {
       const verified = hashFileBytes(local.blobPath);
@@ -892,7 +927,7 @@ export function pushBlobs(options: {
           { blobPath: local.blobPath },
         );
       }
-      items.push({ sha256: local.sha256, size: verified.size, localPath: local.blobPath });
+      items.push({ sha256: local.sha256, size: verified.size });
     }
   } else {
     const seen = new Set<string>();
@@ -905,7 +940,7 @@ export function pushBlobs(options: {
           seen.add(out.sha256);
           const localPath = getBlobPath(workdirsRoot, out.sha256);
           if (!fs.existsSync(localPath)) {
-            const onMirror = isBlobVerifiedOnAnyMirror(out.sha256, out.size, onlineMirrors);
+            const onMirror = isBlobVerifiedOnAnyMirror(workdirsRoot, out.sha256, out.size, onlineMirrors);
             if (onMirror !== undefined) {
               continue;
             }
@@ -916,7 +951,7 @@ export function pushBlobs(options: {
               { pkgId: pkg.manifest.pkg_id, sha256: out.sha256 },
             );
           }
-          items.push({ sha256: out.sha256, size: out.size, localPath });
+          items.push(out);
         }
       }
     }
@@ -928,7 +963,7 @@ export function pushBlobs(options: {
 
   for (const item of items) {
     for (const mirror of onlineMirrors) {
-      const action = copyLocalBlobToMirror(item.localPath, mirror, item.sha256, item.size);
+      const action = copyLocalBlobToMirror(workdirsRoot, mirror, item.sha256, item.size);
       if (action === "copied") {
         copiedBlobs += 1;
         bytesCopied += item.size;
@@ -960,7 +995,7 @@ export function getBlobStatus(options: {
   const localBlobs = scanLocalBlobs(workdirsRoot);
   const localBytes = localBlobs.reduce((sum, item) => sum + item.size, 0);
 
-  const mirrors = discoverMirrors(options.config, env);
+  const mirrors = discoverMirrors(options.config, env, workdirsRoot);
   const onlineMirrors = mirrors.filter((m) => m.online);
 
   let unsyncedBlobCount = 0;
@@ -968,7 +1003,7 @@ export function getBlobStatus(options: {
     unsyncedBlobCount = localBlobs.length;
   } else {
     for (const blob of localBlobs) {
-      if (isBlobVerifiedOnAnyMirror(blob.sha256, blob.size, onlineMirrors) === undefined) {
+      if (isBlobVerifiedOnAnyMirror(workdirsRoot, blob.sha256, blob.size, onlineMirrors) === undefined) {
         unsyncedBlobCount += 1;
       }
     }
@@ -1113,7 +1148,7 @@ export function pruneBlobs(options: {
       : (options.config.blobCache?.budgetBytes ?? DEFAULT_BLOB_CACHE_BUDGET_BYTES);
 
   const scopedCaseDir =
-    options.caseOption !== undefined ? resolveCaseDir(options.caseOption, options.cwd) : undefined;
+    options.caseOption !== undefined ? fs.realpathSync(resolveCaseDir(options.caseOption, options.cwd)) : undefined;
   const workdirsRoot =
     scopedCaseDir !== undefined
       ? path.resolve(scopedCaseDir, "..", "..")
@@ -1126,7 +1161,7 @@ export function pruneBlobs(options: {
     scopedCaseDir !== undefined
       ? allLocalBlobs.filter((b) =>
           (refsBySha.get(b.sha256) ?? []).some(
-            (ref) => ref.caseDir === scopedCaseDir && fs.existsSync(ref.outFilePath),
+            (ref) => path.relative(ref.caseDir, scopedCaseDir) === "" && fs.existsSync(ref.outFilePath),
           ),
         )
       : allLocalBlobs;
@@ -1149,11 +1184,11 @@ export function pruneBlobs(options: {
     };
   }
 
-  const mirrors = discoverMirrors(options.config, env);
+  const mirrors = discoverMirrors(options.config, env, workdirsRoot);
   const onlineMirrors = mirrors.filter((m) => m.online);
 
   // Oldest atime first, then mtime, then hex tiebreaker
-  const sorted = [...candidateBlobs].sort((a, b) => {
+  candidateBlobs.sort((a, b) => {
     if (a.atimeMs !== b.atimeMs) {
       return a.atimeMs - b.atimeMs;
     }
@@ -1168,23 +1203,26 @@ export function pruneBlobs(options: {
   let evictedBytes = 0;
   let unlinkedHardlinks = 0;
   let blockedUnmirroredCount = 0;
+  let retainedSharedCount = 0;
   const dehydratedPkgDirs = new Set<string>();
 
-  for (const blob of sorted) {
+  for (const blob of candidateBlobs) {
     if (remainingBytes <= budgetBytes) {
       break;
     }
 
-    // HARD SAFETY INVARIANT: never evict unless exact sha256 + size verified on >= 1 online mirror
-    const verifiedMirror = isBlobVerifiedOnAnyMirror(blob.sha256, blob.size, onlineMirrors);
+    const refs = refsBySha.get(blob.sha256) ?? [];
+    // A mirror must persist as an independent copy after every selected local link is removed.
+    const verifiedMirror = isBlobVerifiedOnAnyMirror(
+      workdirsRoot, blob.sha256, blob.size, onlineMirrors, refs.map((ref) => ref.outFilePath),
+    );
     if (verifiedMirror === undefined) {
       blockedUnmirroredCount += 1;
       continue;
     }
 
-    const refs = refsBySha.get(blob.sha256) ?? [];
     const targetRefs =
-      scopedCaseDir !== undefined ? refs.filter((r) => r.caseDir === scopedCaseDir) : refs;
+      scopedCaseDir !== undefined ? refs.filter((r) => path.relative(r.caseDir, scopedCaseDir) === "") : refs;
 
     for (const ref of targetRefs) {
       if (fs.existsSync(ref.outFilePath)) {
@@ -1196,18 +1234,23 @@ export function pruneBlobs(options: {
 
     const otherCaseStillUsesBlob =
       scopedCaseDir !== undefined &&
-      refs.some((r) => r.caseDir !== scopedCaseDir && fs.existsSync(r.outFilePath));
-
-    if (!otherCaseStillUsesBlob && fs.existsSync(blob.blobPath)) {
-      unlinkReadOnlySafe(blob.blobPath);
+      refs.some((r) => path.relative(r.caseDir, scopedCaseDir) !== "" && fs.existsSync(r.outFilePath));
+    const cacheStat = fs.statSync(blob.blobPath, { throwIfNoEntry: false });
+    if (otherCaseStillUsesBlob || (cacheStat !== undefined && cacheStat.nlink > 1)) {
+      retainedSharedCount += 1;
+      continue;
     }
+    if (cacheStat === undefined) {
+      continue;
+    }
+    unlinkReadOnlySafe(blob.blobPath);
 
     evictedBlobs += 1;
     evictedBytes += blob.size;
     remainingBytes -= blob.size;
   }
 
-  if (evictedBlobs === 0 && blockedUnmirroredCount > 0) {
+  if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0) {
     throw new WpkgError(
       EXIT_PRECONDITION,
       "PRUNE_UNMIRRORED_REFUSED",
@@ -1223,12 +1266,18 @@ export function pruneBlobs(options: {
   }
 
   const advisories: string[] = [];
-  let status: "pruned" | "partial" = "pruned";
-  if (remainingBytes > budgetBytes && blockedUnmirroredCount > 0) {
-    status = "partial";
-    advisories.push(
-      `Skipped ${blockedUnmirroredCount} un-mirrored/unverified blob(s) to prevent data loss (${remainingBytes} bytes remain vs ${budgetBytes} byte budget). Run \`wpkg blob push\` when a mirror is online.`,
-    );
+  const status = remainingBytes <= budgetBytes ? "pruned" : "partial";
+  if (status === "partial") {
+    if (blockedUnmirroredCount > 0) {
+      advisories.push(
+        `Skipped ${blockedUnmirroredCount} un-mirrored/unverified blob(s) to prevent data loss (${remainingBytes} bytes remain vs ${budgetBytes} byte budget). Run \`wpkg blob push\` when a mirror is online.`,
+      );
+    }
+    if (retainedSharedCount > 0) {
+      advisories.push(
+        `Retained ${retainedSharedCount} shared cache blob(s) still linked or used outside the prune scope (${remainingBytes} bytes remain vs ${budgetBytes} byte budget).`,
+      );
+    }
   }
 
   return {
@@ -1291,7 +1340,7 @@ export function rehydratePackageIfNeeded(
   let onlineMirrorsCache: MirrorDescriptor[] | undefined;
   const getOnlineMirrors = (): MirrorDescriptor[] => {
     if (onlineMirrorsCache === undefined) {
-      onlineMirrorsCache = discoverMirrors(config, env).filter((m) => m.online);
+      onlineMirrorsCache = discoverMirrors(config, env, resolvedRoot).filter((m) => m.online);
     }
     return onlineMirrorsCache;
   };
@@ -1328,7 +1377,7 @@ export function rehydratePackageIfNeeded(
           continue;
         }
         const candidatePath = getMirrorBlobPath(mirror.mirrorRoot, out.sha256);
-        const state = inspectMirrorBlob(candidatePath, out.sha256, out.size);
+        const state = inspectMirrorBlob(resolvedRoot, mirror, out.sha256, out.size);
         if (state === "verified") {
           verifiedMirrorPath = candidatePath;
           break;
@@ -1355,7 +1404,7 @@ export function rehydratePackageIfNeeded(
         );
       }
 
-      const stored = storeBlobFromFile(resolvedRoot, verifiedMirrorPath);
+      const stored = storeBlobFromFile(resolvedRoot, verifiedMirrorPath, out);
       if (!stored.alreadyExisted) {
         pulledBlobs += 1;
       }

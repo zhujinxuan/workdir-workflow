@@ -1,0 +1,243 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+import { CliEnvelopeSchema, type CliEnvelope, type WpkgExitCode } from "../src/schemas/cli.ts";
+import {
+  DeliverResultSchema,
+  DeliveryYamlSchema,
+  DispatchResultSchema,
+  PackDeliveryResultSchema,
+  type DeliverResult,
+} from "../src/schemas/delivery.ts";
+import { DraftCreateResultSchema, SealResultSchema, type SealResult } from "../src/schemas/draft.ts";
+import { PackageManifestSchema } from "../src/schemas/package.ts";
+import { TimelineSchema } from "../src/schemas/viewer.ts";
+import { startViewer } from "../src/viewer/server.ts";
+
+const cli = path.join(import.meta.dir, "..", "src", "cli", "wpkg.ts");
+const payload = "actual bytes for the recipient\n";
+
+interface Fixture {
+  readonly build: SealResult;
+  readonly delivery: DeliverResult;
+  readonly pack: (...flags: string[]) => string[];
+  readonly dispatch: (recipient: string, ...flags: string[]) => string[];
+  readonly project: (args: string[], exit?: WpkgExitCode) => CliEnvelope;
+  readonly concurrently: (args: string[][]) => Promise<CliEnvelope[]>;
+  readonly ledger: () => string;
+  readonly projectDir: string;
+}
+
+function setup(root: string): Fixture {
+  const workdirs = path.join(root, "workdirs");
+  fs.mkdirSync(workdirs);
+  const config = path.join(root, "config.json");
+  fs.writeFileSync(config, JSON.stringify({ defaultRoot: workdirs }));
+  const cmd = (args: string[]) => [process.execPath, cli, ...args, "--config", config, "--json"];
+  const options = { cwd: root, stdout: "pipe", stderr: "pipe" } as const;
+  const decode = (status: number, stdout: string, stderr: string, expected: WpkgExitCode) => {
+    if (status !== expected) throw new Error(`Expected exit ${expected}, got ${status}: ${stdout}\n${stderr}`);
+    const result = CliEnvelopeSchema.parse(JSON.parse(stdout));
+    expect(result.exitCode).toBe(expected);
+    return result;
+  };
+  const run = (args: string[], exit: WpkgExitCode = 0) => {
+    const result = Bun.spawnSync(cmd(args), options);
+    return decode(result.exitCode, result.stdout.toString(), result.stderr.toString(), exit);
+  };
+  const projectArgs = (args: string[]) => ["project", ...args, "--project", "fixture"];
+  const project = (args: string[], exit: WpkgExitCode = 0) => run(projectArgs(args), exit);
+  const concurrently = async (args: string[][]) => {
+    const procs = args.map((arg) => Bun.spawn(cmd(projectArgs(arg)), options));
+    return Promise.all(procs.map(async (proc) => {
+      const [status, stdout, stderr] = await Promise.all([
+        proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+      ]);
+      return decode(status, stdout, stderr, 0);
+    }));
+  };
+  run(["case", "new", "source", "--project", "fixture"]);
+  const projectDir = path.join(workdirs, "fixture");
+  const [caseFolder] = fs.readdirSync(projectDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  if (caseFolder === undefined) throw new Error("Case was not created");
+  const caseDir = path.join(projectDir, caseFolder.name);
+  const draft = DraftCreateResultSchema.parse(run([
+    "pkg", "draft", "new", "report", "--case", caseDir, "--role", "build", "--mode", "scripted",
+  ]).data);
+  fs.writeFileSync(path.join(draft.draftDir, "scripts", "run.ts"), `
+    import fs from "node:fs";
+    import path from "node:path";
+    const context = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT, "utf8"));
+    fs.writeFileSync(path.join(context.out_dir, "report.txt"), ${JSON.stringify(payload)});
+  `);
+  fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+    schema: "workdir-pkg-spec/v5", role: "build", inputs: {}, params: {},
+    impl: { mode: "scripted", runtime: { kind: "system", name: "bun", version: "1.x" }, entrypoint: ["bun", "scripts/run.ts"] },
+  }));
+  const build = SealResultSchema.parse(run(["pkg", "seal", draft.draftId, "--case", caseDir]).data);
+  const delivery = DeliverResultSchema.parse(project([
+    "deliver", "create", build.pkgId, "--slug", "bundle", "--title", "Recipient report",
+  ]).data);
+  const pack = (...flags: string[]) => ["deliver", "pack", delivery.folderName, ...flags];
+  const dispatch = (recipient: string, ...flags: string[]) => [
+    "dispatch", delivery.folderName, "--channel", "email", "--recipient", recipient, "--operator", "Analyst", ...flags,
+  ];
+  const ledger = () => fs.readFileSync(delivery.deliveryYamlPath, "utf8");
+  return { build, delivery, pack, dispatch, project, concurrently, ledger, projectDir };
+}
+
+async function withFixture(perform: (fixture: Fixture, root: string) => void | Promise<void>) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-delivery-review-"));
+  try {
+    await perform(setup(root), root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("Pack refuses destinations that could write Store or Project evidence, including linked ancestors", async () => {
+  await withFixture(({ build, delivery, pack, project, ledger }, root) => {
+    const originalLedger = ledger();
+    const artifact = path.join(build.storeDir, "out", "report.txt");
+    const missingArtifact = path.join(delivery.deliverableLink, "nested", "archive.zip");
+    const alias = path.join(root, "project-alias");
+    const linkKind = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(delivery.deliveryDir, alias, linkKind);
+    const missingEvidence = path.join(alias, "receipt.zip");
+    for (const dest of [artifact, delivery.deliveryYamlPath, missingArtifact, missingEvidence]) {
+      expect(project(pack("--dest", dest), 3).error?.code).toBe("PACK_DESTINATION_PROTECTED");
+    }
+    expect(fs.readFileSync(artifact, "utf8")).toBe(payload);
+    expect(ledger()).toBe(originalLedger);
+    expect(fs.existsSync(path.dirname(missingArtifact))).toBe(false);
+    expect(fs.existsSync(missingEvidence)).toBe(false);
+
+    fs.symlinkSync(path.dirname(artifact), path.join(delivery.deliveryDir, "outbound"), linkKind);
+    expect(project(pack(), 3).error?.code).toBe("PACK_DESTINATION_PROTECTED");
+    expect(fs.readdirSync(path.dirname(artifact))).toEqual(["report.txt"]);
+
+    const external = path.join(root, "outside.zip");
+    fs.writeFileSync(external, "prior evidence");
+    expect(project(pack("--dest", external), 3).error?.code).toBe("PACK_DESTINATION_EXISTS");
+    expect(fs.readFileSync(external, "utf8")).toBe("prior evidence");
+    const exportPath = path.join(root, "external", "new-bundle.zip");
+    const archive = PackDeliveryResultSchema.parse(project(pack("--dest", exportPath)).data);
+    const unpack = Bun.spawnSync(["7z", "x", "-so", archive.bundleAbsPath, "deliverable/report.txt"]);
+    expect(unpack.exitCode).toBe(0);
+    expect(unpack.stdout.toString()).toBe(payload);
+    expect(archive.fileCount).toBe(1);
+    expect(ledger()).toBe(originalLedger);
+  });
+});
+
+test("Only explicit dispatches append send facts; packed bytes and existing receipts are never overwritten", async () => {
+  await withFixture(async ({ delivery, pack, dispatch, project, concurrently, ledger }, root) => {
+    const originalLedger = ledger();
+    project(pack("--channel", "email", "--recipient", "Someone", "--operator", "Analyst"), 2);
+    expect(ledger()).toBe(originalLedger);
+    const bundle = PackDeliveryResultSchema.parse(project(pack()).data);
+    const bytes = fs.readFileSync(bundle.bundleAbsPath);
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    expect(bundle.bundleSha256).toBe(digest);
+    expect(ledger()).toBe(originalLedger);
+
+    expect(project(dispatch("No archive", "--include-verify"), 2).error?.code).toBe("INVALID_USAGE");
+    expect(project(dispatch("Missing archive", "--bundle", "missing.zip"), 3).error?.code).toBe("BUNDLE_NOT_FOUND");
+    expect(project(dispatch("Not an archive", "--bundle", delivery.deliveryYamlPath), 3).error?.code).toBe("BUNDLE_NOT_ARCHIVE");
+    const frozen = path.join(root, "frozen-send");
+    fs.mkdirSync(frozen);
+    fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "schema: v4\n");
+    fs.writeFileSync(path.join(frozen, "sent.zip"), bytes);
+    const alias = path.join(root, "send-alias");
+    fs.symlinkSync(frozen, alias, process.platform === "win32" ? "junction" : "dir");
+    for (const directory of [frozen, alias]) {
+      expect(project(dispatch("Frozen archive", "--bundle", path.join(directory, "sent.zip")), 2).error?.code)
+        .toBe("FROZEN_V1_V4_WORKTREE");
+    }
+    expect(ledger()).toBe(originalLedger);
+    const first = DispatchResultSchema.parse(project(dispatch("Original co-op", "--bundle", bundle.bundleAbsPath)).data);
+    expect(first.dispatch).toMatchObject({ id: "d01", bundle_file: bundle.bundleFile, bundle_sha256: digest, included_verify: false });
+    expect(project(dispatch("Contradictory evidence", "--bundle", bundle.bundleAbsPath, "--include-verify"), 3).error?.code)
+      .toBe("BUNDLE_FACT_MISMATCH");
+
+    const simultaneous = await concurrently([
+      dispatch("North team"),
+      dispatch("South team"),
+      ["retitle", `delivery:${delivery.folderName}`, "New display title"],
+    ]);
+    const newRecords = simultaneous.slice(0, 2).map((result) => DispatchResultSchema.parse(result.data).dispatch);
+    expect(newRecords.map((entry) => entry.id).sort()).toEqual(["d02", "d03"]);
+    const ledgerAfterSends = ledger();
+    const parsed = DeliveryYamlSchema.parse(YAML.parse(ledgerAfterSends));
+    expect(parsed.title).toBe("New display title");
+    expect(parsed.dispatches).toEqual([first.dispatch, ...newRecords.sort((a, b) => a.id.localeCompare(b.id))]);
+
+    project(pack("--dispatch-id", "d01"), 2);
+    expect(project(pack(), 3).error?.code).toBe("PACK_DESTINATION_EXISTS");
+    expect(fs.readFileSync(bundle.bundleAbsPath)).toEqual(bytes);
+    fs.appendFileSync(bundle.bundleAbsPath, "different bytes");
+    expect(project(dispatch("Changed archive", "--bundle", bundle.bundleAbsPath), 3).error?.code).toBe("BUNDLE_FACT_MISMATCH");
+    expect(ledger()).toBe(ledgerAfterSends);
+    fs.rmSync(bundle.bundleAbsPath);
+    expect(project(pack(), 3).error?.code).toBe("PACK_DESTINATION_RECORDED");
+    expect(fs.existsSync(bundle.bundleAbsPath)).toBe(false);
+    expect(ledger()).toBe(ledgerAfterSends);
+  });
+});
+
+test("Repair Links refuses a manifest with a correct claimed ID but different identity", async () => {
+  await withFixture(({ build, delivery, project }) => {
+    const manifestPath = path.join(build.storeDir, "manifest.json");
+    const original = fs.readFileSync(manifestPath, "utf8");
+    const manifest = PackageManifestSchema.parse(JSON.parse(original));
+    fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, identity: { ...manifest.identity, params: { fabricated: true } } }));
+    if (process.platform === "win32") fs.rmdirSync(delivery.deliverableLink);
+    else fs.unlinkSync(delivery.deliverableLink);
+
+    expect(project(["repair-links"], 3).error?.code).toBe("LINK_TARGET_MISMATCH");
+    expect(fs.existsSync(delivery.deliverableLink)).toBe(false);
+    fs.writeFileSync(manifestPath, original);
+    project(["repair-links"]);
+    expect(fs.readFileSync(path.join(delivery.deliverableLink, "report.txt"), "utf8")).toBe(payload);
+
+    if (process.platform === "win32") fs.rmdirSync(delivery.deliverableLink);
+    else fs.unlinkSync(delivery.deliverableLink);
+    const frozen = path.join(path.dirname(build.storeDir), "frozen");
+    fs.mkdirSync(frozen);
+    fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "schema: v4\n");
+    fs.symlinkSync(frozen, delivery.deliverableLink, process.platform === "win32" ? "junction" : "dir");
+    expect(project(["repair-links"], 2).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    expect(fs.realpathSync(delivery.deliverableLink)).toBe(fs.realpathSync(frozen));
+  });
+});
+
+test("Viewer still shows authored timeline chapters and links them to Deliveries", async () => {
+  await withFixture(async ({ delivery, projectDir }) => {
+    const directory = path.join(projectDir, "registry");
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, "timeline.md");
+    const story = [
+      "\uFEFF## 2026-10 — Design accepted",
+      `[Recipient report](../deliveries/${delivery.folderName})`,
+      "```md", "## 2026-10-07 — Sample heading", "```", "",
+      "## 2026-11-12 — Field handoff", "Field team received the report.",
+    ].join("\r\n");
+    fs.writeFileSync(file, story);
+    const viewer = startViewer({ projectDir, port: 0 });
+    try {
+      const response = await fetch(new URL("/api/timeline", viewer.url));
+      expect(response.status).toBe(200);
+      const timeline = TimelineSchema.parse(await response.json());
+      expect(timeline.chapters.map(({ title, deliveryRefs }) => [title, deliveryRefs])).toEqual([
+        ["Design accepted", [delivery.folderName]], ["Field handoff", []],
+      ]);
+      expect(timeline.deliveries[0]?.chapterLines).toEqual([1]);
+      expect(fs.readFileSync(file, "utf8")).toBe(story);
+    } finally {
+      await viewer.stop(true);
+    }
+  });
+});

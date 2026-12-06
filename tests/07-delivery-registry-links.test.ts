@@ -4,9 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
+import { DraftCreateResultSchema, SealResultSchema } from "../src/schemas/draft.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
-import { DeliveryYamlSchema, SlotYamlSchema, TimelineEntrySchema } from "../src/schemas/delivery.ts";
-import { parseTimelineMarkdown } from "../src/core/delivery.ts";
+import { DeliverResultSchema, DeliveryYamlSchema, DispatchResultSchema, PackDeliveryResultSchema, RepairLinksResultSchema, RetitleResultSchema, SlotListResultSchema, SlotSetResultSchema, SlotYamlSchema, TimelineEntrySchema } from "../src/schemas/delivery.ts";
+import { parseTimelineMarkdown } from "../src/core/timeline.ts";
 import { resolvePkgRef } from "../src/core/store.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -56,7 +59,7 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
     throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
   const env = parseEnvelope(res.stdout);
-  const data = env.data as { caseDir: string };
+  const data = CaseNewResultSchema.parse(env.data);
   return data.caseDir;
 }
 
@@ -77,11 +80,7 @@ function ingestSource(
   if (res.exitCode !== 0) {
     throw new Error(`pkg ingest failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  const data = parseEnvelope(res.stdout).data as {
-    pkgId: string;
-    dirName: string;
-    storeDir: string;
-  };
+  const data = IngestResultSchema.parse(parseEnvelope(res.stdout).data);
   return data;
 }
 
@@ -118,7 +117,7 @@ function sealScriptedPackage(
   if (newRes.exitCode !== 0) {
     throw new Error(`draft new failed (${newRes.exitCode}): ${newRes.stdout}\n${newRes.stderr}`);
   }
-  const draftData = parseEnvelope(newRes.stdout).data as { draftId: string; draftDir: string };
+  const draftData = DraftCreateResultSchema.parse(parseEnvelope(newRes.stdout).data);
 
   fs.writeFileSync(
     path.join(draftData.draftDir, "scripts", "run.ts"),
@@ -145,11 +144,7 @@ function sealScriptedPackage(
   if (sealRes.exitCode !== 0) {
     throw new Error(`pkg seal failed (${sealRes.exitCode}): ${sealRes.stdout}\n${sealRes.stderr}`);
   }
-  const sealed = parseEnvelope(sealRes.stdout).data as {
-    pkgId: string;
-    dirName: string;
-    storeDir: string;
-  };
+  const sealed = SealResultSchema.parse(parseEnvelope(sealRes.stdout).data);
   return sealed;
 }
 
@@ -279,13 +274,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "index.html"), "<h1>OK</h1>", "utf8");
     expect(deliverRes.exitCode).toBe(0);
     const deliverEnv = parseEnvelope(deliverRes.stdout);
     expect(deliverEnv.ok).toBe(true);
-    const deliverData = deliverEnv.data as {
-      folderName: string;
-      deliveryDir: string;
-      deliverableLink: string;
-      linkKind: "symlink" | "junction";
-      delivery: unknown;
-    };
+    const deliverData = DeliverResultSchema.parse(deliverEnv.data);
     expect(deliverData.folderName).toMatch(/^\d{4}-\d{2}-\d{2}-uh20338-r1$/);
     expect(deliverData.folderName.length).toBeLessThanOrEqual(40);
     expect(fs.lstatSync(deliverData.deliverableLink).isSymbolicLink()).toBe(true);
@@ -426,10 +415,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "qa.html"), "<html>verified</html>", "ut
       { cwd: tmp },
     );
     expect(deliverRes.exitCode).toBe(0);
-    const deliverData = parseEnvelope(deliverRes.stdout).data as {
-      folderName: string;
-      deliveryDir: string;
-    };
+    const deliverData = DeliverResultSchema.parse(parseEnvelope(deliverRes.stdout).data);
 
     const attachRes = runWpkg(
       [
@@ -450,7 +436,18 @@ fs.writeFileSync(path.join(ctx.out_dir, "qa.html"), "<html>verified</html>", "ut
     );
     expect(attachRes.exitCode).toBe(0);
 
-    // 1-to-N dispatch: d01 then d02
+    const ledgerPath = path.join(deliverData.deliveryDir, "delivery.yaml");
+    const beforePack = fs.readFileSync(ledgerPath);
+    const pack = (includeVerify = false) => PackDeliveryResultSchema.parse(parseEnvelope(runWpkg([
+      "project", "deliver", "pack", deliverData.folderName, "--project", "kangping", "--json", "--config", configPath,
+      ...(includeVerify ? ["--include-verify"] : []),
+    ], { cwd: tmp }).stdout).data);
+    const pkg8 = buildPkg.pkgId.slice(7, 15);
+    const packDefault = pack();
+    const packVerify = pack(true);
+    expect(fs.readFileSync(ledgerPath)).toEqual(beforePack);
+
+    // Record the actual sends after packing; sending d02 needs no archive.
     const d1Res = runWpkg(
       [
         "project",
@@ -464,6 +461,8 @@ fs.writeFileSync(path.join(ctx.out_dir, "qa.html"), "<html>verified</html>", "ut
         "zhu_j",
         "--note",
         "初版交付",
+        "--bundle",
+        packDefault.bundleAbsPath,
         "--project",
         "kangping",
         "--json",
@@ -473,7 +472,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "qa.html"), "<html>verified</html>", "ut
       { cwd: tmp },
     );
     expect(d1Res.exitCode).toBe(0);
-    const d1Data = parseEnvelope(d1Res.stdout).data as { dispatch: { id: string } };
+    const d1Data = DispatchResultSchema.parse(parseEnvelope(d1Res.stdout).data);
     expect(d1Data.dispatch.id).toBe("d01");
 
     const d2Res = runWpkg(
@@ -496,38 +495,11 @@ fs.writeFileSync(path.join(ctx.out_dir, "qa.html"), "<html>verified</html>", "ut
       { cwd: tmp },
     );
     expect(d2Res.exitCode).toBe(0);
-    const d2Data = parseEnvelope(d2Res.stdout).data as { dispatch: { id: string } };
+    const d2Data = DispatchResultSchema.parse(parseEnvelope(d2Res.stdout).data);
     expect(d2Data.dispatch.id).toBe("d02");
 
-    // Pack default (deliverable/ only, attaching bundle metadata onto d01)
-    const pkg8 = buildPkg.pkgId.slice("sha256:".length, "sha256:".length + 8);
-    const packDefaultRes = runWpkg(
-      [
-        "project",
-        "deliver",
-        "pack",
-        deliverData.folderName,
-        "--dispatch-id",
-        "d01",
-        "--project",
-        "kangping",
-        "--json",
-        "--config",
-        configPath,
-      ],
-      { cwd: tmp },
-    );
-    expect(packDefaultRes.exitCode).toBe(0);
-    const packDefault = parseEnvelope(packDefaultRes.stdout).data as {
-      bundleFile: string;
-      bundleAbsPath: string;
-      bundleSha256: string;
-      includedVerify: boolean;
-      dispatchId?: string;
-    };
     expect(packDefault.bundleFile).toBe(`outbound/${deliverData.folderName}-${pkg8}.zip`);
     expect(packDefault.includedVerify).toBe(false);
-    expect(packDefault.dispatchId).toBe("d01");
     expect(fs.existsSync(packDefault.bundleAbsPath)).toBe(true);
 
     const actualDefaultSha = `sha256:${crypto
@@ -552,41 +524,15 @@ fs.writeFileSync(path.join(ctx.out_dir, "qa.html"), "<html>verified</html>", "ut
     expect(fs.lstatSync(path.join(extractDefaultDir, "deliverable")).isSymbolicLink()).toBe(false);
     expect(fs.existsSync(path.join(extractDefaultDir, "verification"))).toBe(false);
 
-    // Pack with --include-verify + inline dispatch flags -> creates d03 and +verify.zip
-    const packVerifyRes = runWpkg(
-      [
-        "project",
-        "deliver",
-        "pack",
-        deliverData.folderName,
-        "--include-verify",
-        "--channel",
-        "portal",
-        "--recipient",
-        "业主审核",
-        "--operator",
-        "zhu_j",
-        "--note",
-        "含校核附件",
-        "--project",
-        "kangping",
-        "--json",
-        "--config",
-        configPath,
-      ],
-      { cwd: tmp },
-    );
-    expect(packVerifyRes.exitCode).toBe(0);
-    const packVerify = parseEnvelope(packVerifyRes.stdout).data as {
-      bundleFile: string;
-      bundleAbsPath: string;
-      bundleSha256: string;
-      includedVerify: boolean;
-      dispatchId?: string;
-    };
+    const d3Res = runWpkg([
+      "project", "dispatch", deliverData.folderName, "--project", "kangping",
+      "--channel", "portal", "--recipient", "业主审核", "--operator", "zhu_j", "--note", "含校核附件",
+      "--bundle", packVerify.bundleAbsPath, "--include-verify", "--json", "--config", configPath,
+    ], { cwd: tmp });
+    expect(d3Res.exitCode).toBe(0);
+    expect(DispatchResultSchema.parse(parseEnvelope(d3Res.stdout).data).dispatch.id).toBe("d03");
     expect(packVerify.bundleFile).toBe(`outbound/${deliverData.folderName}-${pkg8}+verify.zip`);
     expect(packVerify.includedVerify).toBe(true);
-    expect(packVerify.dispatchId).toBe("d03");
 
     const actualVerifySha = `sha256:${crypto
       .createHash("sha256")
@@ -655,12 +601,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "report.txt"), "survivor-payload", "utf8
       { cwd: tmp },
     );
     expect(symDeliverRes.exitCode).toBe(0);
-    const symData = parseEnvelope(symDeliverRes.stdout).data as {
-      folderName: string;
-      linkKind: string;
-      usedFallback: boolean;
-      deliverableLink: string;
-    };
+    const symData = DeliverResultSchema.parse(parseEnvelope(symDeliverRes.stdout).data);
     expect(symData.linkKind).toBe("symlink");
     expect(symData.usedFallback).toBe(false);
     expect(path.isAbsolute(fs.readlinkSync(symData.deliverableLink))).toBe(false);
@@ -682,12 +623,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "report.txt"), "survivor-payload", "utf8
       { cwd: tmp, env: { WPKG_FORCE_JUNCTION: "1" } },
     );
     expect(juncDeliverRes.exitCode).toBe(0);
-    const juncData = parseEnvelope(juncDeliverRes.stdout).data as {
-      folderName: string;
-      linkKind: string;
-      usedFallback: boolean;
-      deliverableLink: string;
-    };
+    const juncData = DeliverResultSchema.parse(parseEnvelope(juncDeliverRes.stdout).data);
     expect(juncData.linkKind).toBe("junction");
     expect(juncData.usedFallback).toBe(true);
     expect(path.isAbsolute(fs.readlinkSync(juncData.deliverableLink))).toBe(true);
@@ -736,12 +672,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "report.txt"), "survivor-payload", "utf8
       { cwd: tmp },
     );
     expect(repairRes.exitCode).toBe(0);
-    const repairData = parseEnvelope(repairRes.stdout).data as {
-      checkedCount: number;
-      repairedCount: number;
-      createdCount: number;
-      unchangedCount: number;
-    };
+    const repairData = RepairLinksResultSchema.parse(parseEnvelope(repairRes.stdout).data);
     expect(repairData.checkedCount).toBe(2);
     expect(repairData.repairedCount).toBe(1);
     expect(repairData.unchangedCount).toBe(1);
@@ -888,11 +819,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "ok.txt"), "ok", "utf8");
       { cwd: tmp },
     );
     expect(slotSrcRes.exitCode).toBe(0);
-    const slotSrcData = parseEnvelope(slotSrcRes.stdout).data as {
-      slotDir: string;
-      outLink: string;
-      slotData: unknown;
-    };
+    const slotSrcData = SlotSetResultSchema.parse(parseEnvelope(slotSrcRes.stdout).data);
     const slotYaml1 = SlotYamlSchema.parse(slotSrcData.slotData);
     expect(slotYaml1.slot).toBe("main-baseline");
     expect(slotYaml1.pkg_id).toBe(src.pkgId);
@@ -918,8 +845,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "ok.txt"), "ok", "utf8");
       { cwd: tmp },
     );
     expect(deliverRes.exitCode).toBe(0);
-    const deliverFolder = (parseEnvelope(deliverRes.stdout).data as { folderName: string })
-      .folderName;
+    const deliverFolder = DeliverResultSchema.parse(parseEnvelope(deliverRes.stdout).data).folderName;
 
     const slotBuildRes = runWpkg(
       [
@@ -954,9 +880,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "ok.txt"), "ok", "utf8");
       { cwd: tmp },
     );
     expect(listRes.exitCode).toBe(0);
-    const listData = parseEnvelope(listRes.stdout).data as {
-      slots: Array<{ slot: string; linkHealthy: boolean; slotData: { pkg_id: string } }>;
-    };
+    const listData = SlotListResultSchema.parse(parseEnvelope(listRes.stdout).data);
     expect(listData.slots).toHaveLength(1);
     expect(listData.slots[0]?.slot).toBe("main-baseline");
     expect(listData.slots[0]?.linkHealthy).toBe(true);
@@ -979,9 +903,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "ok.txt"), "ok", "utf8");
       { cwd: tmp },
     );
     expect(redeliverRes.exitCode).toBe(0);
-    const redeliverData = parseEnvelope(redeliverRes.stdout).data as {
-      delivery: { build: { pkg_id: string } };
-    };
+    const redeliverData = DeliverResultSchema.parse(parseEnvelope(redeliverRes.stdout).data);
     expect(redeliverData.delivery.build.pkg_id).toBe(buildPkg.pkgId);
 
     const resolvedFromCaseB = resolvePkgRef(caseB, `delivery:${deliverFolder}`);
@@ -1048,11 +970,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "ok.txt"), "ok", "utf8");
       { cwd: tmp },
     );
     expect(retitlePkgRes.exitCode).toBe(0);
-    const retitlePkgData = parseEnvelope(retitlePkgRes.stdout).data as {
-      targetKind: string;
-      pkgId: string;
-      updatedPaths: string[];
-    };
+    const retitlePkgData = RetitleResultSchema.parse(parseEnvelope(retitlePkgRes.stdout).data);
     expect(retitlePkgData.targetKind).toBe("package");
     expect(retitlePkgData.pkgId).toBe(srcA.pkgId);
     expect(retitlePkgData.updatedPaths).toHaveLength(2);
@@ -1098,11 +1016,7 @@ fs.writeFileSync(path.join(ctx.out_dir, "out.txt"), "ok", "utf8");
       { cwd: tmp },
     );
     expect(deliverRes.exitCode).toBe(0);
-    const deliverData = parseEnvelope(deliverRes.stdout).data as {
-      folderName: string;
-      deliveryDir: string;
-      deliverableLink: string;
-    };
+    const deliverData = DeliverResultSchema.parse(parseEnvelope(deliverRes.stdout).data);
 
     const retitleDelivRes = runWpkg(
       [

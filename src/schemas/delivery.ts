@@ -140,8 +140,6 @@ export const PackDeliveryResultSchema = z
     bundleSha256: Sha256PrefixedSchema,
     includedVerify: z.boolean(),
     fileCount: z.number().int().nonnegative(),
-    dispatchId: z.string().min(1).optional(),
-    delivery: DeliveryYamlSchema,
   })
   .strict();
 export type PackDeliveryResult = z.infer<typeof PackDeliveryResultSchema>;

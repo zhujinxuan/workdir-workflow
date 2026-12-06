@@ -69,6 +69,7 @@ import {
   resolvePkgRef,
   resolveReusablePackageRef,
   treesEqual,
+  verifySealedPackageIntegrity,
 } from "./store.ts";
 import { locatePackageCase, type CrossCasePackageMatch } from "./store-ref.ts";
 
@@ -122,6 +123,7 @@ export interface ResolvedDraft {
 interface RuntimeResolution {
   readonly resolvedRuntime: ResolvedRuntime;
   readonly repoPath?: string;
+  readonly hostedPrefix?: readonly string[];
   readonly gitBranch?: string;
   readonly isDirty: boolean;
 }
@@ -222,6 +224,7 @@ export function resolveDraftDir(caseDir: string, draftRef: string): ResolvedDraf
   }
 
   const draftsRoot = path.join(resolvedCaseDir, "drafts");
+  assertNotFrozenLegacy([draftsRoot], resolvedCaseDir);
   if (!fs.existsSync(draftsRoot)) {
     throw new WpkgError(
       EXIT_PRECONDITION,
@@ -232,6 +235,7 @@ export function resolveDraftDir(caseDir: string, draftRef: string): ResolvedDraf
   }
 
   const exactDir = path.join(draftsRoot, draftRef);
+  assertNotFrozenLegacy([path.join(exactDir, ".draft.json")], resolvedCaseDir);
   if (fs.existsSync(exactDir) && fs.statSync(exactDir).isDirectory()) {
     const meta = readDraftMeta(exactDir);
     return {
@@ -253,6 +257,7 @@ export function resolveDraftDir(caseDir: string, draftRef: string): ResolvedDraf
     if (!fs.existsSync(path.join(candidateDir, ".draft.json"))) {
       continue;
     }
+    assertNotFrozenLegacy([path.join(candidateDir, ".draft.json")], resolvedCaseDir);
     const meta = readDraftMeta(candidateDir);
     const resolved: ResolvedDraft = {
       draftDir: candidateDir,
@@ -561,6 +566,7 @@ function assertClosedDraftRoot(draftDir: string, mode: DraftMode): void {
   const entries = fs.readdirSync(draftDir, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = path.join(draftDir, entry.name);
+    assertNotFrozenLegacy([fullPath], draftDir);
     if (entry.name === "scripts" && mode !== "scripted") {
       throw new WpkgError(
         EXIT_USAGE_OR_FREEZE,
@@ -761,6 +767,7 @@ function resolveRuntime(
     );
   }
 
+  assertNotFrozenLegacy([], repoPath);
   const gitCommit = runGit(repoPath, ["rev-parse", "HEAD"]);
   if (
     runtime.commit !== undefined &&
@@ -790,7 +797,7 @@ function resolveRuntime(
 
   if (runtime.kind === "uv") {
     const uvLockPath = path.join(repoPath, "uv.lock");
-    if (!fs.existsSync(uvLockPath) || !fs.statSync(uvLockPath).isFile()) {
+    if (fs.lstatSync(uvLockPath, { throwIfNoEntry: false })?.isFile() !== true) {
       throw new WpkgError(
         EXIT_PRECONDITION,
         "MISSING_UV_LOCK",
@@ -798,6 +805,7 @@ function resolveRuntime(
         { repoId: runtime.repo_id, uvLockPath },
       );
     }
+    if (requireCleanRepo) runGit(repoPath, ["ls-files", "--error-unmatch", "--", "uv.lock"]);
     const uvLockSha256 = hashFileBytes(uvLockPath).sha256;
     return {
       resolvedRuntime: {
@@ -807,6 +815,7 @@ function resolveRuntime(
         uv_lock_sha256: uvLockSha256,
       },
       repoPath,
+      hostedPrefix: ["uv", "run", "--locked", "--exact", "--no-active", "--project", repoPath, "--directory", repoPath, "--"],
       ...(gitBranch.length > 0 ? { gitBranch } : {}),
       isDirty,
     };
@@ -823,6 +832,16 @@ function resolveRuntime(
     ...(gitBranch.length > 0 ? { gitBranch } : {}),
     isDirty,
   };
+}
+
+function runtimeDrifted(runtime: RuntimeResolution): boolean {
+  const { repoPath, resolvedRuntime } = runtime;
+  return repoPath !== undefined && resolvedRuntime.kind !== "system" && (
+    runGit(repoPath, ["rev-parse", "HEAD"]) !== resolvedRuntime.git_commit ||
+    runGit(repoPath, ["status", "--porcelain"]).length !== 0 ||
+    (resolvedRuntime.kind === "uv" &&
+      hashFileBytes(path.join(repoPath, "uv.lock")).sha256 !== resolvedRuntime.uv_lock_sha256)
+  );
 }
 
 function deriveHermeticity(
@@ -853,6 +872,7 @@ function runPreflight(
   const storeDir = path.join(caseDir, "store");
   const workdirsRoot = path.resolve(caseDir, "..", "..");
   const resolvedDraft = resolveDraftDir(caseDir, input.draftRef);
+  assertNotFrozenLegacy([path.join(resolvedDraft.draftDir, "spec.yaml")], input.cwd);
   const { spec, role } = readDraftSpec(resolvedDraft.draftDir);
 
   assertClosedDraftRoot(resolvedDraft.draftDir, spec.impl.mode);
@@ -893,22 +913,22 @@ function sanitizeEnv(
 
 function substituteHostedToken(
   token: string,
-  resolvedInputs: Readonly<Record<string, V5ContextInput>>,
-  configDir: string,
-  outDir: string,
-  params: Readonly<Record<string, JsonValue>>,
+  pf: PreflightContext,
 ): string {
   return token.replace(/\{([^}]+)\}/g, (_match, exprRaw: string) => {
     const expr = exprRaw.trim();
     if (expr === "config") {
-      return configDir;
+      return pf.configDir;
     }
     if (expr === "out") {
-      return outDir;
+      return pf.outDir;
+    }
+    if (expr === "work") {
+      return pf.workDir;
     }
     if (expr.startsWith("inputs.")) {
       const slot = expr.slice("inputs.".length);
-      const found = resolvedInputs[slot];
+      const found = pf.resolvedInputs[slot];
       if (found === undefined) {
         throw new WpkgError(
           EXIT_USAGE_OR_FREEZE,
@@ -921,7 +941,7 @@ function substituteHostedToken(
     }
     if (expr.startsWith("params.")) {
       const key = expr.slice("params.".length);
-      if (!Object.prototype.hasOwnProperty.call(params, key)) {
+      if (!Object.hasOwn(pf.spec.params, key)) {
         throw new WpkgError(
           EXIT_USAGE_OR_FREEZE,
           "UNKNOWN_PLACEHOLDER",
@@ -929,7 +949,7 @@ function substituteHostedToken(
           { placeholder: expr },
         );
       }
-      const val = params[key];
+      const val = pf.spec.params[key];
       if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
         return String(val);
       }
@@ -1046,14 +1066,22 @@ function executeRecipe(
   removeTreeForce(pf.outDir);
   fs.mkdirSync(pf.outDir, { recursive: true });
   const baseEnv = sanitizeEnv(env);
+  const { repoPath, hostedPrefix } = pf.runtime;
+  if (repoPath !== undefined) {
+    baseEnv.WPKG_REPO_PATH = repoPath;
+  }
 
   if (pf.spec.impl.mode === "hosted") {
-    const commands = pf.spec.impl.commands ?? [];
-    for (const rawArgv of commands) {
-      const substituted = rawArgv.map((tok) =>
-        substituteHostedToken(tok, pf.resolvedInputs, pf.configDir, pf.outDir, pf.spec.params),
-      );
-      execRecipeCommand(substituted, draftDir, baseEnv);
+    if (hostedPrefix !== undefined) {
+      // Do not let host overrides bypass the resolved project's lock or redirect its environment.
+      for (const key of Object.keys(baseEnv)) {
+        if (/^UV_(?:NO_PROJECT|FROZEN|NO_SYNC|PROJECT_ENVIRONMENT)$/i.test(key)) delete baseEnv[key];
+      }
+    }
+    for (const rawArgv of pf.spec.impl.commands ?? []) {
+      const substituted = rawArgv.map((tok) => substituteHostedToken(tok, pf));
+      const argv = hostedPrefix === undefined ? substituted : [...hostedPrefix, ...substituted];
+      execRecipeCommand(argv, repoPath ?? draftDir, baseEnv);
     }
     return;
   }
@@ -1064,7 +1092,6 @@ function executeRecipe(
   const childEnv: Record<string, string> = {
     ...baseEnv,
     V5_CONTEXT: contextPath,
-    ...(pf.runtime.repoPath !== undefined ? { WPKG_REPO_PATH: pf.runtime.repoPath } : {}),
   };
   execRecipeCommand(argv, draftDir, childEnv);
 }
@@ -1109,7 +1136,7 @@ function runSelfCheckIfPresent(
   const startPerf = performance.now();
   let proc: ReturnType<typeof Bun.spawnSync>;
   try {
-    proc = Bun.spawnSync(["python", checkPyPath], {
+    proc = Bun.spawnSync(["python", "-B", checkPyPath], {
       cwd: pf.resolvedDraft.draftDir,
       env: childEnv,
       stdout: "pipe",
@@ -1269,12 +1296,13 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
   removeRunWitness(pf.resolvedDraft.draftDir);
   executeRecipe(pf, input.env);
   const outputs = hashDirectoryTree(pf.outDir);
+  const repoDirty = pf.runtime.isDirty || runtimeDrifted(pf.runtime);
   if (outputs.length > 0) {
     writeRunWitness(
       pf.resolvedDraft.draftDir,
       pf.resolvedDraft.meta.draft_id,
       identityHash,
-      pf.runtime.isDirty,
+      repoDirty,
       outputs,
     );
   }
@@ -1289,7 +1317,7 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
     caseDir: pf.caseDir,
     draftDir: pf.resolvedDraft.draftDir,
     outDir: pf.outDir,
-    repoDirty: pf.runtime.isDirty,
+    repoDirty,
     outputs,
     ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
@@ -1321,203 +1349,181 @@ function buildResolvedImpl(pf: PreflightContext): ResolvedImpl {
   };
 }
 
+function stageDraftFiles(pf: PreflightContext, stagingDir: string, outDir: string): PreflightContext {
+  const draftDir = pf.resolvedDraft.draftDir;
+  for (const name of ["spec.yaml", "README.md", "check.py"]) {
+    const source = path.join(draftDir, name);
+    if (name === "spec.yaml" || fs.existsSync(source)) fs.copyFileSync(source, path.join(stagingDir, name));
+  }
+  const staged: PreflightContext = {
+    ...pf,
+    resolvedDraft: { ...pf.resolvedDraft, draftDir: stagingDir },
+    configDir: path.join(stagingDir, "config"),
+    scriptsDir: path.join(stagingDir, "scripts"),
+    outDir: path.join(stagingDir, "out"),
+    workDir: path.join(stagingDir, "work"),
+  };
+  if (fs.existsSync(pf.configDir)) copyDirectoryTree(pf.configDir, staged.configDir);
+  if (pf.spec.impl.mode === "scripted" && fs.existsSync(pf.scriptsDir)) {
+    copyDirectoryTree(pf.scriptsDir, staged.scriptsDir, { ignoreScriptsJunk: true });
+  }
+  copyDirectoryTree(outDir, staged.outDir);
+  return staged;
+}
+
+const OUTBOUND_ARCHIVE = /\.(?:zip|7z|rar|tar(?:\.(?:gz|bz2|xz|zst))?|tgz|tbz2?|txz|tzst)$/i;
+
 export function sealDraft(input: SealDraftInput): SealResult {
-  // Step 1: Pre-flight
   const pf = runPreflight(input, true);
   const lineage = walkPackageLineage(pf.inputPackages.values());
   let maxInputDepth = 0;
   for (const node of lineage.values()) maxInputDepth = Math.max(maxInputDepth, node.depth);
   const depth = lineageDepth(pf.role, maxInputDepth);
+  const { draftDir, meta } = pf.resolvedDraft;
   const configTree = hashDirectoryTree(pf.configDir);
-  const resolvedImpl = buildResolvedImpl(pf);
-  const preIdentity = buildPreIdentity(pf, configTree, resolvedImpl);
-  const preIdentityHash = computeIdentityHash(preIdentity);
+  const preIdentity = buildPreIdentity(pf, configTree, buildResolvedImpl(pf));
+  const pureHashes = pf.hermeticity === "impure" ? undefined : computePackageHashesAndId(preIdentity);
+  const pureAllocation = pureHashes === undefined
+    ? undefined
+    : allocateShortStoreDirName(pf.storeDir, meta.slug, pureHashes.pkg_id);
+  const cachePath = pureAllocation?.existingMatchPath;
+  const cached = cachePath === undefined ? undefined : readStoreManifest(cachePath);
 
-  // Tier 1: pure / assumed-pure Store cache-hit short-circuit
-  if (pf.hermeticity !== "impure") {
-    const { pkg_id } = computePackageHashesAndId(preIdentity);
-    const alloc = allocateShortStoreDirName(pf.storeDir, pf.resolvedDraft.meta.slug, pkg_id);
-    if (alloc.existingMatchPath !== undefined) {
-      const existingManifest = readStoreManifest(alloc.existingMatchPath);
-      const recomputedExisting = computePackageHashesAndId(existingManifest.identity).pkg_id;
-      const existingOutDir = path.join(alloc.existingMatchPath, "out");
-      if (recomputedExisting !== pkg_id || !fs.existsSync(existingOutDir)) {
+  let witnessUsed = false;
+  let outTree: TreeEntry[];
+  if (cached !== undefined) {
+    outTree = cached.outputs;
+  } else {
+    const preIdentityHash = computeIdentityHash(preIdentity);
+    outTree = hashDirectoryTree(pf.outDir);
+    witnessUsed = hasValidCleanWitness(draftDir, meta.draft_id, preIdentityHash, outTree);
+    if (!witnessUsed) {
+      removeRunWitness(draftDir);
+      executeRecipe(pf, input.env);
+      if (runtimeDrifted(pf.runtime)) {
+        throw new WpkgError(EXIT_PRECONDITION, "RUNTIME_CHANGED", "The external checkout changed during Recipe execution.");
+      }
+      assertClosedDraftRoot(draftDir, pf.spec.impl.mode);
+      outTree = hashDirectoryTree(pf.outDir);
+      if (outTree.length === 0) {
         throw new WpkgError(
-          EXIT_IO_OR_CORRUPT,
-          "CORRUPT_MANIFEST",
-          `Existing Store package ${alloc.dirName} (${pkg_id}) at ${alloc.existingMatchPath} failed integrity check.`,
-          { pkgId: pkg_id, storeDir: alloc.existingMatchPath },
+          EXIT_PRECONDITION,
+          "EMPTY_OUTPUT",
+          `Refused to seal Draft "${meta.draft_id}": Build and Verify packages must emit at least one artifact into out/.`,
+          { draftId: meta.draft_id, outDir: pf.outDir },
         );
       }
-      removeTreeForce(pf.resolvedDraft.draftDir);
-      return SealResultSchema.parse({
-        status: "reused",
-        pkgId: pkg_id,
-        dirName: alloc.dirName,
-        storeDir: alloc.existingMatchPath,
-        caseDir: pf.caseDir,
-        draftId: pf.resolvedDraft.meta.draft_id,
-        manifest: existingManifest,
-        depth,
-        witnessUsed: false,
-        cacheHit: true,
-      });
+      writeRunWitness(draftDir, meta.draft_id, preIdentityHash, false, outTree);
     }
   }
 
-  // Step 2: Tier 2 clean-witness fast-seal vs. Tier 3 clean re-execution fallback
-  const existingOutTree = hashDirectoryTree(pf.outDir);
-  const witnessUsed = hasValidCleanWitness(
-    pf.resolvedDraft.draftDir,
-    pf.resolvedDraft.meta.draft_id,
-    preIdentityHash,
-    existingOutTree,
-  );
+  const identity: PackageIdentity = pureHashes === undefined ? { ...preIdentity, out_tree: outTree } : preIdentity;
+  const { pkg_id, hashes } = pureHashes ?? computePackageHashesAndId(identity);
+  const alloc = pureAllocation ?? allocateShortStoreDirName(pf.storeDir, meta.slug, pkg_id);
+  const existing = alloc.existingMatchPath;
+  let manifest = cached ?? (existing === undefined ? undefined : readStoreManifest(existing));
+  if (existing !== undefined && manifest !== undefined) {
+    if (manifest.pkg_id !== pkg_id) {
+      throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_MANIFEST", `Unexpected Package ID at ${existing}.`);
+    }
+    verifySealedPackageIntegrity(existing, manifest);
+  }
 
-  let outTree: TreeEntry[];
-  if (witnessUsed) {
-    outTree = existingOutTree;
-  } else {
-    removeRunWitness(pf.resolvedDraft.draftDir);
-    executeRecipe(pf, input.env);
-    outTree = hashDirectoryTree(pf.outDir);
-    if (outTree.length === 0) {
+  if (pf.role === "build") {
+    const archive = outTree.find((entry) => OUTBOUND_ARCHIVE.test(entry.path));
+    if (archive !== undefined) {
       throw new WpkgError(
         EXIT_PRECONDITION,
-        "EMPTY_OUTPUT",
-        `Refused to seal Draft "${pf.resolvedDraft.meta.draft_id}": out/ contains 0 files. Both Build and Verify packages must emit at least one artifact into out/.`,
-        { draftId: pf.resolvedDraft.meta.draft_id, outDir: pf.outDir },
+        "BUILD_OUTPUT_ARCHIVE",
+        `Build output out/${archive.path} is a packaged archive. Keep the expanded files and pack a Delivery instead.`,
       );
     }
-    writeRunWitness(
-      pf.resolvedDraft.draftDir,
-      pf.resolvedDraft.meta.draft_id,
-      preIdentityHash,
-      pf.runtime.isDirty,
-      outTree,
-    );
   }
 
-  const selfCheck = runSelfCheckIfPresent(pf, input.env);
-
-  const identity: PackageIdentity = {
-    schema: "workdir-pkg-spec/v5",
-    role: pf.role,
-    inputs: pf.spec.inputs,
-    params: pf.spec.params,
-    config_tree: configTree,
-    ...(pf.hermeticity === "impure" ? { out_tree: outTree } : {}),
-    impl: resolvedImpl,
-  };
-  const { pkg_id, hashes } = computePackageHashesAndId(identity);
-  const alloc = allocateShortStoreDirName(pf.storeDir, pf.resolvedDraft.meta.slug, pkg_id);
-
-  if (alloc.existingMatchPath !== undefined) {
-    const existingManifest = readStoreManifest(alloc.existingMatchPath);
-    removeTreeForce(pf.resolvedDraft.draftDir);
-    return SealResultSchema.parse({
-      status: "reused",
-      pkgId: pkg_id,
-      dirName: alloc.dirName,
-      storeDir: alloc.existingMatchPath,
-      caseDir: pf.caseDir,
-      draftId: pf.resolvedDraft.meta.draft_id,
-      manifest: existingManifest,
-      depth,
-      witnessUsed,
-      cacheHit: false,
-      ...(selfCheck !== undefined ? { selfCheck } : {}),
-    });
-  }
-
-  // Step 3: Staging assembly + atomic rename
-  const stagingDir = path.join(pf.storeDir, `.staging-${pf.resolvedDraft.meta.slug}-${process.pid}`);
-  removeTreeForce(stagingDir);
-
-  const finalStoreDir = path.join(pf.storeDir, alloc.dirName);
-  let manifest: PackageManifest;
-  try {
-    fs.mkdirSync(stagingDir, { recursive: true });
-    fs.copyFileSync(
-      path.join(pf.resolvedDraft.draftDir, "spec.yaml"),
-      path.join(stagingDir, "spec.yaml"),
-    );
-
-    if (fs.existsSync(pf.configDir)) {
-      copyDirectoryTree(pf.configDir, path.join(stagingDir, "config"));
-    }
-    if (pf.spec.impl.mode === "scripted" && fs.existsSync(pf.scriptsDir)) {
-      copyDirectoryTree(pf.scriptsDir, path.join(stagingDir, "scripts"), {
-        ignoreScriptsJunk: true,
+  const finalStoreDir = existing ?? path.join(pf.storeDir, alloc.dirName);
+  let selfCheck: SelfCheck | undefined;
+  if (manifest === undefined || fs.existsSync(path.join(draftDir, "check.py"))) {
+    const stagingDir = fs.mkdtempSync(path.join(pf.storeDir, `.staging-${meta.slug}-${process.pid}-`));
+    try {
+      // Never give a check writable paths to the Draft's witnessed bytes or the cached Store.
+      const staged = stageDraftFiles(pf, stagingDir, cachePath === undefined ? pf.outDir : path.join(cachePath, "out"));
+      const checkedRootFiles = fs.existsSync(path.join(stagingDir, "check.py"))
+        ? ["spec.yaml", "README.md"].map((name) => {
+          const file = path.join(stagingDir, name);
+          return { file, digest: fs.existsSync(file) ? hashFileBytes(file).sha256 : undefined };
+        })
+        : [];
+      selfCheck = runSelfCheckIfPresent(staged, input.env);
+      removeTreeForce(staged.workDir);
+      const candidate = PackageManifestSchema.parse({
+        schema: "workdir-pkg-manifest/v5",
+        pkg_id,
+        identity,
+        hashes,
+        meta: {
+          slug: meta.slug,
+          created_at: new Date().toISOString(),
+          created_host: os.hostname().toLowerCase(),
+          origin_workdirs_root: pf.workdirsRoot,
+          origin_case: path.basename(pf.caseDir),
+          ...(meta.revised_from !== undefined ? { revised_from: meta.revised_from } : {}),
+          ...(pf.runtime.gitBranch !== undefined ? { git_branch: pf.runtime.gitBranch } : {}),
+          hermeticity: pf.hermeticity,
+        },
+        outputs: outTree,
+        ...(selfCheck !== undefined ? { self_check: selfCheck } : {}),
       });
-    }
-    copyDirectoryTree(pf.outDir, path.join(stagingDir, "out"));
+      try {
+        verifySealedPackageIntegrity(stagingDir, candidate);
+        for (const { file, digest } of checkedRootFiles) {
+          const actual = fs.existsSync(file) ? hashFileBytes(file).sha256 : undefined;
+          if (actual !== digest) {
+            throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_STORE_ENTRY", `The check modified ${path.basename(file)}.`);
+          }
+        }
+        if (fs.existsSync(path.join(stagingDir, "manifest.json"))) {
+          throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_STORE_ENTRY", "Unexpected staged manifest.json.");
+        }
+      } catch (err) {
+        if (selfCheck === undefined) throw err;
+        throw new WpkgError(
+          EXIT_DOCTOR_OR_CHECK,
+          "SELF_CHECK_MUTATED_DRAFT",
+          `Self-Check must leave the witnessed package files unchanged: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
-    const readmeSrc = path.join(pf.resolvedDraft.draftDir, "README.md");
-    if (fs.existsSync(readmeSrc)) {
-      fs.copyFileSync(readmeSrc, path.join(stagingDir, "README.md"));
+      if (manifest === undefined) {
+        fs.writeFileSync(path.join(stagingDir, "manifest.json"), `${JSON.stringify(candidate, null, 2)}\n`, { flag: "wx" });
+        fs.renameSync(stagingDir, finalStoreDir);
+        manifest = candidate;
+      }
+    } catch (err) {
+      if (err instanceof WpkgError) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "SEAL_FAILED",
+        `Failed to seal Draft "${meta.draft_id}" into ${finalStoreDir}: ${reason}`,
+        { draftId: meta.draft_id, finalStoreDir },
+      );
+    } finally {
+      removeTreeForce(stagingDir);
     }
-    const checkSrc = path.join(pf.resolvedDraft.draftDir, "check.py");
-    if (fs.existsSync(checkSrc)) {
-      fs.copyFileSync(checkSrc, path.join(stagingDir, "check.py"));
-    }
-
-    const rawManifest: PackageManifest = {
-      schema: "workdir-pkg-manifest/v5",
-      pkg_id,
-      identity,
-      hashes,
-      meta: {
-        slug: pf.resolvedDraft.meta.slug,
-        created_at: new Date().toISOString(),
-        created_host: os.hostname().toLowerCase(),
-        origin_workdirs_root: pf.workdirsRoot,
-        origin_case: path.basename(pf.caseDir),
-        ...(pf.resolvedDraft.meta.revised_from !== undefined
-          ? { revised_from: pf.resolvedDraft.meta.revised_from }
-          : {}),
-        ...(pf.runtime.gitBranch !== undefined ? { git_branch: pf.runtime.gitBranch } : {}),
-        hermeticity: pf.hermeticity,
-      },
-      outputs: outTree,
-      ...(selfCheck !== undefined ? { self_check: selfCheck } : {}),
-    };
-    manifest = PackageManifestSchema.parse(rawManifest);
-    fs.writeFileSync(
-      path.join(stagingDir, "manifest.json"),
-      `${JSON.stringify(manifest, null, 2)}\n`,
-      "utf8",
-    );
-
-    fs.renameSync(stagingDir, finalStoreDir);
-  } catch (err) {
-    removeTreeForce(stagingDir);
-    if (err instanceof WpkgError) {
-      throw err;
-    }
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new WpkgError(
-      EXIT_IO_OR_CORRUPT,
-      "SEAL_FAILED",
-      `Failed to seal Draft "${pf.resolvedDraft.meta.draft_id}" into ${finalStoreDir}: ${reason}`,
-      { draftId: pf.resolvedDraft.meta.draft_id, finalStoreDir },
-    );
   }
 
-  // Step 4: Retire Draft strictly after rename succeeds
-  removeTreeForce(pf.resolvedDraft.draftDir);
-
+  removeTreeForce(draftDir);
   return SealResultSchema.parse({
-    status: "sealed",
+    status: existing === undefined ? "sealed" : "reused",
     pkgId: pkg_id,
     dirName: alloc.dirName,
     storeDir: finalStoreDir,
     caseDir: pf.caseDir,
-    draftId: pf.resolvedDraft.meta.draft_id,
+    draftId: meta.draft_id,
     manifest,
     depth,
     witnessUsed,
-    cacheHit: false,
+    cacheHit: cachePath !== undefined,
     ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
 }

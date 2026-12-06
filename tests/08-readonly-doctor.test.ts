@@ -3,13 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
-import { z } from "zod";
+import { BlobPruneResultSchema } from "../src/schemas/blob.ts";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { AttachVerifyResultSchema, DeliverResultSchema, PackDeliveryResultSchema, SlotSetResultSchema } from "../src/schemas/delivery.ts";
 import { DoctorReportSchema, type DoctorReport } from "../src/schemas/doctor.ts";
-import { PackageManifestSchema } from "../src/schemas/package.ts";
+import { DraftCreateResultSchema, SealResultSchema } from "../src/schemas/draft.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
+import { PackageManifestSchema, parseSpecYaml } from "../src/schemas/package.ts";
 
 const cli = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
-const resultSchema = z.object({ pkgId: z.string(), storeDir: z.string() }).passthrough();
 
 interface Fixture {
   root: string;
@@ -58,15 +61,15 @@ function setup(root: string): Fixture {
     return CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data;
   }
   function newCase(slug: string) {
-    return z.object({ caseDir: z.string() }).parse(command(["case", "new", slug, "--project", "study"])).caseDir;
+    return CaseNewResultSchema.parse(command(["case", "new", slug, "--project", "study"])).caseDir;
   }
   function source(caseDir: string, name: string) {
     const raw = path.join(root, `${name}.txt`);
     fs.writeFileSync(raw, `source ${name}`);
-    return resultSchema.parse(command(["pkg", "ingest", name, "--from", raw], caseDir));
+    return IngestResultSchema.parse(command(["pkg", "ingest", name, "--from", raw], caseDir));
   }
   function draft(caseDir: string, name: string) {
-    return z.object({ draftId: z.string(), draftDir: z.string() }).parse(command([
+    return DraftCreateResultSchema.parse(command([
       "pkg", "draft", "new", name, "--role", "build", "--mode", "scripted",
     ], caseDir));
   }
@@ -83,7 +86,7 @@ const ctx = JSON.parse(fs.readFileSync(process.env.V5_CONTEXT, "utf8"));
 fs.writeFileSync(path.join(ctx.out_dir, "result.txt"), ${JSON.stringify(name)});
 `);
     if (check) fs.writeFileSync(path.join(draftDir, "check.py"), "print('self check')\n");
-    return resultSchema.parse(command(["pkg", "seal", draftId], caseDir));
+    return SealResultSchema.parse(command(["pkg", "seal", draftId], caseDir));
   }
   function doctor(scope: "case" | "project", cwd: string, exit: 0 | 1) {
     const before = snapshot(root);
@@ -131,13 +134,65 @@ test("case Doctor accepts healthy packages and classifies missing Source bytes a
   const src = f.source(caseDir, "raw");
   const build = f.seal(caseDir, "build", src.pkgId);
   expect(f.doctor("case", caseDir, 0).findings).toEqual([]);
-  f.command(["blob", "prune", "--budget", "0B"], caseDir);
+  BlobPruneResultSchema.parse(f.command(["blob", "prune", "--budget", "0B"], caseDir));
   expect(fs.existsSync(path.join(src.storeDir, "out", "raw.txt"))).toBe(false);
   expect(f.doctor("case", caseDir, 0).findings).toEqual([
     expect.objectContaining({ code: "SOURCE_DEHYDRATED", severity: "info", message: expect.stringContaining("dehydrated (pullable)") }),
   ]);
   fs.writeFileSync(path.join(build.storeDir, "out", "result.txt"), "changed bytes");
   expect(f.doctor("case", caseDir, 1).findings).toContainEqual(expect.objectContaining({ code: "TREE_FILE_MISMATCH", severity: "blocker" }));
+}));
+
+test("case Doctor rejects a malformed persisted Source Recipe with a strict JSON blocker report", () => fixture(f => {
+  const caseDir = f.newCase("invalid-source-spec");
+  const source = f.source(caseDir, "raw");
+  const specPath = path.join(source.storeDir, "spec.yaml");
+  const spec = parseSpecYaml(fs.readFileSync(specPath, "utf8"));
+  expect(spec.role).toBe("source");
+  fs.writeFileSync(specPath, YAML.stringify({
+    ...spec,
+    impl: { ...spec.impl, runtime: { ...spec.impl.runtime, unexpected: true } },
+  }));
+
+  const before = snapshot(f.root);
+  const result = f.run(["case", "doctor", "--json"], caseDir);
+  expect(snapshot(f.root)).toEqual(before);
+  expect(result).toMatchObject({ exit: 1, stderr: "" });
+  const envelope = CliEnvelopeSchema.parse(JSON.parse(result.stdout));
+  if (envelope.ok) throw new Error("Expected the malformed Source Recipe to block Doctor");
+  expect(envelope.error.code).toBe("DOCTOR_BLOCKERS");
+  const report = DoctorReportSchema.parse(envelope.error.details);
+  const { findings } = report;
+  expect(findings).toEqual([{
+    code: "SPEC_MISMATCH",
+    severity: "blocker",
+    path: `store/${path.basename(source.storeDir)}/spec.yaml`,
+    pkgId: source.pkgId,
+    message: expect.stringContaining("unexpected"),
+  }]);
+
+  expect(CliEnvelopeSchema.safeParse({
+    ...envelope,
+    error: {
+      ...envelope.error,
+      details: { ...report, findings: [{ ...findings[0], unexpected: true }] },
+    },
+  }).success).toBe(false);
+
+  const targetCase = f.newCase("copy-invalid-spec");
+  const copy = f.run(["case", "copy", source.pkgId, "--from-case", caseDir, "--json"], targetCase);
+  expect(copy).toMatchObject({ exit: 4, stderr: "" });
+  const failure = CliEnvelopeSchema.parse(JSON.parse(copy.stdout));
+  if (failure.ok) throw new Error("Expected Closure Copy to refuse a malformed Source Recipe");
+  expect(failure.error.code).toBe("INVALID_SPEC_SCHEMA");
+  expect(failure.error.details).toEqual({
+    issues: [{
+      code: "unrecognized_keys",
+      path: ["impl", "runtime"],
+      message: expect.stringContaining("unexpected"),
+    }],
+  });
+  expect(fs.readdirSync(path.join(targetCase, "store"))).toEqual([]);
 }));
 
 test("case Doctor reports file and spec tampering, wrong closure parent IDs, staging, and malformed siblings without aborting", () => fixture(f => {
@@ -183,14 +238,16 @@ test("project Doctor audits actual Delivery and Slot links, archive parity and p
   const src = f.source(caseDir, "raw");
   const build = f.seal(caseDir, "delivery-build", src.pkgId);
   const verify = f.seal(caseDir, "delivery-verify", build.pkgId, "verify");
-  const delivery = z.object({ deliveryDir: z.string(), folderName: z.string() }).parse(f.command([
+  const delivery = DeliverResultSchema.parse(f.command([
     "project", "deliver", build.pkgId, "--slug", "ship",
   ], projectDir));
-  f.command(["project", "deliver", "attach-verify", delivery.folderName, verify.pkgId, "--name", "qc"], projectDir);
-  f.command(["project", "slot", "set", "baseline", src.pkgId, "--note", "baseline input"], projectDir);
-  const archive = z.object({ bundleAbsPath: z.string() }).parse(f.command([
-    "project", "deliver", "pack", delivery.folderName, "--channel", "email", "--recipient", "Reviewer", "--operator", "Auditor",
+  AttachVerifyResultSchema.parse(f.command(["project", "deliver", "attach-verify", delivery.folderName, verify.pkgId, "--name", "qc"], projectDir));
+  SlotSetResultSchema.parse(f.command(["project", "slot", "set", "baseline", src.pkgId, "--note", "baseline input"], projectDir));
+  const archive = PackDeliveryResultSchema.parse(f.command([
+    "project", "deliver", "pack", delivery.folderName,
   ], projectDir)).bundleAbsPath;
+  f.command(["project", "dispatch", delivery.folderName, "--bundle", archive,
+    "--channel", "email", "--recipient", "Reviewer", "--operator", "Auditor"], projectDir);
   const frozen = path.join(projectDir, "2000-01-01-frozen");
   fs.mkdirSync(path.join(frozen, "store", ".staging-ignored"), { recursive: true });
   fs.mkdirSync(path.join(frozen, "drafts", "do-not-read"), { recursive: true });

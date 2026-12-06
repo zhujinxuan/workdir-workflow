@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { PackageManifestSchema, parseSpecYaml } from "../src/schemas/package.ts";
+import { WpkgError } from "../src/core/exit.ts";
 import { jcsStringify } from "../src/core/jcs.ts";
 import { computePackageHashesAndId, hashDirectoryTree } from "../src/core/hash.ts";
 import { resolvePkgRef } from "../src/core/store.ts";
@@ -27,9 +31,10 @@ function writeTempConfig(dir: string, payload: unknown, filename = "wpkg.config.
 
 function runWpkg(
   args: readonly string[],
-  options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+  options: { cwd?: string; env?: Record<string, string | undefined>; preload?: string } = {},
 ) {
-  const proc = Bun.spawnSync(["bun", CLI_ENTRY, ...args], {
+  const bunArgs = options.preload === undefined ? [] : ["--preload", options.preload];
+  const proc = Bun.spawnSync(["bun", ...bunArgs, CLI_ENTRY, ...args], {
     cwd: options.cwd ?? REPO_ROOT,
     env: { ...process.env, TZ: "UTC", ...options.env },
     stdout: "pipe",
@@ -51,8 +56,7 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
     throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
   const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout));
-  const data = env.data as { caseDir: string };
-  return data.caseDir;
+  return CaseNewResultSchema.parse(env.data).caseDir;
 }
 
 afterEach(() => {
@@ -122,19 +126,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     expect(envelope.ok).toBe(true);
     expect(envelope.command).toBe("pkg ingest");
 
-    const data = envelope.data as {
-      status: string;
-      pkgId: string;
-      storeDir: string;
-      dirName: string;
-      manifest: {
-        schema: string;
-        pkg_id: string;
-        hashes: { inputs: string; spec: string; impl: string };
-        meta: { slug: string; ingested_from?: string; hermeticity: string };
-        outputs: Array<{ path: string; size: number; sha256: string }>;
-      };
-    };
+    const data = IngestResultSchema.parse(envelope.data);
     expect(data.status).toBe("ingested");
     expect(data.pkgId).toMatch(/^sha256:[0-9a-f]{64}$/);
     const short8 = data.pkgId.slice("sha256:".length, "sha256:".length + 8);
@@ -172,6 +164,42 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     expect(sourceStatAfter.ino).toBe(sourceStatBefore.ino);
     expect(sourceStatAfter.ino).not.toBe(blobStat.ino);
     expect(sourceStatAfter.nlink).toBe(1);
+  });
+
+  test("ingest addresses the installed snapshot when the original changes at the copy boundary", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    const configPath = writeTempConfig(tmp, { defaultRoot: workdirsRoot });
+    const caseDir = setupCase(tmp, "kangping", "source-drift", configPath);
+    const source = path.join(tmp, "changing.txt");
+    const preload = path.join(tmp, "source-writer.mjs");
+    const initial = "original bytes\n";
+    const replacement = "changed before the copy\n";
+    fs.writeFileSync(source, initial);
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      const copy = fs.copyFileSync;
+      fs.copyFileSync = (from, ...args) => {
+        if (from === ${JSON.stringify(source)}) fs.writeFileSync(from, ${JSON.stringify(replacement)});
+        return copy(from, ...args);
+      };
+    `);
+
+    const result = runWpkg(
+      ["pkg", "ingest", "changing", "--from", source, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp, preload },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
+    const stored = fs.readFileSync(path.join(data.storeDir, "out", "changing.txt"));
+    const hex = createHash("sha256").update(replacement).digest("hex");
+    const expected = { path: "changing.txt", sha256: `sha256:${hex}`, size: Buffer.byteLength(replacement) };
+    expect(fs.readFileSync(source, "utf8")).toBe(replacement);
+    expect(stored.toString("utf8")).toBe(replacement);
+    expect(data.manifest.outputs).toEqual([expected]);
+    expect(data.manifest.identity.source_tree).toEqual([expected]);
+    const blobPath = path.join(workdirsRoot, ".wpkg-blobs", "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
+    expect(fs.readFileSync(blobPath)).toEqual(stored);
   });
 
   test("directory ingest preserves relative POSIX paths, auto-detects Case from cwd, refuses empty/missing source, and blocks frozen v1-v4 --from/--case", () => {
@@ -315,12 +343,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       { cwd: tmp },
     );
     expect(resA.exitCode).toBe(0);
-    const dataA = CliEnvelopeSchema.parse(JSON.parse(resA.stdout)).data as {
-      status: string;
-      pkgId: string;
-      storeDir: string;
-      newBlobCount: number;
-    };
+    const dataA = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(resA.stdout)).data);
     expect(dataA.status).toBe("ingested");
     expect(dataA.newBlobCount).toBe(1);
 
@@ -330,12 +353,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       { cwd: tmp },
     );
     expect(resA2.exitCode).toBe(0);
-    const dataA2 = CliEnvelopeSchema.parse(JSON.parse(resA2.stdout)).data as {
-      status: string;
-      pkgId: string;
-      storeDir: string;
-      newBlobCount: number;
-    };
+    const dataA2 = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(resA2.stdout)).data);
     expect(dataA2.status).toBe("reused");
     expect(dataA2.pkgId).toBe(dataA.pkgId);
     expect(dataA2.storeDir).toBe(dataA.storeDir);
@@ -348,13 +366,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       { cwd: tmp },
     );
     expect(resB.exitCode).toBe(0);
-    const dataB = CliEnvelopeSchema.parse(JSON.parse(resB.stdout)).data as {
-      status: string;
-      pkgId: string;
-      storeDir: string;
-      newBlobCount: number;
-      manifest: { outputs: Array<{ sha256: string }> };
-    };
+    const dataB = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(resB.stdout)).data);
     expect(dataB.status).toBe("ingested");
     expect(dataB.pkgId).toBe(dataA.pkgId);
     expect(dataB.newBlobCount).toBe(0);
@@ -401,10 +413,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       { cwd: tmp },
     );
     expect(probeRes.exitCode).toBe(0);
-    const probeData = CliEnvelopeSchema.parse(JSON.parse(probeRes.stdout)).data as {
-      pkgId: string;
-      manifest: Record<string, unknown>;
-    };
+    const probeData = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(probeRes.stdout)).data);
     const realHex = probeData.pkgId.slice("sha256:".length);
     const short8 = realHex.slice(0, 8);
     const short12 = realHex.slice(0, 12);
@@ -427,10 +436,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       { cwd: tmp },
     );
     expect(ingestRes.exitCode).toBe(0);
-    const ingestData = CliEnvelopeSchema.parse(JSON.parse(ingestRes.stdout)).data as {
-      dirName: string;
-      pkgId: string;
-    };
+    const ingestData = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(ingestRes.stdout)).data);
     expect(ingestData.dirName).toBe(`sample-${short12}`);
     expect(fs.existsSync(path.join(case2, "store", `sample-${short12}`, "manifest.json"))).toBe(true);
 
@@ -440,8 +446,9 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     try {
       resolvePkgRef(case2, short8);
     } catch (err) {
-      expect((err as { exitCode: number; code: string }).exitCode).toBe(2);
-      expect((err as { exitCode: number; code: string }).code).toBe("AMBIGUOUS_PKG_REF");
+      if (!(err instanceof WpkgError)) throw err;
+      expect(err.exitCode).toBe(2);
+      expect(err.code).toBe("AMBIGUOUS_PKG_REF");
     }
 
     // 2. Unique 12-hex prefix -> resolves real package
@@ -458,8 +465,9 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       resolvePkgRef(case2, realHex.slice(0, 3));
       expect.unreachable();
     } catch (err) {
-      expect((err as { exitCode: number; code: string }).exitCode).toBe(2);
-      expect((err as { exitCode: number; code: string }).code).toBe("INVALID_PKG_REF");
+      if (!(err instanceof WpkgError)) throw err;
+      expect(err.exitCode).toBe(2);
+      expect(err.code).toBe("INVALID_PKG_REF");
     }
 
     // 5. Missing package -> Exit 3
@@ -467,8 +475,9 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
       resolvePkgRef(case2, "deadbeefcafe");
       expect.unreachable();
     } catch (err) {
-      expect((err as { exitCode: number; code: string }).exitCode).toBe(3);
-      expect((err as { exitCode: number; code: string }).code).toBe("PKG_NOT_FOUND");
+      if (!(err instanceof WpkgError)) throw err;
+      expect(err.exitCode).toBe(3);
+      expect(err.code).toBe("PKG_NOT_FOUND");
     }
   });
 });

@@ -1,7 +1,7 @@
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import { z } from "zod";
-import { WpkgError } from "../core/exit.ts";
-import { EXIT_USAGE_OR_FREEZE } from "./cli.ts";
+import { WpkgError } from "../core/wpkg-error.ts";
+import { EXIT_USAGE_OR_FREEZE } from "./exit-code.ts";
 
 export const PACKAGE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]*$/;
 export const MAX_PACKAGE_SLUG_LENGTH = 24;
@@ -28,10 +28,8 @@ export const HermeticitySchema = z.enum(["pure", "assumed-pure", "impure"]);
 export type Hermeticity = z.infer<typeof HermeticitySchema>;
 
 export type JsonPrimitive = string | number | boolean | null;
-export type JsonValue =
-  | JsonPrimitive
-  | readonly JsonValue[]
-  | { readonly [key: string]: JsonValue };
+type JsonObject = { readonly [key: string]: JsonValue };
+export type JsonValue = JsonPrimitive | readonly JsonValue[] | JsonObject;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -41,18 +39,18 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-export const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
-  z.union([
-    z.string(),
-    z.number().finite(),
-    z.boolean(),
-    z.null(),
-    z.array(JsonValueSchema),
-    z.record(z.string(), JsonValueSchema).refine(isPlainRecord, {
-      message: "Expected a plain JSON object (non-JSON types are rejected)",
-    }),
-  ]),
-);
+export const JsonObjectSchema: z.ZodType<JsonObject> = z
+  .custom<JsonObject>(isPlainRecord, "Expected a plain JSON object")
+  .pipe(z.record(z.string(), z.lazy(() => JsonValueSchema)));
+
+export const JsonValueSchema: z.ZodType<JsonValue> = z.union([
+  z.string(),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+  z.array(z.lazy(() => JsonValueSchema)),
+  JsonObjectSchema,
+]);
 
 const RelativePosixPathSchema = z
   .string()

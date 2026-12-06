@@ -31,4 +31,11 @@ A `<pkg_ref>` can be a full Package ID, unique hash prefix, Store directory name
 - `deliveries/` at the Project root is the human front door. A Delivery links to one immutable Build; attach Verify evidence without modifying the Build. Use `wpkg project deliver pack` for a dereferenced archive, and record only real sends with `wpkg project dispatch`. A send is not a decision or sign-off.
 - Keep `registry/timeline.md` and `registry/current/` user-directed. The timeline records explicitly supplied narrative; a Current Slot points to one authoritative Package. Ingest official datasets as `Source` Packages rather than creating a separate registry data shelf.
 - The shared `.wpkg-blobs/sha256/` Source Blob Cache deduplicates read-only files and backs them up to configured mirrors. Use `wpkg blob prune` only for mirror-verified dehydration and `wpkg blob pull` for explicit rehydration. Do not unlink or edit Source files by hand.
+- In the `workdirs/` Syncthing folder, add these patterns to `.stignore` to keep live Drafts, unfinished Store writes, and the machine-local cache off the sync:
+
+  ```text
+  */drafts/
+  */store/.staging-*
+  /.wpkg-blobs/
+  ```
 - Doctor and `wpkg project view [project]` are read-only. The foreground Viewer prints a temporary loopback URL and stops with Ctrl+C. Fix reported Delivery/Current Slot link drift explicitly with `wpkg project repair-links`; preserve real files and directories.

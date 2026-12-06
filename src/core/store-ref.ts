@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
-import { DeliveryYamlSchema, SlotYamlSchema } from "../schemas/delivery.ts";
+import { DeliveryYamlSchema } from "../schemas/delivery.ts";
 import {
   PackageManifestSchema,
   PackageSlugSchema,
@@ -11,6 +11,7 @@ import {
   type Sha256Prefixed,
 } from "../schemas/package.ts";
 import { validateProjectName } from "./case.ts";
+import { readSlotSnapshot, resolveSlotStorage } from "./current-slot.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
 import { stripSha256Prefix } from "./hash.ts";
@@ -75,31 +76,25 @@ export function findCaseAncestor(startDir: string): string | undefined {
 }
 
 export function resolveCaseDir(caseOption: string | undefined, cwd: string): string {
-  if (caseOption !== undefined) {
-    const resolved = path.resolve(cwd, caseOption);
-    assertNotFrozenLegacy([resolved], cwd);
-    if (!isCaseDirectory(resolved)) {
-      throw new WpkgError(
-        EXIT_PRECONDITION,
-        "INVALID_CASE_DIR",
-        `Path "${resolved}" is not a valid Case directory (expected store/ and drafts/ subdirectories).`,
-        { caseDir: resolved },
-      );
-    }
-    return resolved;
+  const resolved = caseOption === undefined ? findCaseAncestor(cwd) : path.resolve(cwd, caseOption);
+  if (resolved === undefined) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "CASE_NOT_FOUND",
+      `No Case directory (containing store/ and drafts/) found from "${cwd}". Pass --case <dir> or run inside a Case directory.`,
+      { cwd },
+    );
   }
-
-  const found = findCaseAncestor(cwd);
-  if (found !== undefined) {
-    return found;
+  assertNotFrozenLegacy([resolved, path.join(resolved, "store"), path.join(resolved, "drafts")], cwd);
+  if (caseOption !== undefined && !isCaseDirectory(resolved)) {
+    throw new WpkgError(
+      EXIT_PRECONDITION,
+      "INVALID_CASE_DIR",
+      `Path "${resolved}" is not a valid Case directory (expected store/ and drafts/ subdirectories).`,
+      { caseDir: resolved },
+    );
   }
-
-  throw new WpkgError(
-    EXIT_PRECONDITION,
-    "CASE_NOT_FOUND",
-    `No Case directory (containing store/ and drafts/) found from "${cwd}". Pass --case <dir> or run inside a Case directory.`,
-    { cwd },
-  );
+  return resolved;
 }
 
 export function readStoreManifest(pkgDir: string): PackageManifest {
@@ -178,6 +173,7 @@ function assertSafeSingleFolderName(name: string, label: string): string {
 function readDeliveryPkgId(projectDir: string, deliveryFolder: string): Sha256Prefixed {
   const folder = assertSafeSingleFolderName(deliveryFolder, "delivery");
   const deliveryYamlPath = path.join(path.resolve(projectDir), "deliveries", folder, "delivery.yaml");
+  assertNotFrozenLegacy([deliveryYamlPath], projectDir);
   if (!fs.existsSync(deliveryYamlPath)) {
     throw new WpkgError(
       EXIT_PRECONDITION,
@@ -222,39 +218,16 @@ function readSlotPkgId(projectDir: string, slotName: string): Sha256Prefixed {
       { slot },
     );
   }
-  const slotYamlPath = path.join(path.resolve(projectDir), "registry", "current", slot, "slot.yaml");
-  if (!fs.existsSync(slotYamlPath)) {
-    throw new WpkgError(
-      EXIT_PRECONDITION,
-      "SLOT_NOT_FOUND",
-      `Current slot "${slot}" not found at ${slotYamlPath}.`,
-      { slot, slotYamlPath },
-    );
+  const slotDir = path.join(path.resolve(projectDir), "registry", "current", slot);
+  const slotYamlPath = path.join(slotDir, "slot.yaml");
+  assertNotFrozenLegacy([slotYamlPath], projectDir);
+  const storage = resolveSlotStorage(slotDir);
+  if (storage !== undefined) assertNotFrozenLegacy([path.join(storage.dir, "slot.yaml")], projectDir);
+  const snapshot = readSlotSnapshot(slotDir, storage);
+  if (snapshot === undefined) {
+    throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current slot "${slot}" not found at ${slotYamlPath}.`, { slot, slotYamlPath });
   }
-  let rawYaml: unknown;
-  try {
-    rawYaml = YAML.parse(fs.readFileSync(slotYamlPath, "utf8"));
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new WpkgError(
-      EXIT_IO_OR_CORRUPT,
-      "SLOT_YAML_CORRUPT",
-      `Failed to parse slot.yaml at ${slotYamlPath}: ${reason}`,
-      { slotYamlPath },
-    );
-  }
-  const parsed = SlotYamlSchema.safeParse(rawYaml);
-  if (!parsed.success) {
-    throw new WpkgError(
-      EXIT_IO_OR_CORRUPT,
-      "INVALID_SLOT_YAML",
-      `Invalid slot.yaml schema at ${slotYamlPath}: ${parsed.error.issues
-        .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
-        .join("; ")}`,
-      { slotYamlPath, issues: parsed.error.issues },
-    );
-  }
-  return parsed.data.pkg_id;
+  return snapshot.slotData.pkg_id;
 }
 
 function parseHexPrefixOrDirName(pkgRef: string): string | undefined {

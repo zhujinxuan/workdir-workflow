@@ -229,11 +229,12 @@ test("dingyuan: hourly PPU revision, terminal QA, external Dispatch and read-onl
   const qa = f.attach(delivery.folderName, verify.pkgId, "qa");
   expect(read(path.join(delivery.deliverableLink, HOURLY))).toBe(REVISED);
   expect(read(path.join(qa.verificationLink, "index.html"))).toBe(report);
+  const pack = PackDeliveryResultSchema.parse(f.projectCommand("deliver", "pack", delivery.folderName, "--include-verify").data);
+  expect(DeliveryYamlSchema.parse(YAML.parse(read(delivery.deliveryYamlPath))).dispatches).toEqual([]);
   const dispatch = DispatchResultSchema.parse(f.projectCommand("dispatch", delivery.folderName,
-    "--channel", "email", "--recipient", "Grid review", "--operator", "Analyst").data);
-  const pack = PackDeliveryResultSchema.parse(f.projectCommand("deliver", "pack", delivery.folderName,
-    "--include-verify", "--dispatch-id", dispatch.dispatch.id).data);
-  expect(pack).toMatchObject({ format: "zip", includedVerify: true, fileCount: 3, dispatchId: "d01" });
+    "--bundle", pack.bundleAbsPath, "--include-verify", "--channel", "email", "--recipient", "Grid review", "--operator", "Analyst").data);
+  expect(dispatch.dispatch.id).toBe("d01");
+  expect(pack).toMatchObject({ format: "zip", includedVerify: true, fileCount: 3 });
   expect(pack.bundleFile).toContain(latest.pkgId.slice(7, 15));
   const ledger = DeliveryYamlSchema.parse(YAML.parse(read(delivery.deliveryYamlPath)));
   const digest = sha256(fs.readFileSync(pack.bundleAbsPath));

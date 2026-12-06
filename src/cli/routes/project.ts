@@ -37,11 +37,6 @@ interface DeliverPackFlags extends GlobalFlags {
   readonly format?: string | undefined;
   readonly includeVerify: boolean;
   readonly dest?: string | undefined;
-  readonly dispatchId?: string | undefined;
-  readonly channel?: string | undefined;
-  readonly recipient?: string | undefined;
-  readonly operator?: string | undefined;
-  readonly note?: string | undefined;
   readonly project?: string | undefined;
 }
 
@@ -226,37 +221,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
         dest: {
           kind: "parsed",
           parse: (val: string) => val,
-          brief: "Override default outbound/<delivery>-<pkg8>[+verify].<ext> path",
-          optional: true,
-        },
-        dispatchId: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Update an existing Dispatch record (e.g. d01) with bundle_file & bundle_sha256",
-          optional: true,
-        },
-        channel: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Channel for creating a new Dispatch record alongside packing",
-          optional: true,
-        },
-        recipient: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Recipient for creating a new Dispatch record alongside packing",
-          optional: true,
-        },
-        operator: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Operator for creating a new Dispatch record alongside packing",
-          optional: true,
-        },
-        note: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Optional note for newly created Dispatch record",
+          brief: "Write a new archive inside this Delivery's outbound/ or outside the managed workdirs",
           optional: true,
         },
         project: {
@@ -286,11 +251,6 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
           config,
           ...(flags.format !== undefined ? { format: flags.format } : {}),
           ...(flags.dest !== undefined ? { dest: flags.dest } : {}),
-          ...(flags.dispatchId !== undefined ? { dispatchId: flags.dispatchId } : {}),
-          ...(flags.channel !== undefined ? { channel: flags.channel } : {}),
-          ...(flags.recipient !== undefined ? { recipient: flags.recipient } : {}),
-          ...(flags.operator !== undefined ? { operator: flags.operator } : {}),
-          ...(flags.note !== undefined ? { note: flags.note } : {}),
           ...(flags.project !== undefined ? { projectOption: flags.project } : {}),
         });
         return {
@@ -303,7 +263,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
 
   const dispatchCommand = buildCommand<DispatchFlags, [deliveryFolder: string], WpkgContext>({
     docs: {
-      brief: "Append an external send event to delivery.yaml dispatches[]",
+      brief: "Record a completed external send; this command does not transmit files",
     },
     parameters: {
       flags: {
@@ -332,12 +292,12 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
         bundle: {
           kind: "parsed",
           parse: (val: string) => val,
-          brief: "Optional archive file path to hash and record as bundle_file/bundle_sha256",
+          brief: "Path from cwd to the exact archive sent (Pack prints the absolute path)",
           optional: true,
         },
         includeVerify: {
           kind: "boolean",
-          brief: "Record included_verify: true when recording a bundle",
+          brief: "Attest that the sent archive included Verify evidence (requires --bundle)",
           default: false,
         },
         project: {

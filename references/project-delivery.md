@@ -10,20 +10,25 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
    ```
 
    Use the returned dated folder name for `$delivery_folder`. The full folder name is at most 40 characters. `deliverable/` points to the Build's `out/`; `verification/` holds separate Verify Links. A Delivery cannot be repointed to a different Build. Multiple sends of the same Delivery get separate ledger entries, not duplicated folders.
-2. If sending an archive, pack real bytes (ZIP by default; use `--format 7z` for 7z, `--include-verify` only if intended). Pack prints the file path and digest; use the returned path below. After actually sending, record the event, adding the bundle path only if one was sent:
+2. If sending an archive, pack real bytes (ZIP by default; use `--format 7z` for 7z). Use `--include-verify` only when the send should include the attached Verify evidence. Pack prints the absolute archive path and SHA-256 digest (JSON: `bundleAbsPath` and `bundleSha256`); it does not record or send anything.
 
    ```bash
    wpkg project deliver pack "$delivery_folder"
+   # Actually send the resulting archive before recording the event.
    wpkg project dispatch "$delivery_folder" --channel "$channel" --recipient "$recipient" --operator "$operator" --bundle "$bundle_path"
    ```
 
-   Add `--include-verify` to dispatch when the recorded bundle includes Verify. Keep dispatches factual; packing without sending is not a dispatch. The archive under `outbound/` can be pruned without removing canonical Package bytes or recorded send evidence. Use a default app for recipient formats that the Viewer cannot preview.
+   Pass `--bundle` only if an archive was actually sent, using the exact file sent. Dispatch hashes that file rather than trusting a supplied digest. Add `--include-verify` to dispatch to attest that the archive included Verify evidence. A send without an archive omits both flags.
+
+   Pack never replaces an existing file or reuses an archive path already recorded in the Project, even after pruning. To pack again, use `--dest` with a new path inside this Delivery's `outbound/` or outside the managed workdirs. Pruning `outbound/` does not remove canonical Package bytes or send records. Use a default app for recipient formats that the Viewer cannot preview.
 3. On user direction, set or update a Current Slot for one authoritative `Build` or official `Source`. Use a multi-input Build when several disciplines should form one baseline; do not put unmanaged assets in the Project Registry.
 
    ```bash
    wpkg project slot set "$slot" "$pkg_ref" --note "$one_line_rationale"
    wpkg project slot list
    ```
+
+   A Current Slot publishes `slot.yaml` and `out/` together as one pointer. If a real directory occupies the requested name, leave its contents untouched and choose a new name.
 
    Author `registry/timeline.md` only from user-supplied narrative. Use `## YYYY-MM-DD — Title` or `## YYYY-MM — Title` and optionally link `../deliveries/<folder>`. A change to a Current Slot does not retarget existing Recipes or Deliveries.
 

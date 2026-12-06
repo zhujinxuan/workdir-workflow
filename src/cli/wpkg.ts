@@ -16,6 +16,7 @@ import {
   EXIT_USAGE_OR_FREEZE,
   type WpkgExitCode,
 } from "../schemas/cli.ts";
+import { IngestResultSchema } from "../schemas/ingest.ts";
 import {
   SHARED_GLOBAL_FLAGS,
   type CommandSuccess,
@@ -43,7 +44,6 @@ async function runWpkgCommand(
 ): Promise<void> {
   ctx.commandName = commandName;
   try {
-    assertNotFrozenLegacy([], ctx.cwd);
     const result = await fn();
     writeSuccessOutput(ctx.realStreams, {
       json: ctx.json,
@@ -134,7 +134,7 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
       }
       const verb = result.status === "reused" ? "Reused existing Source package" : "Ingested Source package";
       return {
-        data: result,
+        data: IngestResultSchema.parse(result),
         humanText: `${verb} ${result.dirName} (${result.pkgId}) at ${result.storeDir} [${result.blobCount} file(s), ${result.newBlobCount} new blob(s)]`,
       };
     });
@@ -151,10 +151,7 @@ const pkgRoutes = buildRouteMap({
   docs: { brief: "Package ingestion, Draft lifecycle, Seal, diff, and lineage commands" },
 });
 
-const blobRoutes = buildBlobRoutes({
-  sharedGlobalFlags: SHARED_GLOBAL_FLAGS,
-  runWpkgCommand,
-});
+const blobRoutes = buildBlobRoutes({ runCommand: runWpkgCommand });
 
 const rootRoutes = buildRouteMap({
   routes: {
@@ -293,15 +290,20 @@ export async function runWpkgCli(
 
   const globals = extractGlobalFlags(argv);
   const commandLabel = inferCommandLabel(globals.forwardedArgv);
+  try {
+    assertNotFrozenLegacy([], cwd);
+  } catch (error) {
+    if (!(error instanceof WpkgError)) throw error;
+    return writeErrorOutput(realStreams, { json: globals.json, command: commandLabel, error });
+  }
 
   if (globals.parseError !== undefined) {
     const err = new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_USAGE", globals.parseError);
-    writeErrorOutput(realStreams, {
+    return writeErrorOutput(realStreams, {
       json: globals.json,
       command: commandLabel,
       error: err,
     });
-    return err.exitCode;
   }
 
   let bufferedStdout = "";
@@ -343,13 +345,12 @@ export async function runWpkgCli(
   }
 
   if (context.caughtError !== undefined) {
-    writeErrorOutput(realStreams, {
+    return writeErrorOutput(realStreams, {
       json: context.json,
       command: context.commandName,
       error: context.caughtError,
       advisories: context.advisories,
     });
-    return context.caughtError.exitCode;
   }
 
   const rawExit = typeof stricliProcess.exitCode === "number" ? stricliProcess.exitCode : 0;
@@ -369,12 +370,11 @@ export async function runWpkgCli(
     bufferedStdout.trim() ||
     `Command failed with exit code ${rawExit}`;
   const errorCode = rawExit === -5 ? "UNKNOWN_COMMAND" : "INVALID_USAGE";
-  writeErrorOutput(realStreams, {
+  return writeErrorOutput(realStreams, {
     json: globals.json,
     command: commandLabel,
     error: new WpkgError(mappedExit, errorCode, message),
   });
-  return mappedExit;
 }
 
 if (import.meta.main) {

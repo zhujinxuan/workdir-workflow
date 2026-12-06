@@ -3,10 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
-import { z } from "zod";
+import { BlobPruneResultSchema, BlobPullResultSchema } from "../src/schemas/blob.ts";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
-import { DeliverResultSchema } from "../src/schemas/delivery.ts";
+import { DeliverResultSchema, SlotSetResultSchema } from "../src/schemas/delivery.ts";
 import { DraftCreateResultSchema, DraftMetaSchema, DraftRunResultSchema, SealResultSchema } from "../src/schemas/draft.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import {
   CaseCopyResultSchema,
   PackageDiffResultSchema,
@@ -71,7 +73,7 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
   if (res.exitCode !== 0) {
     throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  return z.string().parse(z.record(z.unknown()).parse(parseEnvelope(res.stdout).data).caseDir);
+  return CaseNewResultSchema.parse(parseEnvelope(res.stdout).data).caseDir;
 }
 
 function ingestSource(
@@ -89,12 +91,7 @@ function ingestSource(
   if (res.exitCode !== 0) {
     throw new Error(`ingest failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  const data = z.record(z.unknown()).parse(parseEnvelope(res.stdout).data);
-  return {
-    pkgId: z.string().parse(data.pkgId),
-    dirName: z.string().parse(data.dirName),
-    storeDir: z.string().parse(data.storeDir),
-  };
+  return IngestResultSchema.parse(parseEnvelope(res.stdout).data);
 }
 
 function createScriptedDraft(options: {
@@ -427,12 +424,11 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     const delivery = DeliverResultSchema.parse(cli(origin, config, "project", "deliver", a.pkgId, "--slug", "export").data);
     const deliveryRef = `delivery:${delivery.folderName}`;
     const currentRef = "current:preferred";
-    cli(origin, config, "project", "slot", "set", "preferred", b.pkgId, "--note", "latest");
+    SlotSetResultSchema.parse(cli(origin, config, "project", "slot", "set", "preferred", b.pkgId, "--note", "latest").data);
 
     for (const [ref, pkg, detach] of [[deliveryRef, a, false], [currentRef, b, true]] as const) {
-      const pull = z.record(z.unknown()).parse(cli(tmp, config, "blob", "pull", ref).data);
-      const pulled = z.record(z.unknown()).parse(z.array(z.unknown()).parse(pull.packages)[0]);
-      expect(pulled.pkgId).toBe(pkg.pkgId);
+      const pull = BlobPullResultSchema.parse(cli(tmp, config, "blob", "pull", ref).data);
+      expect(pull.packages.map(pulled => pulled.pkgId)).toEqual([pkg.pkgId]);
       const caseDir = detach ? detachedTarget : target;
       const seed = DraftCreateResultSchema.parse(cli(caseDir, config,
         "pkg", "draft", "new", "seed", "--from", ref, ...(detach ? ["--detach"] : []),
@@ -523,7 +519,7 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
       { cwd: target, args: ["case", "copy", source.pkgId] },
     ];
     for (const { cwd, args } of commands) {
-      cli(tmp, config, "blob", "prune", "--budget", "0B");
+      BlobPruneResultSchema.parse(cli(tmp, config, "blob", "prune", "--budget", "0B").data);
       expect(fs.existsSync(srcOut)).toBe(false);
       fs.unlinkSync(keep);
       const offline = runWpkg([...args, "--json", "--config", config], { cwd, env: { WPKG_MIRROR_SCAN_DIRS: "" } });

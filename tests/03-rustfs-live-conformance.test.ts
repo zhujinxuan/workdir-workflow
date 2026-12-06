@@ -3,7 +3,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli", "wpkg.ts");
@@ -89,18 +91,14 @@ describe.if(HAS_LIVE_RUSTFS)("live rustfs mount conformance (isolated experiment
         tmp,
       );
       expect(caseRes1.exitCode).toBe(0);
-      const case1Dir = (
-        CliEnvelopeSchema.parse(JSON.parse(caseRes1.stdout)).data as { caseDir: string }
-      ).caseDir;
+      const case1Dir = CaseNewResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(caseRes1.stdout)).data).caseDir;
 
       const caseRes2 = runWpkg(
         ["case", "new", "live-two", "--project", "conformance", "--json", "--config", configPath],
         tmp,
       );
       expect(caseRes2.exitCode).toBe(0);
-      const case2Dir = (
-        CliEnvelopeSchema.parse(JSON.parse(caseRes2.stdout)).data as { caseDir: string }
-      ).caseDir;
+      const case2Dir = CaseNewResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(caseRes2.stdout)).data).caseDir;
 
       const payloadBytes = Buffer.from(`live-rustfs-payload-${crypto.randomUUID()}\n`, "utf8");
       const srcFile = path.join(tmp, "sample-live.bin");
@@ -114,12 +112,7 @@ describe.if(HAS_LIVE_RUSTFS)("live rustfs mount conformance (isolated experiment
       expect(ingest1.exitCode).toBe(0);
       const ingest1Env = CliEnvelopeSchema.parse(JSON.parse(ingest1.stdout));
       expect(ingest1Env.advisories ?? []).toHaveLength(0);
-      const ingest1Data = ingest1Env.data as {
-        pkgId: string;
-        storeDir: string;
-        mirrorSync?: { copiedCount: number; skippedCount: number };
-        manifest: { outputs: Array<{ sha256: string; size: number }> };
-      };
+      const ingest1Data = IngestResultSchema.parse(ingest1Env.data);
       expect(ingest1Data.mirrorSync?.copiedCount).toBe(1);
 
       const hex = ingest1Data.manifest.outputs[0]!.sha256.slice("sha256:".length);
@@ -147,9 +140,7 @@ describe.if(HAS_LIVE_RUSTFS)("live rustfs mount conformance (isolated experiment
         tmp,
       );
       expect(ingest2.exitCode).toBe(0);
-      const ingest2Data = CliEnvelopeSchema.parse(JSON.parse(ingest2.stdout)).data as {
-        mirrorSync?: { copiedCount: number; skippedCount: number };
-      };
+      const ingest2Data = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(ingest2.stdout)).data);
       expect(ingest2Data.mirrorSync?.copiedCount).toBe(0);
       expect(ingest2Data.mirrorSync?.skippedCount).toBe(1);
 

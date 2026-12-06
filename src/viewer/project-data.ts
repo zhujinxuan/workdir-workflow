@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { parseTimelineMarkdown, readDeliveryYaml, readSlotYaml } from "../core/delivery.ts";
+import { readSlotYaml, resolveSlotStorage } from "../core/current-slot.ts";
+import { readDeliveryYaml } from "../core/delivery.ts";
+import { parseTimelineMarkdown } from "../core/timeline.ts";
 import { lineageDepth } from "../core/lineage.ts";
+import { findMarkdownH1 } from "../core/markdown-heading.ts";
 import type { DeliveryVerification } from "../schemas/delivery.ts";
 import { PackageManifestSchema, type PackageManifest, type Sha256Prefixed } from "../schemas/package.ts";
 import { ViewerPathSchema, type VerifyPreview, type ViewerEdge, type ViewerNode, type ViewerStarMap, type ViewerTimeline } from "../schemas/viewer.ts";
@@ -28,11 +31,11 @@ function file(projectDir: string, relative: string) {
   return target?.stat.isFile() ? target : undefined;
 }
 
-function folders(projectDir: string, relative: string): string[] {
+function folders(projectDir: string, relative: string, allowSlotPointers = false): string[] {
   const target = inspect(projectDir, relative);
   if (!target?.stat.isDirectory()) return [];
   return fs.readdirSync(target.absolute, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && ViewerPathSchema.safeParse(entry.name).success)
+    .filter((entry) => (entry.isDirectory() || (allowSlotPointers && entry.isSymbolicLink())) && !entry.name.startsWith(".") && ViewerPathSchema.safeParse(entry.name).success)
     .map((entry) => entry.name)
     .sort();
 }
@@ -104,21 +107,26 @@ export function readProjectTimeline(projectDir: string): ProjectTimeline {
   }
 
   const slots: ViewerTimeline["slots"] = [];
-  for (const folder of folders(projectDir, "registry/current")) {
+  for (const folder of folders(projectDir, "registry/current", true)) {
     const directory = `registry/current/${folder}`;
-    const metadata = file(projectDir, `${directory}/slot.yaml`);
+    const storage = resolveSlotStorage(path.join(projectDir, directory));
+    if (storage === undefined) continue;
+    const stored = projectRelativePath(projectDir, storage.dir);
+    if (stored === undefined) continue;
+    const metadata = file(projectDir, `${stored}/slot.yaml`);
     if (metadata === undefined) continue;
     const { schema: _schema, pkg_relpath, ...data } = readSlotYaml(metadata.absolute);
+    if (data.slot !== folder) continue;
     const outPath = `${directory}/out`;
-    const actual = inspect(projectDir, outPath);
+    const actual = inspect(projectDir, `${stored}/out`);
     const relative = metadataRelative(projectDir, directory, pkg_relpath);
     const expected = relative === undefined ? undefined : inspect(projectDir, relative);
     slots.push({
       ...data,
       outPath,
-      linkHealthy: actual?.stat.isDirectory() === true && expected?.stat.isDirectory() === true &&
+      linkHealthy: !storage.moved && actual?.stat.isDirectory() === true && expected?.stat.isDirectory() === true &&
         path.relative(actual.absolute, expected.absolute) === "" &&
-        fs.lstatSync(path.join(projectDir, outPath)).isSymbolicLink(),
+        fs.lstatSync(path.join(storage.dir, "out")).isSymbolicLink(),
     });
   }
 
@@ -136,28 +144,6 @@ interface PackageCopy {
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-export function readH1(markdown: string): string | undefined {
-  let fence: string | undefined;
-  let previous = "";
-  for (const line of markdown.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence !== undefined) {
-      if (marker?.[1]?.startsWith(fence) && marker[2]?.trim() === "") fence = undefined;
-      continue;
-    }
-    if (marker?.[1] !== undefined) {
-      fence = marker[1];
-      previous = "";
-      continue;
-    }
-    const heading = /^ {0,3}#[\t ]+(.+)$/.exec(line)?.[1]?.replace(/[\t ]+#+[\t ]*$/, "").trim();
-    if (heading) return heading;
-    if (previous && /^ {0,3}=+[\t ]*$/.test(line)) return previous;
-    previous = /^ {0,3}[^\s#>*`~|]/.test(line) ? line.trim() : "";
-  }
-  return undefined;
 }
 
 type PackageTitleCandidate = Pick<PackageCopy, "caseName" | "packagePath" | "readmeMtime" | "title"> & {
@@ -201,7 +187,7 @@ function packageCopies(projectDir: string): Map<Sha256Prefixed, PackageCopy[]> {
         manifest, caseName, packagePath,
         readmeSize: readme?.stat.size,
         readmeMtime: readme?.stat.mtimeMs,
-        title: readme && readH1(fs.readFileSync(readme.absolute, "utf8")),
+        title: readme && findMarkdownH1(fs.readFileSync(readme.absolute, "utf8"))?.title,
       };
       const copies = copiesById.get(manifest.pkg_id);
       if (copies === undefined) copiesById.set(manifest.pkg_id, [copy]);
@@ -320,6 +306,16 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
     }
   }
 
+  // A Current Slot also references the inputs of its authoritative Package.
+  const current = new Set<Sha256Prefixed>();
+  const pending = timeline.slots.map(({ pkg_id }) => pkg_id);
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    if (current.has(id)) continue;
+    current.add(id);
+    const node = nodes.get(id);
+    if (node !== undefined) for (const input of Object.values(node.inputs)) pending.push(input.pkg);
+  }
+
   for (const node of nodes.values()) {
     measure(node);
     const previous = preferred.get(node.pkgId)?.manifest.meta.revised_from;
@@ -331,10 +327,10 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
       const trial = nodes.get(prior);
       if (trial === undefined) break;
       chain.add(prior);
-      node.trialPkgIds.push(prior);
-      if (folder === null ? trial.deliveryFolders.length === 0 : !trial.deliveryFolders.includes(folder)) node.foldedTrialCount += 1;
+      if (trial.deliveryFolders.length === 0 && !current.has(prior)) node.trialPkgIds.push(prior);
       prior = preferred.get(prior)?.manifest.meta.revised_from;
     }
+    node.foldedTrialCount = node.trialPkgIds.length;
   }
   return { focus: folder, nodes: [...nodes.values()], edges };
 }

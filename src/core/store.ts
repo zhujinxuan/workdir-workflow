@@ -11,6 +11,7 @@ import {
   resolveWorkdirsRoot,
   storeBlobFromFile,
   syncManifestBlobsToMirrors,
+  unlinkReadOnlySafe,
   type MirrorSyncSummary,
 } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
@@ -43,6 +44,7 @@ import {
 import {
   CaseCopyResultSchema,
   PackageManifestSchema,
+  SpecYamlSchema,
   parseSpecYaml,
   type CaseCopyPackage,
   type CaseCopyResult,
@@ -185,29 +187,35 @@ function collectSourceFiles(fromAbs: string): SourceFileItem[] {
 }
 
 export function removeTreeForce(targetDir: string): void {
-  if (!fs.existsSync(targetDir)) {
+  const stat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+  if (stat === undefined) {
     return;
   }
-  function makeWritableRecursive(dir: string): void {
-    for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, dirent.name);
-      if (dirent.isDirectory()) {
-        makeWritableRecursive(full);
-      } else {
-        try {
-          fs.chmodSync(full, 0o666);
-        } catch {
-          // ignore
-        }
-      }
+  if (!stat.isDirectory()) {
+    if (stat.isSymbolicLink()) {
+      fs.rmSync(targetDir, { force: true });
+    } else {
+      unlinkReadOnlySafe(targetDir);
+    }
+    return;
+  }
+  for (const entry of fs.readdirSync(targetDir, { withFileTypes: true })) {
+    const child = path.join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      removeTreeForce(child);
+    } else if (entry.isSymbolicLink()) {
+      fs.rmSync(child, { force: true });
+    } else {
+      unlinkReadOnlySafe(child);
     }
   }
   try {
-    makeWritableRecursive(targetDir);
-  } catch {
-    // ignore
+    fs.rmdirSync(targetDir);
+  } catch (err) {
+    if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+      throw err;
+    }
   }
-  fs.rmSync(targetDir, { recursive: true, force: true });
 }
 
 export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResult {
@@ -224,16 +232,16 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   const workdirsRoot = path.resolve(caseDir, "..", "..");
 
   const sourceFiles = collectSourceFiles(fromAbs);
-  const sourceTree: TreeEntry[] = sourceFiles.map((item) => {
-    const { size, sha256 } = hashFileBytes(item.srcPath);
-    return {
-      path: item.relPath,
-      size,
-      sha256,
-    };
+  let newBlobCount = 0;
+  const sourceTree: TreeEntry[] = sourceFiles.map(({ srcPath, relPath }) => {
+    const blob = storeBlobFromFile(workdirsRoot, srcPath);
+    if (!blob.alreadyExisted) {
+      newBlobCount += 1;
+    }
+    return { path: relPath, size: blob.size, sha256: blob.sha256 };
   });
 
-  const spec: SpecYaml = {
+  const spec = SpecYamlSchema.parse({
     schema: "workdir-pkg-spec/v5",
     role: "source",
     inputs: {},
@@ -246,7 +254,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
         version: "wpkg/v5",
       },
     },
-  };
+  });
 
   const identity: PackageIdentity = {
     schema: "workdir-pkg-spec/v5",
@@ -282,7 +290,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
       caseDir,
       workdirsRoot,
       blobCount: sourceTree.length,
-      newBlobCount: 0,
+      newBlobCount,
       manifest: existingManifest,
       ...(mirrorSync !== undefined ? { mirrorSync, advisories: mirrorSync.advisories } : {}),
     };
@@ -291,21 +299,15 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   const stagingDir = path.join(storeDir, `.staging-${slug}-${process.pid}`);
   removeTreeForce(stagingDir);
 
-  let newBlobCount = 0;
-  let finalStoreDir = path.join(storeDir, alloc.dirName);
+  const finalStoreDir = path.join(storeDir, alloc.dirName);
   let manifest: PackageManifest;
   try {
     const stagingOutDir = path.join(stagingDir, "out");
     fs.mkdirSync(stagingOutDir, { recursive: true });
     fs.writeFileSync(path.join(stagingDir, "spec.yaml"), YAML.stringify(spec), "utf8");
 
-    for (const item of sourceFiles) {
-      const blob = storeBlobFromFile(workdirsRoot, item.srcPath);
-      if (!blob.alreadyExisted) {
-        newBlobCount += 1;
-      }
-      const destFile = path.join(stagingOutDir, item.relPath);
-      materializeBlobHardlink(blob.blobPath, destFile);
+    for (const entry of sourceTree) {
+      materializeBlobHardlink(getBlobPath(workdirsRoot, entry.sha256), path.join(stagingOutDir, entry.path));
     }
 
     if (input.title !== undefined && input.title.trim().length > 0) {
@@ -425,7 +427,27 @@ export function copyPackageRecipeFiles(srcDir: string, destDir: string): void {
   if (fs.existsSync(check)) fs.copyFileSync(check, path.join(destDir, "check.py"));
 }
 
-function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest): void {
+function specImplMatchesIdentity(spec: SpecYaml["impl"], impl: PackageIdentity["impl"]): boolean {
+  const { runtime: declared, ...recipe } = spec;
+  const { runtime: resolved, ...execution } = impl;
+  if (declared.kind === "system") {
+    if (resolved.kind !== "system" || declared.name !== resolved.name ||
+        (declared.version ?? "unknown") !== resolved.version) return false;
+  } else {
+    if (resolved.kind === "system" || resolved.kind !== declared.kind ||
+        resolved.repo_id !== declared.repo_id ||
+        (declared.commit !== undefined && !resolved.git_commit.startsWith(declared.commit))) return false;
+    if (declared.kind === "repo" && resolved.kind === "repo" &&
+        declared.binary_sha256 !== resolved.binary_sha256) return false;
+  }
+  if (execution.mode === "scripted") {
+    const { scripts_tree: _, ...scripted } = execution;
+    return jcsStringify(recipe) === jcsStringify(scripted);
+  }
+  return jcsStringify(recipe) === jcsStringify(execution);
+}
+
+export function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest): void {
   const recomputed = computePackageHashesAndId(manifest.identity);
   if (
     recomputed.pkg_id !== manifest.pkg_id ||
@@ -441,6 +463,22 @@ function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest)
     );
   }
 
+  if (manifest.identity.role !== "source") {
+    for (const entry of fs.readdirSync(pkgDir, { withFileTypes: true })) {
+      const permitted = entry.isFile()
+        ? ["spec.yaml", "manifest.json", "README.md", "check.py"].includes(entry.name)
+        : entry.isDirectory() && (entry.name === "config" || entry.name === "out" ||
+          (entry.name === "scripts" && manifest.identity.impl.mode === "scripted"));
+      if (!permitted) {
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT,
+          "CORRUPT_STORE_ENTRY",
+          `Unexpected or non-regular package entry ${path.join(pkgDir, entry.name)}.`,
+        );
+      }
+    }
+  }
+
   const specPath = path.join(pkgDir, "spec.yaml");
   if (!fs.existsSync(specPath) || !fs.statSync(specPath).isFile()) {
     throw new WpkgError(
@@ -450,11 +488,21 @@ function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest)
       { pkgId: manifest.pkg_id, pkgDir, specPath },
     );
   }
-  const spec = parseSpecYaml(fs.readFileSync(specPath, "utf8"));
+  let spec: SpecYaml;
+  try {
+    spec = parseSpecYaml(fs.readFileSync(specPath, "utf8"));
+  } catch (err) {
+    if (err instanceof WpkgError) {
+      throw new WpkgError(EXIT_IO_OR_CORRUPT, err.code, `Invalid ${specPath}: ${err.message}`, err.details);
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_STORE_ENTRY", `Invalid ${specPath}: ${reason}`);
+  }
   if (
     spec.role !== manifest.identity.role ||
     jcsStringify(spec.inputs) !== jcsStringify(manifest.identity.inputs) ||
-    jcsStringify(spec.params) !== jcsStringify(manifest.identity.params)
+    jcsStringify(spec.params) !== jcsStringify(manifest.identity.params) ||
+    !specImplMatchesIdentity(spec.impl, manifest.identity.impl)
   ) {
     throw new WpkgError(
       EXIT_IO_OR_CORRUPT,
@@ -464,7 +512,7 @@ function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest)
     );
   }
 
-  const configTree = hashDirectoryTree(path.join(pkgDir, "config"));
+  const configTree = hashDirectoryTree(path.join(pkgDir, "config"), { regularFilesOnly: true });
   if (!treesEqual(configTree, manifest.identity.config_tree)) {
     throw new WpkgError(
       EXIT_IO_OR_CORRUPT,
@@ -476,7 +524,7 @@ function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest)
 
   if (manifest.identity.impl.mode === "scripted") {
     const scriptsTree = hashDirectoryTree(path.join(pkgDir, "scripts"), {
-      ignoreScriptsJunk: true,
+      regularFilesOnly: true,
     });
     if (!treesEqual(scriptsTree, manifest.identity.impl.scripts_tree)) {
       throw new WpkgError(
@@ -507,8 +555,10 @@ function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest)
         { pkgId: manifest.pkg_id, pkgDir, outDir },
       );
     }
-    const actualOutTree = hashDirectoryTree(outDir);
-    if (actualOutTree.length === 0 || !treesEqual(actualOutTree, manifest.outputs)) {
+    const actualOutTree = hashDirectoryTree(outDir, { regularFilesOnly: true });
+    if (actualOutTree.length === 0 || !treesEqual(actualOutTree, manifest.outputs) ||
+        (manifest.meta.hermeticity === "impure") !== (manifest.identity.out_tree !== undefined) ||
+        (manifest.identity.out_tree !== undefined && !treesEqual(actualOutTree, manifest.identity.out_tree))) {
       throw new WpkgError(
         EXIT_IO_OR_CORRUPT,
         "CORRUPT_STORE_OUTPUT",
@@ -516,20 +566,19 @@ function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageManifest)
         { pkgId: manifest.pkg_id, pkgDir },
       );
     }
-    if (manifest.self_check !== undefined) {
-      const checkPyPath = path.join(pkgDir, "check.py");
-      if (
-        !fs.existsSync(checkPyPath) ||
-        !fs.statSync(checkPyPath).isFile() ||
-        hashFileBytes(checkPyPath).sha256 !== manifest.self_check.script_sha256
-      ) {
-        throw new WpkgError(
-          EXIT_IO_OR_CORRUPT,
-          "CORRUPT_STORE_ENTRY",
-          `Package ${manifest.pkg_id} at ${pkgDir} check.py failed self_check sha256 verification.`,
-          { pkgId: manifest.pkg_id, pkgDir },
-        );
-      }
+    const checkPyPath = path.join(pkgDir, "check.py");
+    const check = manifest.self_check;
+    if (check === undefined ? fs.existsSync(checkPyPath) : (
+      check.exit_code !== 0 ||
+      !fs.existsSync(checkPyPath) ||
+      hashFileBytes(checkPyPath).sha256 !== check.script_sha256
+    )) {
+      throw new WpkgError(
+        EXIT_IO_OR_CORRUPT,
+        "CORRUPT_STORE_ENTRY",
+        `Package ${manifest.pkg_id} at ${pkgDir} check.py failed self_check sha256 verification.`,
+        { pkgId: manifest.pkg_id, pkgDir },
+      );
     }
   }
 }

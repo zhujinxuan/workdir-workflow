@@ -96,7 +96,7 @@ export function shouldIgnoreScriptEntry(name: string, isDir: boolean): boolean {
 
 export function hashDirectoryTree(
   dirPath: string,
-  options: { readonly ignoreScriptsJunk?: boolean } = {},
+  options: { readonly ignoreScriptsJunk?: boolean; readonly regularFilesOnly?: boolean } = {},
 ): TreeEntry[] {
   const resolvedRoot = path.resolve(dirPath);
   if (!fs.existsSync(resolvedRoot)) {
@@ -111,6 +111,13 @@ export function hashDirectoryTree(
       const fullPath = path.join(currentDir, dirent.name);
       let isDir = dirent.isDirectory();
       let isFile = dirent.isFile();
+      if (options.regularFilesOnly === true && !isDir && !isFile) {
+        throw new WpkgError(
+          EXIT_IO_OR_CORRUPT,
+          "CORRUPT_STORE_ENTRY",
+          `Expected a regular file or directory at ${fullPath}.`,
+        );
+      }
       if (dirent.isSymbolicLink()) {
         const stat = fs.statSync(fullPath);
         isDir = stat.isDirectory();

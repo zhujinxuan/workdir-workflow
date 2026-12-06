@@ -88,14 +88,15 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
     addPackage(project, { ...both, caseName: two, origin: one, title: "# Not the origin" });
     const middleOptions = { hex: "2", slug: "middle", role: "build", origin: "another-project-case", input: "1" } as const;
     const middle = addPackage(project, { ...middleOptions, caseName: one, title: "# Newest outside focus" });
-    const focusedMiddle = addPackage(project, { ...middleOptions, caseName: two, title: "# Delivery Case" });
+    const focusedMiddle = addPackage(project, { ...middleOptions, caseName: two, title: "Delivery Case\n=============\n" });
     fs.utimesSync(path.join(project, middle, "README.md"), new Date("2026-12-02"), new Date("2026-12-02"));
     fs.utimesSync(path.join(project, focusedMiddle, "README.md"), new Date("2026-12-01"), new Date("2026-12-01"));
     addPackage(project, { caseName: two, hex: "1", slug: "base", role: "build", input: "a", title: "```md\n# Not a title\n```" });
     addPackage(project, { caseName: two, hex: "3", slug: "layer3", role: "build", input: "2" });
     addPackage(project, { caseName: two, hex: "4", slug: "layer4", role: "build", input: "3" });
-    addPackage(project, { caseName: two, hex: "e", slug: "oldest", role: "build", input: "4" });
-    addPackage(project, { caseName: two, hex: "d", slug: "trial", role: "build", input: "4", previous: "e" });
+    addPackage(project, { caseName: two, hex: "0", slug: "trial", role: "build", input: "4" });
+    const baseline = addPackage(project, { caseName: two, hex: "e", slug: "oldest", role: "build", input: "4", previous: "0" });
+    const archived = addPackage(project, { caseName: two, hex: "d", slug: "archived", role: "build", input: "4", previous: "e" });
     const result = addPackage(project, { caseName: two, hex: "5", slug: "result", role: "build", input: "4", previous: "d" });
     const verify = addPackage(project, {
       caseName: two, hex: "b", slug: "check", role: "verify", input: "5", title: "# QA",
@@ -145,20 +146,25 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       schema: "workdir-delivery/v5", created_at: "2026-11-27T08:00:00.000Z",
       build: { pkg_id: id("2"), relpath: outPath(middle) }, verifications: [], dispatches: [],
     }));
+    const archiveFolder = "2026-11-26-archived";
+    write(project, `deliveries/${archiveFolder}/delivery.yaml`, YAML.stringify({
+      schema: "workdir-delivery/v5", created_at: "2026-11-26T08:00:00.000Z",
+      build: { pkg_id: id("d"), relpath: outPath(archived) }, verifications: [], dispatches: [],
+    }));
     linkDirectory(project, `${delivery}/deliverable`, path.join(project, result, "out"));
     write(project, `${delivery}/outbound/live.zip`, "archive");
     write(project, "registry/timeline.md", `\uFEFF## 2026-11 — Background\n\n[See the delivery](../deliveries/${delivered})\n\n## 2026-11-30 — Decision\n\n[delivery:${earlier}]\n`);
     write(project, `${slot}/slot.yaml`, YAML.stringify({
-      schema: "workdir-current-slot/v5", slot: "official", pkg_id: id("5"),
-      pkg_relpath: `../../../${result}/out`, note: "Official baseline", updated_at: stamp,
+      schema: "workdir-current-slot/v5", slot: "official", pkg_id: id("e"),
+      pkg_relpath: `../../../${baseline}/out`, note: "Official baseline", updated_at: stamp,
     }));
-    linkDirectory(project, `${slot}/out`, path.join(project, result, "out"));
+    linkDirectory(project, `${slot}/out`, path.join(project, baseline, "out"));
     const before = treeSnapshot(project);
     const server = startViewer({ projectDir: project, port: 0 });
     try {
       const timeline = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
       expect(timeline.focus).toBe(delivered);
-      expect(timeline.deliveries.map(({ folder, caseName }) => [folder, caseName])).toEqual([[delivered, two], [earlier, one]]);
+      expect(timeline.deliveries.map(({ folder, caseName }) => [folder, caseName])).toEqual([[delivered, two], [earlier, one], [archiveFolder, two]]);
       expect(timeline.deliveries[0]?.dispatches.map(({ pruned, explorerPath }) => [pruned, explorerPath])).toEqual([
         [false, `${delivery}/outbound/live.zip`], [true, `${delivery}/deliverable`],
       ]);
@@ -166,15 +172,15 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       expect(timeline.chapters.map(({ headingDate, deliveryRefs }) => [headingDate, deliveryRefs])).toEqual([
         ["2026-11", [delivered]], ["2026-11-30", [earlier]],
       ]);
-      expect(timeline.slots).toMatchObject([{ slot: "official", pkg_id: id("5"), linkHealthy: true }]);
+      expect(timeline.slots).toMatchObject([{ slot: "official", pkg_id: id("e"), linkHealthy: true }]);
       const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map"));
       const find = (hex: string) => graph.nodes.find(({ pkgId }) => pkgId === id(hex));
       expect(graph.nodes.filter(({ pkgId }) => pkgId === id("a"))).toHaveLength(1);
-      expect(find("a")).toMatchObject({ title: "From the origin", cases: [one, two], dehydrated: true, depth: 0, deliveryFolders: [delivered, earlier] });
+      expect(find("a")).toMatchObject({ title: "From the origin", cases: [one, two], dehydrated: true, depth: 0, deliveryFolders: [delivered, earlier, archiveFolder] });
       expect(find("2")?.title).toBe("Delivery Case");
       expect(find("1")?.title).toBe("base");
       expect(find("5")).toMatchObject({
-        depth: 5, deep: true, hermeticity: "assumed-pure", trialPkgIds: [id("d"), id("e")], foldedTrialCount: 2,
+        depth: 5, deep: true, hermeticity: "assumed-pure", trialPkgIds: [id("0")], foldedTrialCount: 1,
         verifications: [
           { pkgId: id("b"), preview: { path: `${verify}/out/index.html`, size: 9 } },
           { pkgId: id("f"), preview: { path: `${verifyAlt}/out/a/nested.html`, size: 5 } },
@@ -186,9 +192,12 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       expect(find("c")).toBeUndefined();
       expect(find("9")).toBeUndefined();
       expect(graph.edges).toContainEqual({ from: id("4"), to: id("5"), kind: "input", slot: "upstream" });
+      expect(find("d")?.deliveryFolders).toEqual([archiveFolder]);
+      expect(find("e")?.deliveryFolders).toEqual([]);
       expect(graph.edges).toContainEqual({ from: id("d"), to: id("5"), kind: "revised_from" });
       const refocused = StarMapSchema.parse(await getJson(server.url, `/api/star-map?focus=${earlier}`));
       expect(refocused.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
+      expect(refocused.nodes.find(({ pkgId }) => pkgId === id("5"))).toMatchObject({ trialPkgIds: [id("0")], foldedTrialCount: 1 });
       const latest = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus="));
       expect(latest.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
       expect((await fetch(new URL("/api/star-map?focus=..%2Foutside", server.url))).status).toBe(400);
@@ -199,6 +208,51 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
     expect(treeSnapshot(project)).toEqual(before);
   } finally {
     fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("Retitle updates the README headings the Viewer recognizes without rewriting authored examples", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-retitle-"));
+  const project = path.join(root, "project");
+  try {
+    const atxPrefix = "\uFEFF  ````md\r\n# Example\r\n```\r\n# Still in the example\r\n````\r\n\r\n";
+    const atxSuffix = "\r\n\r\nBody keeps its trailing spaces.  \n## Subheading";
+    const setextPrefix = "~~~md\nFenced title\n============\n~~~ not a closer\n# Example\n~~~~\n\n";
+    const setextSuffix = "\n\nKeep this body.\n";
+    const fenceOnly = "~~~md\r\n# Example only\r\n~~~";
+    const pkg = { hex: "a", role: "build", slug: "baseline" } as const;
+    const atx = addPackage(project, { ...pkg, caseName: one, title: `${atxPrefix}  # Authored title ###${atxSuffix}` });
+    const setext = addPackage(project, {
+      ...pkg, caseName: two, origin: one, title: `${setextPrefix}Other copy\n==========${setextSuffix}`,
+    });
+    const noHeading = addPackage(project, {
+      ...pkg, caseName: "2026-12-01-third", origin: one, title: `\uFEFF${fenceOnly}`,
+    });
+    const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot: root }));
+    const server = startViewer({ projectDir: project, port: 0 });
+    try {
+      const title = async () => StarMapSchema.parse(await getJson(server.url, "/api/star-map")).nodes[0]?.title;
+      expect(await title()).toBe("Authored title");
+      let stdout = "";
+      let stderr = "";
+      const code = await runWpkgCli(["project", "retitle", id("a"), "New title", "--config", config, "--json"], {
+        cwd: project, streams: {
+          stdout: { write: (line) => { stdout += line; } },
+          stderr: { write: (line) => { stderr += line; } },
+        },
+      });
+      expect(code).toBe(0);
+      expect(stderr).toBe("");
+      expect(CliEnvelopeSchema.parse(JSON.parse(stdout)).ok).toBe(true);
+      expect(fs.readFileSync(path.join(project, atx, "README.md"), "utf8")).toBe(`${atxPrefix}# New title${atxSuffix}`);
+      expect(fs.readFileSync(path.join(project, setext, "README.md"), "utf8")).toBe(`${setextPrefix}# New title${setextSuffix}`);
+      expect(fs.readFileSync(path.join(project, noHeading, "README.md"), "utf8")).toBe(`\uFEFF# New title\r\n${fenceOnly}`);
+      expect(await title()).toBe("New title");
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
-import { DraftRunResultSchema, RunWitnessSchema, SealResultSchema } from "../src/schemas/draft.ts";
+import { DraftCreateResultSchema, DraftRunResultSchema, RunWitnessSchema, SealResultSchema } from "../src/schemas/draft.ts";
 import { PackageManifestSchema } from "../src/schemas/package.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -53,9 +54,7 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
   if (res.exitCode !== 0) {
     throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  const env = parseEnvelope(res.stdout);
-  const data = env.data as { caseDir: string };
-  return data.caseDir;
+  return CaseNewResultSchema.parse(parseEnvelope(res.stdout).data).caseDir;
 }
 
 function createDraft(caseDir: string, slug: string, configPath: string, cwd: string, mode: "hosted" | "scripted" = "scripted") {
@@ -66,7 +65,7 @@ function createDraft(caseDir: string, slug: string, configPath: string, cwd: str
   if (res.exitCode !== 0) {
     throw new Error(`draft new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  return parseEnvelope(res.stdout).data as { draftId: string; draftDir: string; slug: string };
+  return DraftCreateResultSchema.parse(parseEnvelope(res.stdout).data);
 }
 
 afterEach(() => {
@@ -608,6 +607,126 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
     expect(hostedRunData.selfCheck?.stdout_tail.trim()).toBe("hosted check ok");
   });
 
+  test("Seal rejects a mutating Self-Check and can retry without redoing compute", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    fs.mkdirSync(root);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root });
+    const caseDir = setupCase(tmp, "kangping", "check-bytes", configPath);
+    const draft = createDraft(caseDir, "check-bytes", configPath, tmp, "hosted");
+    const counter = path.join(tmp, "compute-count.txt");
+    const seal = () => runWpkg(["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath], { cwd: tmp });
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "system", name: "bun" },
+        commands: [["bun", "-e",
+          "const fs=require('node:fs');fs.appendFileSync(process.argv[2],'run\\n');fs.writeFileSync(process.argv[1]+'/result.txt','computed')",
+          "{out}", counter]],
+      },
+    }));
+    const check = path.join(draft.draftDir, "check.py");
+    fs.writeFileSync(check, "import os\nfrom pathlib import Path\n(Path(os.environ['WPKG_OUT_DIR']) / 'result.txt').write_text('modified')\n");
+
+    const rejected = seal();
+    expect(rejected.exitCode).toBe(1);
+    expect(parseEnvelope(rejected.stdout).error?.code).toBe("SELF_CHECK_MUTATED_DRAFT");
+    expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
+    expect(fs.readFileSync(path.join(draft.draftDir, "out", "result.txt"), "utf8")).toBe("computed");
+    expect(fs.readFileSync(counter, "utf8")).toBe("run\n");
+
+    const successCheck = "import os\nfrom pathlib import Path\nassert (Path(os.environ['WPKG_OUT_DIR']) / 'result.txt').read_text() == 'computed'\n";
+    fs.writeFileSync(check, successCheck);
+    const sealed = seal();
+    expect(sealed.exitCode).toBe(0);
+    const result = SealResultSchema.parse(parseEnvelope(sealed.stdout).data);
+    const bytes = fs.readFileSync(path.join(result.storeDir, "out", "result.txt"));
+    expect(bytes.toString()).toBe("computed");
+    expect(result.witnessUsed).toBe(true);
+    expect(result.manifest.outputs).toEqual([{
+      path: "result.txt",
+      size: bytes.length,
+      sha256: `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`,
+    }]);
+    expect(result.manifest.identity.out_tree).toEqual(result.manifest.outputs);
+    expect(result.manifest.self_check?.script_sha256).toBe(
+      `sha256:${new Bun.CryptoHasher("sha256").update(successCheck).digest("hex")}`,
+    );
+    expect(fs.readFileSync(counter, "utf8")).toBe("run\n");
+    expect(fs.existsSync(draft.draftDir)).toBe(false);
+  });
+
+  test("Seal requires an intact cache hit and runs the current Draft Self-Check against cached bytes", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    fs.mkdirSync(root);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root });
+    const caseDir = setupCase(tmp, "kangping", "check-hit", configPath);
+    const spec = YAML.stringify({
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "system", name: "bun" },
+        externals: [{ name: "bun", assumed: "pure" }],
+        commands: [["bun", "-e",
+          "if (process.env.WPKG_TEST_NO_COMPUTE) throw Error('must not run');require('fs').writeFileSync(process.argv[1]+'/data.txt','cached bytes')",
+          "{out}"]],
+      },
+    });
+    const seal = (draftId: string, forbidRecipe = false) => runWpkg(
+      ["pkg", "seal", draftId, "--case", caseDir, "--json", "--config", configPath],
+      { cwd: tmp, env: { WPKG_TEST_NO_COMPUTE: forbidRecipe ? "1" : "" } },
+    );
+    const original = createDraft(caseDir, "check-hit", configPath, tmp, "hosted");
+    fs.writeFileSync(path.join(original.draftDir, "spec.yaml"), spec);
+    const originalSeal = seal(original.draftId);
+    expect(originalSeal.exitCode).toBe(0);
+    const originalResult = SealResultSchema.parse(parseEnvelope(originalSeal.stdout).data);
+    const manifestPath = path.join(originalResult.storeDir, "manifest.json");
+    const originalManifest = fs.readFileSync(manifestPath, "utf8");
+    const cachedOutput = path.join(originalResult.storeDir, "out", "data.txt");
+
+    const next = createDraft(caseDir, "check-hit", configPath, tmp, "hosted");
+    fs.writeFileSync(path.join(next.draftDir, "spec.yaml"), spec);
+    fs.writeFileSync(path.join(next.draftDir, "out", "data.txt"), "not cached bytes");
+    fs.rmSync(cachedOutput);
+    for (const corruptBytes of [undefined, "corrupt byte"]) {
+      if (corruptBytes !== undefined) fs.writeFileSync(cachedOutput, corruptBytes);
+      const corrupt = seal(next.draftId, true);
+      expect(corrupt.exitCode).toBe(4);
+      expect(parseEnvelope(corrupt.stdout).error?.code).toBe("CORRUPT_STORE_OUTPUT");
+      expect(fs.existsSync(next.draftDir)).toBe(true);
+    }
+    fs.writeFileSync(cachedOutput, "cached bytes");
+    const checker = path.join(next.draftDir, "check.py");
+    const readsCachedBytes = "import os\nfrom pathlib import Path\nassert (Path(os.environ['WPKG_OUT_DIR']) / 'data.txt').read_text() == 'cached bytes'\n";
+    fs.writeFileSync(checker, `${readsCachedBytes}raise SystemExit(7)\n`);
+    const failed = seal(next.draftId, true);
+    expect(failed.exitCode).toBe(1);
+    const error = parseEnvelope(failed.stdout).error;
+    expect(error?.code).toBe("SELF_CHECK_FAILED");
+    expect(error?.message).toContain("exit code 7");
+    expect(fs.readFileSync(path.join(next.draftDir, "out", "data.txt"), "utf8")).toBe("not cached bytes");
+
+    fs.writeFileSync(checker, `${readsCachedBytes}print('checked cache')\n`);
+    const reused = seal(next.draftId, true);
+    expect(reused.exitCode).toBe(0);
+    const result = SealResultSchema.parse(parseEnvelope(reused.stdout).data);
+    expect(result.cacheHit).toBe(true);
+    expect(result.pkgId).toBe(originalResult.pkgId);
+    expect(result.selfCheck?.stdout_tail.trim()).toBe("checked cache");
+    expect(fs.readFileSync(manifestPath, "utf8")).toBe(originalManifest);
+    expect(fs.existsSync(path.join(originalResult.storeDir, "check.py"))).toBe(false);
+    expect(fs.existsSync(next.draftDir)).toBe(false);
+  });
+
   test("hermeticity derivation (pure, assumed-pure, impure) and impure witness fast-seal + out_tree pkg_id folding", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
@@ -634,7 +753,7 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
     });
     const caseDir = setupCase(tmp, "kangping", "purity-case", configPath);
 
-    // 1. uv without externals -> "pure" + Tier 1 cacheHit reuse
+    // 1. repo without externals -> "pure" + Tier 1 cacheHit reuse
     const pureSpec = {
       schema: "workdir-pkg-spec/v5",
       role: "build",
@@ -642,7 +761,7 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
       params: { x: 1 },
       impl: {
         mode: "hosted",
-        runtime: { kind: "uv", repo_id: "pure-tool" },
+        runtime: { kind: "repo", repo_id: "pure-tool" },
         commands: [
           [
             "bun",
@@ -678,7 +797,7 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
     expect(pureSeal2.cacheHit).toBe(true);
     expect(pureSeal2.pkgId).toBe(pureSeal1.pkgId);
 
-    // 2. uv with assumed-pure external (including optional version + binary_sha256) -> "assumed-pure"
+    // 2. repo with assumed-pure external (including optional version + binary_sha256) -> "assumed-pure"
     const binHash = `sha256:${"a".repeat(64)}`;
     const assumedD = createDraft(caseDir, "assumed-pkg", configPath, tmp, "hosted");
     fs.writeFileSync(
@@ -690,7 +809,7 @@ describe("Ticket 05: Run Witness, Purity Assumptions, and Self-Check", () => {
         params: {},
         impl: {
           mode: "hosted",
-          runtime: { kind: "uv", repo_id: "pure-tool" },
+          runtime: { kind: "repo", repo_id: "pure-tool" },
           externals: [
             { name: "hydrosim-bin", assumed: "pure", version: "2.4.1", binary_sha256: binHash },
           ],

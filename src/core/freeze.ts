@@ -15,20 +15,26 @@ export function isFrozenLegacyDir(dir: string): boolean {
 }
 
 export function findFrozenLegacyAncestor(startPath: string): string | undefined {
+  const seen = new Set<string>();
   let current = path.resolve(startPath);
-  const { root } = path.parse(current);
-
   while (true) {
-    if (isFrozenLegacyDir(current)) {
-      return current;
+    // Check the lexical path as well as every resolved ancestor. Resolving
+    // just the leaf misses a frozen ancestor when that leaf does not exist.
+    if (isFrozenLegacyDir(current)) return current;
+    let canonical: string | undefined;
+    try {
+      canonical = fs.realpathSync.native(current);
+    } catch {
+      // Continue upward through a missing or inaccessible descendant.
     }
-    if (current === root) {
-      return undefined;
+    while (canonical !== undefined && !seen.has(canonical)) {
+      seen.add(canonical);
+      if (isFrozenLegacyDir(canonical)) return canonical;
+      const parent = path.dirname(canonical);
+      canonical = parent === canonical ? undefined : parent;
     }
     const parent = path.dirname(current);
-    if (parent === current) {
-      return undefined;
-    }
+    if (parent === current) return undefined;
     current = parent;
   }
 }

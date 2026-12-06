@@ -2,6 +2,7 @@ import { buildCommand, buildRouteMap, type Command, type RouteMap } from "@stric
 import { createCase } from "../../core/case.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { copyPackageClosure } from "../../core/store.ts";
+import { CaseNewResultSchema } from "../../schemas/case.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 
 export interface CaseRouteDeps {
@@ -73,7 +74,7 @@ export function buildCaseRoutes(deps: CaseRouteDeps): RouteMap<WpkgContext> {
           ...(flags.title !== undefined ? { title: flags.title } : {}),
         });
         return {
-          data: created,
+          data: CaseNewResultSchema.parse(created),
           humanText: `Created case ${created.caseName} at ${created.caseDir}`,
         };
       });

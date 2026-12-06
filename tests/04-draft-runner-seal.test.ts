@@ -4,7 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
-import { DraftMetaSchema, V5ContextSchema } from "../src/schemas/draft.ts";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
+import {
+  DraftCreateResultSchema,
+  DraftListResultSchema,
+  DraftMetaSchema,
+  DraftRunResultSchema,
+  SealResultSchema,
+  V5ContextSchema,
+} from "../src/schemas/draft.ts";
 import { PackageManifestSchema, parseSpecYaml } from "../src/schemas/package.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -53,9 +62,7 @@ function setupCase(rootDir: string, project: string, slug: string, configPath: s
   if (res.exitCode !== 0) {
     throw new Error(`case new failed (${res.exitCode}): ${res.stdout}\n${res.stderr}`);
   }
-  const env = parseEnvelope(res.stdout);
-  const data = env.data as { caseDir: string };
-  return data.caseDir;
+  return CaseNewResultSchema.parse(parseEnvelope(res.stdout).data).caseDir;
 }
 
 afterEach(() => {
@@ -95,14 +102,7 @@ describe("wpkg pkg draft lifecycle", () => {
     expect(new1.exitCode).toBe(0);
     const env1 = parseEnvelope(new1.stdout);
     expect(env1.ok).toBe(true);
-    const d1 = env1.data as {
-      slug: string;
-      draftId: string;
-      draft6: string;
-      draftDir: string;
-      role: string;
-      mode: string;
-    };
+    const d1 = DraftCreateResultSchema.parse(env1.data);
     expect(d1.slug).toBe("ppu-calc");
     expect(d1.draft6).toMatch(/^[0-9a-f]{6}$/);
     expect(d1.draftId).toBe(`ppu-calc-${d1.draft6}`);
@@ -142,14 +142,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(new2.exitCode).toBe(0);
-    const d2 = parseEnvelope(new2.stdout).data as {
-      slug: string;
-      draftId: string;
-      draft6: string;
-      draftDir: string;
-      role: string;
-      mode: string;
-    };
+    const d2 = DraftCreateResultSchema.parse(parseEnvelope(new2.stdout).data);
     expect(d2.draftId).not.toBe(d1.draftId);
     expect(d2.role).toBe("verify");
     expect(d2.mode).toBe("scripted");
@@ -165,9 +158,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(listRes.exitCode).toBe(0);
-    const listData = parseEnvelope(listRes.stdout).data as {
-      drafts: Array<{ draft_id: string; slug: string }>;
-    };
+    const listData = DraftListResultSchema.parse(parseEnvelope(listRes.stdout).data);
     expect(listData.drafts.map((x) => x.draft_id)).toEqual([d1.draftId, d2.draftId]);
 
     // 4. Bare <slug> fails with Exit 2 when ambiguous
@@ -224,7 +215,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(ingestRes.exitCode).toBe(0);
-    const srcPkgId = (parseEnvelope(ingestRes.stdout).data as { pkgId: string }).pkgId;
+    const srcPkgId = IngestResultSchema.parse(parseEnvelope(ingestRes.stdout).data).pkgId;
 
     // Create hosted build draft
     const newRes = runWpkg(
@@ -244,7 +235,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(newRes.exitCode).toBe(0);
-    const draft = parseEnvelope(newRes.stdout).data as { draftId: string; draftDir: string };
+    const draft = DraftCreateResultSchema.parse(parseEnvelope(newRes.stdout).data);
 
     // Put config file and scratch work/ file
     fs.writeFileSync(path.join(draft.draftDir, "config", "settings.json"), '{"factor":2}\n', "utf8");
@@ -281,10 +272,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(runRes.exitCode).toBe(0);
-    const runData = parseEnvelope(runRes.stdout).data as {
-      draftId: string;
-      outputs: Array<{ path: string; size: number; sha256: string }>;
-    };
+    const runData = DraftRunResultSchema.parse(parseEnvelope(runRes.stdout).data);
     expect(runData.draftId).toBe(draft.draftId);
     expect(runData.outputs.map((o) => o.path)).toEqual(["result.txt"]);
     expect(fs.readFileSync(path.join(draft.draftDir, "out", "result.txt"), "utf8")).toBe("252");
@@ -295,12 +283,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(sealRes.exitCode).toBe(0);
-    const sealData = parseEnvelope(sealRes.stdout).data as {
-      status: string;
-      pkgId: string;
-      dirName: string;
-      storeDir: string;
-    };
+    const sealData = SealResultSchema.parse(parseEnvelope(sealRes.stdout).data);
     expect(sealData.status).toBe("sealed");
     expect(sealData.dirName).toMatch(/^hosted-build-[0-9a-f]{8}$/);
     expect(fs.existsSync(draft.draftDir)).toBe(false);
@@ -324,7 +307,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(newRes2.exitCode).toBe(0);
-    const draft2 = parseEnvelope(newRes2.stdout).data as { draftDir: string; draftId: string };
+    const draft2 = DraftCreateResultSchema.parse(parseEnvelope(newRes2.stdout).data);
     fs.writeFileSync(path.join(draft2.draftDir, "config", "settings.json"), '{"factor":2}\n', "utf8");
     fs.writeFileSync(path.join(draft2.draftDir, "spec.yaml"), YAML.stringify(spec), "utf8");
 
@@ -333,11 +316,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(seal2Res.exitCode).toBe(0);
-    const seal2Data = parseEnvelope(seal2Res.stdout).data as {
-      status: string;
-      pkgId: string;
-      storeDir: string;
-    };
+    const seal2Data = SealResultSchema.parse(parseEnvelope(seal2Res.stdout).data);
     expect(seal2Data.status).toBe("reused");
     expect(seal2Data.pkgId).toBe(sealData.pkgId);
     expect(seal2Data.storeDir).toBe(sealData.storeDir);
@@ -348,7 +327,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ["pkg", "draft", "new", "bad-ph", "--case", caseDir, "--json", "--config", configPath],
       { cwd: tmp },
     );
-    const draft3 = parseEnvelope(newRes3.stdout).data as { draftDir: string };
+    const draft3 = DraftCreateResultSchema.parse(parseEnvelope(newRes3.stdout).data);
     const badSpec = {
       ...spec,
       impl: {
@@ -363,6 +342,129 @@ describe("wpkg pkg draft lifecycle", () => {
     );
     expect(badRun.exitCode).toBe(2);
     expect(parseEnvelope(badRun.stdout).error?.code).toBe("UNKNOWN_PLACEHOLDER");
+  });
+
+  test("Hosted repo and uv Recipes run in the mapped checkout; uv refuses a stale lock", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    const repo = path.join(tmp, "mapped checkout");
+    fs.mkdirSync(root);
+    fs.mkdirSync(repo);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root, repos: { toolbox: repo } });
+    const caseDir = setupCase(tmp, "kangping", "hosted-runtime", configPath);
+    const pyproject = path.join(repo, "pyproject.toml");
+    const projectToml = '[project]\nname = "wpkg-fixture"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n';
+    fs.writeFileSync(pyproject, projectToml);
+    fs.writeFileSync(path.join(repo, ".gitignore"), ".venv/\n");
+    fs.writeFileSync(path.join(repo, "compute.py"), [
+      "from pathlib import Path",
+      "import sys",
+      "if sys.argv[2] == 'uv':",
+      "    assert sys.prefix != sys.base_prefix",
+      "assert Path('pyproject.toml').is_file()",
+      "Path(sys.argv[1], 'result.txt').write_text('from resolved checkout')",
+    ].join("\n"));
+    const env = {
+      ...process.env,
+      UV_OFFLINE: "1",
+      UV_PYTHON_DOWNLOADS: "never",
+      UV_PYTHON: Bun.which("python") ?? "python",
+      UV_CACHE_DIR: path.join(tmp, "uv-cache"),
+      UV_PROJECT_ENVIRONMENT: path.join(tmp, "other-environment"),
+      VIRTUAL_ENV: "",
+    };
+    const lock = Bun.spawnSync(["uv", "lock", "--offline", "--no-python-downloads"], {
+      cwd: repo, env, stdout: "pipe", stderr: "pipe",
+    });
+    if (lock.exitCode !== 0) throw new Error(`uv lock failed: ${lock.stderr.toString()}`);
+    const git = (...args: string[]) => {
+      const proc = Bun.spawnSync(["git", "-C", repo, ...args], { stdout: "pipe", stderr: "pipe" });
+      if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+      return proc.stdout.toString().trim();
+    };
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    git("add", ".");
+    git("commit", "-m", "temporary locked tool");
+    const commit = git("rev-parse", "HEAD");
+    const lockPath = path.join(repo, "uv.lock");
+    const lockBytes = fs.readFileSync(lockPath);
+
+    for (const kind of ["repo", "uv", "stale-uv"]) {
+      const runtimeKind = kind === "repo" ? "repo" : "uv";
+      if (kind === "stale-uv") {
+        fs.writeFileSync(pyproject, projectToml.replace("0.1.0", "0.2.0"));
+        git("add", "pyproject.toml");
+        git("commit", "-m", "change the project without refreshing its lock");
+      }
+      const created = runWpkg(["pkg", "draft", "new", kind, "--case", caseDir, "--json", "--config", configPath], { cwd: tmp });
+      expect(created.exitCode).toBe(0);
+      const draft = DraftCreateResultSchema.parse(parseEnvelope(created.stdout).data);
+      fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+        schema: "workdir-pkg-spec/v5",
+        role: "build",
+        inputs: {},
+        params: {},
+        impl: {
+          mode: "hosted",
+          runtime: { kind: runtimeKind, repo_id: "toolbox", commit: git("rev-parse", "HEAD") },
+          commands: [["python", "compute.py", "{out}", runtimeKind]],
+        },
+      }));
+      const sealed = runWpkg(["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath], { cwd: tmp, env });
+      expect(fs.readFileSync(lockPath)).toEqual(lockBytes);
+      if (kind === "stale-uv") {
+        expect(sealed.exitCode).toBe(3);
+        expect(parseEnvelope(sealed.stdout).error?.code).toBe("RECIPE_EXECUTION_FAILED");
+        expect(fs.existsSync(draft.draftDir)).toBe(true);
+        continue;
+      }
+      expect(sealed.exitCode).toBe(0);
+      const result = SealResultSchema.parse(parseEnvelope(sealed.stdout).data);
+      const resolved = result.manifest.identity.impl.runtime;
+      expect(resolved).toMatchObject({ kind, repo_id: "toolbox", git_commit: commit });
+      if (resolved.kind === "uv") {
+        expect(resolved.uv_lock_sha256).toBe(`sha256:${new Bun.CryptoHasher("sha256").update(lockBytes).digest("hex")}`);
+      }
+      expect(JSON.stringify(result.manifest.identity)).not.toContain("mapped checkout");
+      expect(fs.readFileSync(path.join(result.storeDir, "out", "result.txt"), "utf8")).toBe("from resolved checkout");
+    }
+  });
+
+  test("Build Seal refuses an outbound archive beside expanded files in out/", () => {
+    const tmp = makeTempDir();
+    const root = path.join(tmp, "workdirs");
+    fs.mkdirSync(root);
+    const configPath = writeTempConfig(tmp, { defaultRoot: root });
+    const caseDir = setupCase(tmp, "kangping", "archive-case", configPath);
+    const created = runWpkg(["pkg", "draft", "new", "with-archive", "--case", caseDir, "--json", "--config", configPath], { cwd: tmp });
+    expect(created.exitCode).toBe(0);
+    const draft = DraftCreateResultSchema.parse(parseEnvelope(created.stdout).data);
+    const makeArchive = [
+      "from pathlib import Path",
+      "import sys, zipfile",
+      "out = Path(sys.argv[1])",
+      "(out / 'map.tif').write_bytes(b'example raster')",
+      "with zipfile.ZipFile(out / 'maps.ZIP', 'w') as archive:",
+      "    archive.write(out / 'map.tif', 'map.tif')",
+    ].join("\n");
+    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify({
+      schema: "workdir-pkg-spec/v5",
+      role: "build",
+      inputs: {},
+      params: {},
+      impl: {
+        mode: "hosted",
+        runtime: { kind: "system", name: "python" },
+        commands: [["python", "-c", makeArchive, "{out}"]],
+      },
+    }));
+    const seal = runWpkg(["pkg", "seal", draft.draftId, "--case", caseDir, "--json", "--config", configPath], { cwd: tmp });
+    expect(seal.exitCode).toBe(3);
+    expect(parseEnvelope(seal.stdout).error?.code).toBe("BUILD_OUTPUT_ARCHIVE");
+    expect(fs.existsSync(path.join(draft.draftDir, "out", "maps.ZIP"))).toBe(true);
+    expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
   });
 
   test("scripted mode V5_CONTEXT, scripts/ junk filtering, uv repo pinning, and dirty-repo refusal at seal", () => {
@@ -408,7 +510,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(ingestRes.exitCode).toBe(0);
-    const srcPkgId = (parseEnvelope(ingestRes.stdout).data as { pkgId: string }).pkgId;
+    const srcPkgId = IngestResultSchema.parse(parseEnvelope(ingestRes.stdout).data).pkgId;
 
     // Create scripted draft
     const newRes = runWpkg(
@@ -428,7 +530,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(newRes.exitCode).toBe(0);
-    const draft = parseEnvelope(newRes.stdout).data as { draftId: string; draftDir: string };
+    const draft = DraftCreateResultSchema.parse(parseEnvelope(newRes.stdout).data);
 
     // Add script and junk directories that must be ignored by scripts_tree
     const scriptsDir = path.join(draft.draftDir, "scripts");
@@ -475,7 +577,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(dirtyRun.exitCode).toBe(0);
-    const dirtyRunData = parseEnvelope(dirtyRun.stdout).data as { repoDirty: boolean };
+    const dirtyRunData = DraftRunResultSchema.parse(parseEnvelope(dirtyRun.stdout).data);
     expect(dirtyRunData.repoDirty).toBe(true);
 
     // Validate V5ContextSchema on work/.v5-context.json
@@ -501,10 +603,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(cleanSeal.exitCode).toBe(0);
-    const sealData = parseEnvelope(cleanSeal.stdout).data as {
-      status: string;
-      storeDir: string;
-    };
+    const sealData = SealResultSchema.parse(parseEnvelope(cleanSeal.stdout).data);
     expect(sealData.status).toBe("sealed");
     expect(fs.existsSync(draft.draftDir)).toBe(false);
 
@@ -540,7 +639,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ["pkg", "draft", "new", "stray-test", "--case", caseDir, "--json", "--config", configPath],
       { cwd: tmp },
     );
-    const hostedDraft = parseEnvelope(hostedNew.stdout).data as { draftDir: string };
+    const hostedDraft = DraftCreateResultSchema.parse(parseEnvelope(hostedNew.stdout).data);
     fs.writeFileSync(path.join(hostedDraft.draftDir, "notes.txt"), "stray", "utf8");
     const strayRun = runWpkg(
       ["pkg", "draft", "run", "stray-test", "--case", caseDir, "--json", "--config", configPath],
@@ -578,7 +677,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ],
       { cwd: tmp },
     );
-    const verifyDraft = parseEnvelope(verifyNew.stdout).data as { draftDir: string };
+    const verifyDraft = DraftCreateResultSchema.parse(parseEnvelope(verifyNew.stdout).data);
     fs.writeFileSync(
       path.join(verifyDraft.draftDir, "spec.yaml"),
       YAML.stringify({
@@ -601,14 +700,14 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp },
     );
     expect(verifySeal.exitCode).toBe(0);
-    const verifyPkgId = (parseEnvelope(verifySeal.stdout).data as { pkgId: string }).pkgId;
+    const verifyPkgId = SealResultSchema.parse(parseEnvelope(verifySeal.stdout).data).pkgId;
 
     // 4. Build consuming Verify -> Exit 2 VERIFY_TERMINAL_LEAF_VIOLATION
     const badBuildNew = runWpkg(
       ["pkg", "draft", "new", "consume-verify-b", "--case", caseDir, "--json", "--config", configPath],
       { cwd: tmp },
     );
-    const badBuildDraft = parseEnvelope(badBuildNew.stdout).data as { draftDir: string };
+    const badBuildDraft = DraftCreateResultSchema.parse(parseEnvelope(badBuildNew.stdout).data);
     fs.writeFileSync(
       path.join(badBuildDraft.draftDir, "spec.yaml"),
       YAML.stringify({
@@ -648,7 +747,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ],
       { cwd: tmp },
     );
-    const badVerifyDraft = parseEnvelope(badVerifyNew.stdout).data as { draftDir: string };
+    const badVerifyDraft = DraftCreateResultSchema.parse(parseEnvelope(badVerifyNew.stdout).data);
     fs.writeFileSync(
       path.join(badVerifyDraft.draftDir, "spec.yaml"),
       YAML.stringify({
@@ -684,7 +783,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ["pkg", "draft", "new", "empty-out", "--case", caseDir, "--json", "--config", configPath],
       { cwd: tmp },
     );
-    const emptyDraft = parseEnvelope(emptyNew.stdout).data as { draftDir: string };
+    const emptyDraft = DraftCreateResultSchema.parse(parseEnvelope(emptyNew.stdout).data);
     const emptySeal = runWpkg(
       ["pkg", "seal", "empty-out", "--case", caseDir, "--json", "--config", configPath],
       { cwd: tmp },
@@ -712,7 +811,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ],
       { cwd: tmp },
     );
-    const secretDraft = parseEnvelope(secretNew.stdout).data as { draftDir: string };
+    const secretDraft = DraftCreateResultSchema.parse(parseEnvelope(secretNew.stdout).data);
     fs.writeFileSync(
       path.join(secretDraft.draftDir, "scripts", "fetch.ts"),
       [
@@ -752,7 +851,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp, env: { TIANDITU_API_KEY: secretValue, OUT_VARIANT: "a" } },
     );
     expect(okSealA.exitCode).toBe(0);
-    const dataA = parseEnvelope(okSealA.stdout).data as { pkgId: string; storeDir: string };
+    const dataA = SealResultSchema.parse(parseEnvelope(okSealA.stdout).data);
     const manifestText = fs.readFileSync(path.join(dataA.storeDir, "manifest.json"), "utf8");
     const specText = fs.readFileSync(path.join(dataA.storeDir, "spec.yaml"), "utf8");
     expect(manifestText).not.toContain(secretValue);
@@ -780,7 +879,7 @@ describe("wpkg pkg draft lifecycle", () => {
       ],
       { cwd: tmp },
     );
-    const secretDraftB = parseEnvelope(secretNewB.stdout).data as { draftDir: string };
+    const secretDraftB = DraftCreateResultSchema.parse(parseEnvelope(secretNewB.stdout).data);
     fs.copyFileSync(
       path.join(dataA.storeDir, "scripts", "fetch.ts"),
       path.join(secretDraftB.draftDir, "scripts", "fetch.ts"),
@@ -792,7 +891,7 @@ describe("wpkg pkg draft lifecycle", () => {
       { cwd: tmp, env: { TIANDITU_API_KEY: secretValue, OUT_VARIANT: "b" } },
     );
     expect(okSealB.exitCode).toBe(0);
-    const dataB = parseEnvelope(okSealB.stdout).data as { status: string; pkgId: string };
+    const dataB = SealResultSchema.parse(parseEnvelope(okSealB.stdout).data);
     expect(dataB.status).toBe("sealed");
     expect(dataB.pkgId).not.toBe(dataA.pkgId);
   });

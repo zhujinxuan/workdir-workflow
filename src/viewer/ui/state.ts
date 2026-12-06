@@ -31,15 +31,14 @@ export function projectGraph(
     if (!packages.has(node.pkgId)) packages.set(node.pkgId, node);
   }
   const inputs = new Map<string, string[]>();
-  const previous = new Map<string, string>();
+  const nonTips = new Set<string>();
   for (const edge of graph.edges) {
     if (!packages.has(edge.from) || !packages.has(edge.to)) continue;
-    if (edge.kind === "revised_from") {
-      previous.set(edge.to, edge.from);
-    } else {
-      const upstream = inputs.get(edge.to);
-      if (upstream === undefined) inputs.set(edge.to, [edge.from]);
-      else upstream.push(edge.from);
+    nonTips.add(edge.from);
+    if (edge.kind === "input") {
+      const inputIds = inputs.get(edge.to);
+      if (inputIds === undefined) inputs.set(edge.to, [edge.from]);
+      else inputIds.push(edge.from);
     }
   }
 
@@ -72,29 +71,21 @@ export function projectGraph(
 
   if (base.size === 0) {
     // Current tips are neither consumed as inputs nor superseded by a revision.
-    const upstream = new Set(previous.values());
-    for (const inputIds of inputs.values()) for (const id of inputIds) upstream.add(id);
     for (const id of packages.keys()) {
-      if (!upstream.has(id)) addInputLineage(id, base);
+      if (!nonTips.has(id)) addInputLineage(id, base);
     }
     // A cycle of revision hints need not make a Project disappear.
     if (base.size === 0) for (const id of packages.keys()) base.add(id);
   }
 
   const visible = showTrials || expanded.size > 0 ? new Set(base) : base;
-  if (showTrials) {
-    // The Set also visits lineage newly discovered while unfolding the selected branches.
-    for (const id of visible) {
-      const prior = previous.get(id);
-      if (prior !== undefined) addInputLineage(prior, visible);
-    }
-  } else if (expanded.size > 0) {
-    const traced = new Set<string>();
-    for (const id of visible) {
-      if (!expanded.has(id)) continue;
-      for (let prior = previous.get(id); prior !== undefined && !traced.has(prior); prior = previous.get(prior)) {
-        traced.add(prior);
-        addInputLineage(prior, visible);
+  if (visible !== base) {
+    // Global expansion also visits trial inputs newly discovered while unfolding.
+    for (const id of showTrials ? visible : base) {
+      const node = packages.get(id);
+      if (node === undefined || (!showTrials && !expanded.has(id))) continue;
+      for (const trial of node.trialPkgIds) {
+        if (packages.has(trial)) addInputLineage(trial, visible);
       }
     }
   }
@@ -102,16 +93,12 @@ export function projectGraph(
   const nodes = [...packages.values()].filter((node) => visible.has(node.pkgId))
     .sort((a, b) => a.depth - b.depth || compareText(a.pkgId, b.pkgId));
   const folds = new Map<string, number>();
-  const scannedTrials = new Set<string>();
-  for (const { pkgId } of nodes) {
-    if (!base.has(pkgId) || !previous.has(pkgId)) continue;
-    scannedTrials.clear();
-    scannedTrials.add(pkgId);
+  for (const { pkgId, trialPkgIds } of nodes) {
+    if (!base.has(pkgId)) continue;
     // Count against the active Delivery graph, so expanded pills can still be collapsed.
     let count = 0;
-    for (let prior = previous.get(pkgId); prior !== undefined && !scannedTrials.has(prior); prior = previous.get(prior)) {
-      scannedTrials.add(prior);
-      if (!base.has(prior)) count += 1;
+    for (const trial of trialPkgIds) {
+      if (packages.has(trial) && !base.has(trial)) count += 1;
     }
     if (count > 0) folds.set(pkgId, count);
   }

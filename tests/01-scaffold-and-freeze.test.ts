@@ -271,4 +271,38 @@ describe("wpkg scaffold and case new", () => {
     // Verify ZERO disk writes occurred anywhere under tmp
     expect(listTreeEntries(tmp)).toEqual(beforeSnapshot);
   });
+
+  test("freeze refuses help from frozen trees and writes through a linked Project or Delivery", () => {
+    const tmp = makeTempDir();
+    const workdirsRoot = path.join(tmp, "workdirs");
+    const frozen = path.join(tmp, "legacy");
+    const nested = path.join(frozen, "v4");
+    const project = path.join(workdirsRoot, "project");
+    const deliveries = path.join(project, "deliveries");
+    fs.mkdirSync(deliveries, { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
+    const metadata = path.join(nested, "delivery.yaml");
+    fs.writeFileSync(metadata, "keep my data\n");
+    fs.symlinkSync(nested, path.join(workdirsRoot, "alias"), "junction");
+    fs.symlinkSync(nested, path.join(deliveries, "2026-01-01-old"), "junction");
+    const caseDir = path.join(project, "2026-01-01-case");
+    fs.mkdirSync(path.join(caseDir, "store"), { recursive: true });
+    fs.symlinkSync(nested, path.join(caseDir, "drafts"), "junction");
+    const configPath = writeTempConfig(tmp, { defaultRoot: workdirsRoot });
+    const before = listTreeEntries(tmp);
+    for (const { args, cwd } of [
+      { args: ["--help"], cwd: frozen },
+      { args: ["case", "new", "trial", "--project", "alias"], cwd: tmp },
+      { args: ["project", "retitle", "delivery:2026-01-01-old", "Changed", "--project", "project"], cwd: tmp },
+      { args: ["pkg", "trace", "delivery:2026-01-01-old", "--project", "project"], cwd: tmp },
+      { args: ["pkg", "draft", "new", "trial", "--case", caseDir], cwd: tmp },
+    ]) {
+      const result = runWpkg([...args, "--json", "--config", configPath], { cwd });
+      expect(result.exitCode).toBe(2);
+      expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    }
+    expect(listTreeEntries(tmp)).toEqual(before);
+    expect(fs.readFileSync(metadata, "utf8")).toBe("keep my data\n");
+  });
 });

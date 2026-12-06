@@ -12,7 +12,8 @@ import {
   type SpecImpl,
   type TreeEntry,
 } from "../schemas/package.ts";
-import { readDeliveryYaml, readSlotYaml, toPosixRelPath } from "./delivery.ts";
+import { readSlotSnapshot } from "./current-slot.ts";
+import { readDeliveryYaml, toPosixRelPath } from "./delivery.ts";
 import { assertNotFrozenLegacy, LEGACY_DAG_FILENAME } from "./freeze.ts";
 import { computePackageHashesAndId, hashFileBytes, sha256Prefixed, shouldIgnoreScriptEntry } from "./hash.ts";
 import { jcsStringify } from "./jcs.ts";
@@ -346,6 +347,7 @@ function resolveLinkTarget(link: string): string | undefined {
 
 interface ProjectLink {
   readonly link: string;
+  readonly physicalLink?: string;
   readonly declaredTarget: string;
   readonly pkgId: Sha256Prefixed;
   readonly roles: readonly PackageRole[];
@@ -353,6 +355,7 @@ interface ProjectLink {
 
 function inspectLink(ref: ProjectLink, targets: ReadonlyMap<string, StorePackage>, report: ReportFinding): void {
   const { link, pkgId, declaredTarget } = ref;
+  const physicalLink = ref.physicalLink ?? link;
   const expected = { pkgId, expected: pkgId };
   function validTarget(target: string): boolean {
     const pkg = targets.get(pathKey(target));
@@ -374,13 +377,13 @@ function inspectLink(ref: ProjectLink, targets: ReadonlyMap<string, StorePackage
     return true;
   }
   const declaredValid = validTarget(declaredTarget);
-  const stat = lstat(link);
+  const stat = lstat(physicalLink);
   if (stat === undefined) {
     report(link, { ...expected, code: "LINK_MISSING", actual: null, message: "Recorded directory link is missing." });
   } else if (!stat.isSymbolicLink()) {
     report(link, { ...expected, code: "LINK_NOT_DIRECTORY_LINK", message: "Expected a directory symlink or junction, not a real file or directory." });
   } else {
-    const actualTarget = resolveLinkTarget(link);
+    const actualTarget = resolveLinkTarget(physicalLink);
     if (actualTarget === undefined) {
       report(link, { ...expected, code: "LINK_TARGET_UNREACHABLE", actual: null,
         message: "Link target contains noncanonical traversal components; it was not followed." });
@@ -482,13 +485,14 @@ function inspectProjectLinks(projectDir: string, targets: ReadonlyMap<string, St
   for (const name of fs.readdirSync(current).sort()) {
     if (name.startsWith(".")) continue;
     const dir = path.join(current, name);
-    if (!directory(dir, report, true)) continue;
     const record = path.join(dir, "slot.yaml");
     try {
-      if (!lstat(record)?.isFile()) throw new Error("Expected an ordinary slot.yaml file (not a link).");
-      const slot = readSlotYaml(record);
-      if (slot.slot !== name) report(record, { code: "INVALID_LINK_RECORD", expected: name, actual: slot.slot, message: "Slot name does not match its folder." });
-      inspectLink({ link: path.join(dir, "out"), declaredTarget: path.resolve(dir, slot.pkg_relpath), pkgId: slot.pkg_id, roles: ["build", "source"] }, targets, report);
+      const snapshot = readSlotSnapshot(dir);
+      if (snapshot === undefined) throw new Error("Expected an ordinary Current Slot or managed generation pointer.");
+      const { storage, slotData: slot } = snapshot;
+      const out = path.join(dir, "out");
+      if (storage.moved) report(out, { code: "LINK_TARGET_PATH_MISMATCH", message: "The Current Slot's junction is stale after a Project move. Run project repair-links." });
+      inspectLink({ link: out, physicalLink: path.join(storage.dir, "out"), declaredTarget: path.resolve(dir, slot.pkg_relpath), pkgId: slot.pkg_id, roles: ["build", "source"] }, targets, report);
     } catch (error) {
       report(record, { code: "INVALID_LINK_RECORD", message: errorMessage(error) });
     }

@@ -1,31 +1,16 @@
 import {
   CliEnvelopeSchema,
-  type CliEnvelope,
+  EXIT_IO_OR_CORRUPT,
+  normalizeCliErrorDetails,
   type WpkgExitCode,
 } from "../schemas/cli.ts";
+import { WpkgError } from "./wpkg-error.ts";
+
+export { WpkgError };
 
 export interface OutputStreams {
   readonly stdout: { readonly write: (str: string) => void };
   readonly stderr: { readonly write: (str: string) => void };
-}
-
-export class WpkgError extends Error {
-  readonly exitCode: WpkgExitCode;
-  readonly code: string;
-  readonly details: unknown;
-
-  constructor(
-    exitCode: WpkgExitCode,
-    code: string,
-    message: string,
-    details?: unknown,
-  ) {
-    super(message);
-    this.name = "WpkgError";
-    this.exitCode = exitCode;
-    this.code = code;
-    this.details = details;
-  }
 }
 
 export function writeSuccessOutput(
@@ -39,7 +24,7 @@ export function writeSuccessOutput(
   },
 ): void {
   if (options.json) {
-    const rawEnvelope: CliEnvelope = {
+    const validated = CliEnvelopeSchema.parse({
       ok: true,
       exitCode: 0,
       command: options.command,
@@ -47,8 +32,7 @@ export function writeSuccessOutput(
       ...(options.advisories && options.advisories.length > 0
         ? { advisories: [...options.advisories] }
         : {}),
-    };
-    const validated = CliEnvelopeSchema.parse(rawEnvelope);
+    });
     streams.stdout.write(`${JSON.stringify(validated, null, 2)}\n`);
     return;
   }
@@ -71,27 +55,35 @@ export function writeErrorOutput(
     readonly error: WpkgError;
     readonly advisories?: readonly string[];
   },
-): void {
+): WpkgExitCode {
   if (options.json) {
-    const rawEnvelope: CliEnvelope = {
+    const details = normalizeCliErrorDetails(options.error.code, options.error.details);
+    const result = CliEnvelopeSchema.safeParse({
       ok: false,
       exitCode: options.error.exitCode,
       command: options.command,
       error: {
         code: options.error.code,
         message: options.error.message,
-        ...(options.error.details !== undefined
-          ? { details: options.error.details }
-          : {}),
+        ...(details !== undefined ? { details } : {}),
       },
       ...(options.advisories && options.advisories.length > 0
         ? { advisories: [...options.advisories] }
         : {}),
-    };
-    const validated = CliEnvelopeSchema.parse(rawEnvelope);
-    streams.stdout.write(`${JSON.stringify(validated, null, 2)}\n`);
-    return;
+    });
+    const envelope = result.success ? result.data : CliEnvelopeSchema.parse({
+      ok: false,
+      exitCode: EXIT_IO_OR_CORRUPT,
+      command: options.command,
+      error: {
+        code: "INTERNAL_ERROR",
+        message: `Invalid CLI error payload for ${options.error.code}: ${result.error.issues.map(issue => issue.message).join("; ")}`,
+      },
+    });
+    streams.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+    return envelope.exitCode;
   }
 
   streams.stderr.write(`error [${options.error.code}]: ${options.error.message}\n`);
+  return options.error.exitCode;
 }

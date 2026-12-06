@@ -1,40 +1,16 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
-import type { WpkgContext } from "../context.ts";
-
-export interface GlobalFlags {
-  readonly json: boolean;
-  readonly config?: string | undefined;
-}
+import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
+import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
   readonly case?: string | undefined;
 }
 
-export interface CommandSuccess {
-  readonly data: unknown;
-  readonly humanText: string;
-}
-
-export interface SharedGlobalFlagParams {
-  readonly json: {
-    readonly kind: "boolean";
-    readonly brief: string;
-    readonly default: boolean;
-  };
-  readonly config: {
-    readonly kind: "parsed";
-    readonly parse: (val: string) => string;
-    readonly brief: string;
-    readonly optional: true;
-  };
-}
-
-export interface BlobRouteDeps {
-  readonly sharedGlobalFlags: SharedGlobalFlagParams;
-  readonly runWpkgCommand: (
+interface BlobRouteDeps {
+  readonly runCommand: (
     ctx: WpkgContext,
     commandName: string,
     fn: () => Promise<CommandSuccess> | CommandSuccess,
@@ -47,7 +23,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       brief: "Push locally cached Source blobs missing on online mirrors",
     },
     parameters: {
-      flags: deps.sharedGlobalFlags,
+      flags: SHARED_GLOBAL_FLAGS,
       positional: {
         kind: "tuple",
         parameters: [
@@ -60,7 +36,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       },
     },
     async func(this: WpkgContext, _flags: GlobalFlags, target?: string) {
-      await deps.runWpkgCommand(this, "blob push", () => {
+      await deps.runCommand(this, "blob push", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const result = pushBlobs({
           config,
@@ -69,7 +45,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
           ...(target !== undefined ? { target } : {}),
         });
         return {
-          data: result,
+          data: BlobPushResultSchema.parse(result),
           humanText: `Pushed blobs (${result.scope}): scanned ${result.scannedBlobs} blob(s), copied ${result.copiedBlobs}, skipped ${result.skippedBlobs} across ${result.onlineMirrors.length} online mirror(s) [${result.onlineMirrors.join(", ")}]`,
         };
       });
@@ -81,14 +57,14 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       brief: "Report Source Blob Cache usage, mirrors, and dehydration status",
     },
     parameters: {
-      flags: deps.sharedGlobalFlags,
+      flags: SHARED_GLOBAL_FLAGS,
       positional: {
         kind: "tuple",
         parameters: [],
       },
     },
     async func(this: WpkgContext) {
-      await deps.runWpkgCommand(this, "blob status", () => {
+      await deps.runCommand(this, "blob status", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const status = getBlobStatus({
           config,
@@ -104,7 +80,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
           ...(mirrorLines.length > 0 ? [mirrorLines] : []),
         ].join("\n");
         return {
-          data: status,
+          data: BlobStatusResultSchema.parse(status),
           humanText,
         };
       });
@@ -117,7 +93,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
     parameters: {
       flags: {
-        ...deps.sharedGlobalFlags,
+        ...SHARED_GLOBAL_FLAGS,
         budget: {
           kind: "parsed",
           parse: (val: string) => val,
@@ -137,7 +113,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       },
     },
     async func(this: WpkgContext, flags: BlobPruneFlags) {
-      await deps.runWpkgCommand(this, "blob prune", () => {
+      await deps.runCommand(this, "blob prune", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const result = pruneBlobs({
           config,
@@ -150,7 +126,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
           this.advisories.push(...result.advisories);
         }
         return {
-          data: result,
+          data: BlobPruneResultSchema.parse(result),
           humanText: `Blob prune (${result.status}): evicted ${result.evictedBlobs} blob(s) (${result.evictedBytes} bytes), unlinked ${result.unlinkedHardlinks} hardlink(s), remaining ${result.remainingBytes} / ${result.budgetBytes} bytes`,
         };
       });
@@ -162,7 +138,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       brief: "Rehydrate Dehydrated Source packages from online mirrors",
     },
     parameters: {
-      flags: deps.sharedGlobalFlags,
+      flags: SHARED_GLOBAL_FLAGS,
       positional: {
         kind: "tuple",
         parameters: [
@@ -174,7 +150,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       },
     },
     async func(this: WpkgContext, _flags: GlobalFlags, target: string) {
-      await deps.runWpkgCommand(this, "blob pull", () => {
+      await deps.runCommand(this, "blob pull", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const result = pullBlobs({
           target,
@@ -183,7 +159,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
           env: this.env,
         });
         return {
-          data: result,
+          data: BlobPullResultSchema.parse(result),
           humanText: `Pulled (${result.scope}): rehydrated ${result.packages.length} package(s), pulled ${result.pulledBlobs} blob(s), linked ${result.linkedFiles} file(s) (${result.alreadyHydrated} already hydrated)`,
         };
       });
