@@ -48,10 +48,11 @@ function setup(root: string): Fixture {
     defaultRoot: workdirs,
     mirrors: { rustfsRoot: path.join(mirror, "blobs"), rustfsKeepPath: path.join(mirror, ".keep") },
   }));
-  function run(args: readonly string[], cwd = root) {
+  function run(args: readonly string[], cwd = root, timeout?: number) {
     const p = Bun.spawnSync([process.execPath, cli, ...args, "--config", config], {
       cwd, stdout: "pipe", stderr: "pipe",
       env: { ...process.env, WPKG_MIRROR_SCAN_DIRS: "", TZ: "UTC" },
+      ...(timeout === undefined ? {} : { timeout }),
     });
     return { exit: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
   }
@@ -90,7 +91,8 @@ fs.writeFileSync(path.join(ctx.out_dir, "result.txt"), ${JSON.stringify(name)});
   }
   function doctor(scope: "case" | "project", cwd: string, exit: 0 | 1) {
     const before = snapshot(root);
-    const result = run([scope, "doctor", "--json"], cwd);
+    // Bound Doctor separately from fixture setup, even if a Link were followed recursively.
+    const result = run([scope, "doctor", "--json"], cwd, 5_000);
     expect(snapshot(root)).toEqual(before);
     expect(result).toMatchObject({ exit, stderr: "" });
     const envelope = CliEnvelopeSchema.parse(JSON.parse(result.stdout));
@@ -310,4 +312,4 @@ test("Doctor reports depth and active drafts but never traverses Store or output
     expect.objectContaining({ code: "UNSAFE_ENTRY", path: expect.stringContaining("out/loop") }),
     expect.objectContaining({ code: "UNSAFE_ENTRY", path: expect.stringContaining("alias-01234567") }),
   ]));
-}));
+}), 30_000);
