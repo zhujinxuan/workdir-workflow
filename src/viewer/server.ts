@@ -13,6 +13,7 @@ import { ArtifactUnavailable, resolveArtifact } from "./artifact-path.ts";
 import { describeArtifact, serveArtifact } from "./artifact-response.ts";
 import { PreviewWorkerError, runPreviewWorker } from "./preview-worker.ts";
 import { createTianditu, TiandituTileQuerySchema, type FetchTianditu } from "./tianditu.ts";
+import { previewWorkerBundle, serveViewerAsset } from "./bundle.ts";
 
 export type ViewerLaunch =
   | { readonly kind: "open-explorer"; readonly path: string; readonly select: boolean }
@@ -145,7 +146,7 @@ async function handleArtifact(request: Request, url: URL, root: string, env: Nod
   if (artifact.format !== (gpkg ? "gpkg" : "parquet")) {
     return errorResponse(415, "FORMAT_NOT_SUPPORTED", gpkg ? "Expected a GeoPackage" : "Expected a Parquet artifact");
   }
-  const worker = gpkg ? new URL("./geopackage-worker.ts", import.meta.url) : new URL("./parquet-worker.ts", import.meta.url);
+  const worker = await previewWorkerBundle(gpkg ? "geopackage" : "parquet");
   const layer = url.searchParams.get("layer");
   const json = await runPreviewWorker(worker, layer === null ? { absolute } : { absolute, layer }, request.signal);
   return new Response(json, { headers: { ...JSON_HEADERS, "Content-Type": "application/json; charset=utf-8" } });
@@ -215,7 +216,8 @@ export function startViewer({
               : Response.json(StarMapSchema.parse(graph), { headers: JSON_HEADERS });
           }
           default:
-            return errorResponse(404, "NOT_FOUND", "No Viewer route matches this URL");
+            return (await serveViewerAsset(request, url.pathname))
+              ?? errorResponse(404, "NOT_FOUND", "No Viewer route matches this URL");
         }
       } catch (error) {
         if (error instanceof ViewerPathError) return errorResponse(error.status, "INVALID_TARGET", error.message);

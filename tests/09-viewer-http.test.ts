@@ -294,6 +294,40 @@ test("project view prints one ready URL while still serving and stops on signal"
       expect(envelope.ok).toBe(true);
       const url = new URL(ViewerSessionSchema.parse(envelope.data).url);
       expect(url.hostname).toBe("127.0.0.1");
+      const page = await fetch(url);
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("content-security-policy")).toContain("connect-src 'self'");
+      const html = await page.text();
+      expect(html).not.toMatch(/(?:src|href)=["'](?:https?:)?\/\//i);
+      expect(html).toContain('src="/assets/app.js"');
+      expect(html).toContain('href="/assets/app.css"');
+      for (const [asset, format] of Object.entries({
+        "/assets/app.js": "javascript",
+        "/assets/app.css": "text/css",
+        "/assets/preview-worker.js": "javascript",
+      })) {
+        const response = await fetch(new URL(asset, url));
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toContain(format);
+        const body = await response.text();
+        expect(body.length).toBeGreaterThan(100);
+        if (format === "text/css") {
+          for (const [, resource] of body.matchAll(/url\(["']?([^"'()]+)["']?\)/g)) {
+            if (resource === undefined || resource.startsWith("#") || resource.startsWith("data:image/png;base64,")) continue;
+            const image = new URL(resource, response.url);
+            expect(image.origin).toBe(url.origin);
+            const loaded = await fetch(image);
+            expect(loaded.status).toBe(200);
+            expect(loaded.headers.get("content-type")).toBe("image/png");
+            await loaded.arrayBuffer();
+          }
+        }
+      }
+      const head = await fetch(new URL("/assets/app.js", url), { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe("");
+      expect((await fetch(new URL("/assets/parquet-worker.js", url))).status).toBe(404);
       expect(TimelineSchema.parse(await getJson(url, "/api/timeline")).deliveries).toEqual([]);
       expect(stderr).toBe("");
       process.emit("SIGINT", "SIGINT");

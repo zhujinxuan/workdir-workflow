@@ -138,7 +138,7 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function readH1(markdown: string): string | undefined {
+export function readH1(markdown: string): string | undefined {
   let fence: string | undefined;
   let previous = "";
   for (const line of markdown.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
@@ -160,14 +160,28 @@ function readH1(markdown: string): string | undefined {
   return undefined;
 }
 
-function preferredCopy(copies: PackageCopy[], focusedCase: string | null): PackageCopy {
-  const origin = (copy: PackageCopy) => copy.caseName === copy.manifest.meta.origin_case;
-  const focused = (copy: PackageCopy) => copy.caseName === focusedCase;
-  const withTitle = copies.filter((copy) => copy.title !== undefined);
-  withTitle.sort((a, b) => Number(origin(b)) - Number(origin(a)) || Number(focused(b)) - Number(focused(a)) ||
-    (b.readmeMtime ?? 0) - (a.readmeMtime ?? 0) ||
-    compareText(a.manifest.meta.slug, b.manifest.meta.slug) || compareText(a.packagePath, b.packagePath));
-  const preferred = withTitle[0] ?? copies.find(origin) ?? copies.find(focused) ?? copies[0];
+type PackageTitleCandidate = Pick<PackageCopy, "caseName" | "packagePath" | "readmeMtime" | "title"> & {
+  readonly manifest: { readonly meta: Pick<PackageManifest["meta"], "origin_case" | "slug"> };
+};
+
+export function preferredCopy<T extends PackageTitleCandidate>(copies: readonly T[], focusedCase: string | null): T {
+  const origin = (copy: T) => copy.caseName === copy.manifest.meta.origin_case;
+  const focused = (copy: T) => copy.caseName === focusedCase;
+  let titled: T | undefined;
+  let atOrigin: T | undefined;
+  let atFocus: T | undefined;
+  for (const copy of copies) {
+    if (origin(copy)) atOrigin ??= copy;
+    if (focused(copy)) atFocus ??= copy;
+    if (copy.title === undefined) continue;
+    if (titled === undefined || (Number(origin(titled)) - Number(origin(copy)) ||
+      Number(focused(titled)) - Number(focused(copy)) ||
+      (titled.readmeMtime ?? 0) - (copy.readmeMtime ?? 0) ||
+      compareText(copy.manifest.meta.slug, titled.manifest.meta.slug) || compareText(copy.packagePath, titled.packagePath)) < 0) {
+      titled = copy;
+    }
+  }
+  const preferred = titled ?? atOrigin ?? atFocus ?? copies[0];
   if (preferred === undefined) throw new Error("Expected at least one copy of the Store Package");
   return preferred;
 }

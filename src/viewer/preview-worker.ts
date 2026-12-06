@@ -11,9 +11,17 @@ export class PreviewWorkerError extends Error {
   }
 }
 
-export async function runPreviewWorker(url: URL, input: unknown, signal?: AbortSignal): Promise<string> {
+export async function runPreviewWorker(source: URL | Blob, input: unknown, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
-  const worker = new Worker(url);
+  const objectUrl = source instanceof URL ? undefined : URL.createObjectURL(source);
+  try {
+    return await collectPreview(new Worker(objectUrl ?? source.toString()), input, signal);
+  } finally {
+    if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function collectPreview(worker: Worker, input: unknown, signal?: AbortSignal): Promise<string> {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
   const cancel = () => reject(signal?.reason);
   const timeout = setTimeout(() => reject(new PreviewWorkerError("PREVIEW_TIMEOUT")), 4500);
