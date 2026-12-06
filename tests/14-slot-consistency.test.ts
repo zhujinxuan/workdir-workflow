@@ -17,11 +17,12 @@ const cli = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
 type IngestResult = z.infer<typeof IngestResultSchema>;
 
 interface Fixture {
+  readonly caseDir: string;
   readonly projectDir: string;
   readonly call: (...tokens: string[]) => CliEnvelope;
   readonly callHuman: (...tokens: string[]) => { exitCode: number; stderr: string };
   readonly callConcurrent: (...tokens: string[]) => Promise<CliEnvelope>;
-  readonly ingest: (contents: string) => IngestResult;
+  readonly ingest: (contents: string, slug?: string, caseDir?: string) => IngestResult;
   readonly build: (inputs: Record<string, InputSlot>) => SealResult;
   readonly setArgs: (slot: string, pkgId: string, ...flags: string[]) => string[];
   readonly check: (...tokens: string[]) => CliEnvelope;
@@ -62,10 +63,10 @@ function createFixture(root: string): Fixture {
     return envelope(exitCode, output);
   }
   const caseDir = CaseNewResultSchema.parse(call("case", "new", "review", "--project", "demo").data).caseDir;
-  function ingest(contents: string) {
+  function ingest(contents: string, slug = "source", targetCase = caseDir) {
     const file = path.join(root, "value.txt");
     fs.writeFileSync(file, contents);
-    return IngestResultSchema.parse(call("pkg", "ingest", "source", "--case", caseDir, "--from", file).data);
+    return IngestResultSchema.parse(call("pkg", "ingest", slug, "--case", targetCase, "--from", file).data);
   }
   function build(inputs: Record<string, InputSlot>) {
     const draft = DraftCreateResultSchema.parse(
@@ -94,7 +95,7 @@ fs.writeFileSync(path.join(out_dir, "baseline.txt"), "baseline");
     return ["project", "slot", "set", slot, pkgId, "--project", "demo", "--note", "reviewed", ...flags];
   }
   const check = (...tokens: string[]) => call("project", "slot", "check", "--project", "demo", ...tokens);
-  return { call, callHuman, callConcurrent, ingest, build, setArgs, check, projectDir: path.dirname(caseDir) };
+  return { call, callHuman, callConcurrent, ingest, build, setArgs, check, caseDir, projectDir: path.dirname(caseDir) };
 }
 
 test("slot set rejects same-origin content divergence before publishing a new Slot", () => fixture(f => {
@@ -168,6 +169,78 @@ test("slot check with candidates replaces the named Slot instead of comparing ag
   expect(f.call(...f.setArgs("official", a.pkgId)).exitCode).toBe(0);
   expect(SlotCheckResultSchema.parse(f.check("--slot", "official", b.pkgId).data).findings).toEqual([]);
   expect(f.check("--slot", "other", b.pkgId).error?.code).toBe("SLOT_DIVERGENCE");
+}));
+
+test("slot set checks the bound original even after a renamed independent ingest duplicates its Package ID", () => fixture(f => {
+  const original = f.ingest("survey v1", "survey");
+  const update = f.ingest("survey v2", "survey");
+  expect(f.call(...f.setArgs("official", original.pkgId)).exitCode).toBe(0);
+  const laterCase = CaseNewResultSchema.parse(f.call("case", "new", "z-survey", "--project", "demo").data).caseDir;
+  const independent = f.ingest("survey v1", "renamed-survey", laterCase);
+  expect(independent.pkgId).toBe(original.pkgId);
+  expect(independent.manifest.meta.origin_case).not.toBe(path.basename(f.caseDir));
+
+  expect(f.call(...f.setArgs("independent", independent.dirName)).exitCode).toBe(0);
+  const explicit = f.check("current:official", update.pkgId);
+  const promotion = f.call(...f.setArgs("updated", update.pkgId));
+  for (const result of [promotion, explicit]) {
+    expect(result.error?.code).toBe("SLOT_DIVERGENCE");
+    const findings = SlotCheckResultSchema.parse(result.error?.details).findings;
+    expect(findings).toHaveLength(1);
+    const finding = findings[0]!;
+    expect(finding.signals).toEqual(["origin_case_slug"]);
+    expect(finding.diffSummary.modified).toEqual(["value.txt"]);
+    const originalSide = finding.left.pkgId === original.pkgId ? finding.left : finding.right;
+    expect(originalSide.roots).toEqual([result === promotion ? "official" : "current:official"]);
+  }
+  expect(f.call(...f.setArgs("updated", update.pkgId, "--allow-divergence", "--reason", "intentional")).exitCode).toBe(0);
+  expect(SlotCheckResultSchema.parse(f.check("--slot", "independent").data).findings).toEqual([]);
+}));
+
+test("slot check focus excludes conflicts between unrelated active Slots", () => fixture(f => {
+  const a = f.ingest("first");
+  const b = f.ingest("second");
+  const clean = f.ingest("separate", "unrelated");
+  expect(f.call(...f.setArgs("first", a.pkgId)).exitCode).toBe(0);
+  expect(f.call(...f.setArgs("second", b.pkgId, "--allow-divergence", "--reason", "intentional")).exitCode).toBe(0);
+  expect(f.call(...f.setArgs("clean", clean.pkgId, "--allow-divergence", "--reason", "intentional")).exitCode).toBe(0);
+
+  expect(f.check().error?.code).toBe("SLOT_DIVERGENCE");
+  expect(SlotCheckResultSchema.parse(f.check("clean", clean.pkgId).data).findings).toEqual([]);
+  expect(SlotCheckResultSchema.parse(f.check("--slot", "clean").data).findings).toEqual([]);
+  expect(SlotCheckResultSchema.parse(f.check("--slot", "new", clean.pkgId).data).findings).toEqual([]);
+  expect(f.check("--slot", "first").error?.code).toBe("SLOT_DIVERGENCE");
+}));
+
+test("slot check explicit roots do not read an unrelated broken Slot", () => fixture(f => {
+  const pkg = f.ingest("clean");
+  const good = SlotSetResultSchema.parse(f.call(...f.setArgs("good", pkg.pkgId)).data);
+  const broken = SlotSetResultSchema.parse(f.call(...f.setArgs("broken", pkg.pkgId)).data);
+  fs.writeFileSync(broken.slotYamlPath, "not a slot");
+
+  expect(f.check().error?.code).toBe("INVALID_SLOT_YAML");
+  expect(SlotCheckResultSchema.parse(f.check(pkg.pkgId, good.slot).data).findings).toEqual([]);
+  expect(SlotCheckResultSchema.parse(f.check("current:good").data).findings).toEqual([]);
+}));
+
+test.each(["frozen", "another"])("slot set %s path refuses an active frozen generation before creating locks", targetSlot => fixture(f => {
+  const pkg = f.ingest("clean");
+  const active = SlotSetResultSchema.parse(f.call(...f.setArgs("frozen", pkg.pkgId)).data);
+  const generation = fs.realpathSync(active.slotDir);
+  fs.writeFileSync(path.join(generation, "workdir-dag.yaml"), "version: 4\n");
+  // Keep only the committed generation pointer, as after a missing public Link.
+  const removeLink = process.platform === "win32" ? fs.rmdirSync : fs.unlinkSync;
+  removeLink(active.slotDir);
+  const projectLock = path.join(f.projectDir, ".wpkg-current-slots.lock");
+  const currentDir = path.dirname(active.slotDir);
+  fs.unlinkSync(projectLock);
+  const before = fs.readdirSync(currentDir).sort();
+
+  const refused = f.call(...f.setArgs(targetSlot, pkg.pkgId));
+  expect(refused.exitCode).toBe(2);
+  expect(refused.error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+  expect(fs.existsSync(projectLock)).toBe(false);
+  expect(fs.readdirSync(currentDir).sort()).toEqual(before);
 }));
 
 test("different Slot names cannot concurrently publish divergent targets without acknowledgement", () => fixture(async f => {
@@ -250,4 +323,35 @@ test("slot consistency accepts separate roots that share the same upstream Packa
     [{ name: "first", pkgId: id("2") }, { name: "second", pkgId: id("3") }],
     pkgId => index.get(pkgId),
   )).toEqual([]);
+});
+
+test("slot consistency keeps each ID's Case-specific input provenance and output snapshots", () => {
+  const records = [
+    [manifest("1", "survey", [], "a", { "value.txt": "1" }), manifest("2", "survey", [], undefined, { "value.txt": "2" }), manifest("4", "old-report", ["1"])],
+    [manifest("1", "renamed-survey", [], "b", { "value.txt": "3" }), manifest("3", "latest-survey", [], "b", { "value.txt": "3" }), manifest("5", "new-report", ["1"])],
+  ].map(group => new Map(group.map(record => [record.pkg_id, record])));
+  expect(analyzeSlotConsistency(
+    [
+      { name: "old-report", pkgId: id("4"), caseIndex: 0 },
+      { name: "new-report", pkgId: id("5"), caseIndex: 1 },
+      { name: "resurvey", pkgId: id("2"), caseIndex: 0 },
+      { name: "revised-survey", pkgId: id("3"), caseIndex: 1 },
+    ],
+    (pkgId, root) => records[root.caseIndex]?.get(pkgId),
+  )).toEqual([
+    {
+      left: { pkgId: id("1"), roots: ["old-report"] },
+      right: { pkgId: id("2"), roots: ["resurvey"] },
+      signals: ["origin_case_slug"],
+      outputsEqual: false,
+      diffSummary: { onlyInLeft: [], onlyInRight: [], modified: ["value.txt"] },
+    },
+    {
+      left: { pkgId: id("1"), roots: ["new-report"] },
+      right: { pkgId: id("3"), roots: ["revised-survey"] },
+      signals: ["revised_from_chain"],
+      outputsEqual: true,
+      diffSummary: { onlyInLeft: [], onlyInRight: [], modified: [] },
+    },
+  ]);
 });

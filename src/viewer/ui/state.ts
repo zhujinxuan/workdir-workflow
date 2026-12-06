@@ -59,6 +59,11 @@ function compareEdges(a: ViewerEdge, b: ViewerEdge): number {
     || compareText(a.from, b.from);
 }
 
+export function resolveSlotMember(graph: ViewerStarMap, memberPkgId: string | undefined): string | null {
+  if (memberPkgId === undefined || !graph.focusedSlot?.members.some(({ pkgId }) => pkgId === memberPkgId)) return null;
+  return graph.nodes.some(({ pkgId }) => pkgId === memberPkgId) ? memberPkgId : null;
+}
+
 export function projectGraph(
   graph: ViewerStarMap,
   selection: readonly string[],
@@ -66,9 +71,9 @@ export function projectGraph(
   showTrials: boolean,
   currentSlots: readonly Pick<ViewerTimeline["slots"][number], "slot" | "pkg_id">[],
 ): { nodes: ViewerNode[]; edges: ViewerEdge[]; shared: ReadonlySet<string>; folds: ReadonlyMap<string, number> } {
-  const slotName = graph.focus?.startsWith("slot:") === true ? graph.focus.slice(5) : null;
-  const selected = new Set(slotName === null ? selection : []);
-  if (selected.size === 0 && graph.focus !== null && slotName === null) selected.add(graph.focus);
+  const slotFocused = graph.focus?.startsWith("slot:") === true;
+  const selected = new Set(slotFocused ? [] : selection);
+  if (selected.size === 0 && graph.focus !== null && !slotFocused) selected.add(graph.focus);
 
   const packages = new Map<string, ViewerNode>();
   for (const node of graph.nodes) {
@@ -113,9 +118,9 @@ export function projectGraph(
     if (owner !== undefined) addInputLineage(node.pkgId, base);
   }
 
-  if (slotName !== null) {
-    const target = currentSlots.find(({ slot }) => slot === slotName);
-    if (target !== undefined && packages.has(target.pkg_id)) addInputLineage(target.pkg_id, base);
+  if (slotFocused) {
+    const target = graph.focusedSlot?.pkg_id;
+    if (target !== undefined && packages.has(target)) addInputLineage(target, base);
   } else if (selected.size === 0) {
     // Inferred tips exclude consumed inputs and superseded revisions; Current Slots can point to either.
     for (const id of packages.keys()) {

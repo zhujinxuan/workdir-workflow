@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ViewerEdge, ViewerNode, ViewerStarMap, ViewerTimeline } from "../src/schemas/viewer.ts";
 import {
-  createTaskScope, filterTimelineDeliveries, initialPopover, initialTimelineTab, projectGraph, reducePopover, selectDeliveries,
+  createTaskScope, filterTimelineDeliveries, initialPopover, initialTimelineTab, projectGraph, reducePopover, resolveSlotMember, selectDeliveries,
 } from "../src/viewer/ui/state.ts";
 
 test("Delivery selection keeps the newest active folder primary without toggling away the last one", () => {
@@ -140,18 +140,27 @@ test("without Deliveries, a superseded Current Slot target and its inputs are vi
   expect(projectGraph(graph, [], new Set(), true, slots)).toEqual(current);
 });
 
-test("an explicitly focused Current Slot shows its own input closure instead of remembered Delivery selections", () => {
+test("an explicitly focused Current Slot uses its fresh input closure instead of the cached Slot or Deliveries", () => {
   const graph: ViewerStarMap = {
     ...overlayGraph,
     focus: "slot:generation-inputs",
+    focusedSlot: {
+      slot: "generation-inputs", pkg_id: id("2"), updated_at: "2026-11-30T08:00:00.000Z", note: "Current generation",
+      outPath: "registry/current/generation-inputs/out", linkHealthy: true, targetTitle: "New baseline",
+      targetRole: "build", targetCase: "case", divergenceOverride: null, consistencyIssues: [],
+      members: [{ name: "internal-baseline", pkgId: id("b"), title: "Internal baseline", role: "source", dispatchedDeliveries: [] }],
+    },
     edges: [...overlayGraph.edges, input("b", "2", "internal-baseline")],
   };
-  const slots = [{ slot: "generation-inputs", pkg_id: id("2") }, { slot: "other", pkg_id: id("d") }];
+  const slots = [{ slot: "generation-inputs", pkg_id: id("e") }, { slot: "other", pkg_id: id("d") }];
   const focused = projectGraph(graph, ["left", "right"], new Set(), false, slots);
   expect(packageIds(focused)).toEqual(["b", "2"].map(id));
   expect(focused.edges).toEqual([input("b", "2", "internal-baseline")]);
   expect(focused.shared.size).toBe(0);
-  expect(packageIds(projectGraph({ ...graph, focus: "slot:missing" }, ["left"], new Set(), false, slots))).toEqual([]);
+  expect(resolveSlotMember(graph, id("a"))).toBeNull();
+  expect(resolveSlotMember(graph, id("b"))).toBe(id("b"));
+  const missing = { ...graph, focus: "slot:missing", focusedSlot: undefined };
+  expect(packageIds(projectGraph(missing, ["left"], new Set(), false, slots))).toEqual([]);
 });
 
 type TimelineDelivery = ViewerTimeline["deliveries"][number];

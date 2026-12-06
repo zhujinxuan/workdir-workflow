@@ -5,7 +5,7 @@ import { readDeliveryYaml } from "../core/delivery.ts";
 import { parseTimelineMarkdown } from "../core/timeline.ts";
 import { lineageDepth } from "../core/lineage.ts";
 import { findMarkdownH1 } from "../core/markdown-heading.ts";
-import { analyzeSlotConsistency } from "../core/slot-consistency.ts";
+import { analyzeSlotConsistency, preferredConsistencyCopy } from "../core/slot-consistency.ts";
 import type { DeliveryVerification } from "../schemas/delivery.ts";
 import { PackageManifestSchema, type PackageManifest, type Sha256Prefixed } from "../schemas/package.ts";
 import { ViewerPathSchema, type VerifyPreview, type ViewerEdge, type ViewerNode, type ViewerStarMap, type ViewerTimeline } from "../schemas/viewer.ts";
@@ -160,6 +160,8 @@ interface PackageCopy {
   readonly title: string | undefined;
 }
 
+type PackageCopies = ReadonlyMap<Sha256Prefixed, readonly PackageCopy[]>;
+
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -215,23 +217,27 @@ function packageCopies(projectDir: string): Map<Sha256Prefixed, PackageCopy[]> {
   return copiesById;
 }
 
-function selectSlotTarget(slot: SlotRecord, copies: readonly PackageCopy[] | undefined) {
-  if (copies === undefined) return undefined;
-  const bound = copies.find((copy) => copy.packagePath === slot.targetPath);
-  const copy = preferredCopy(copies, bound?.caseName ?? null);
-  return { copy, caseName: bound?.caseName ?? copy.caseName };
+function bindSlots(slots: readonly SlotRecord[], copiesById: PackageCopies): Map<SlotRecord, PackageCopy> {
+  const targets = new Map<SlotRecord, PackageCopy>();
+  for (const slot of slots) {
+    const bound = copiesById.get(slot.pkg_id)?.find((copy) => copy.packagePath === slot.targetPath);
+    if (bound !== undefined) targets.set(slot, bound);
+  }
+  return targets;
 }
 
-export function readProjectTimeline(projectDir: string): ViewerTimeline {
-  const { deliveries } = readDeliveries(projectDir);
-  const chapters = readTimelineChapters(projectDir, deliveries);
-  const timeline: ViewerTimeline = {
-    project: path.basename(projectDir), focus: deliveries[0]?.folder ?? null, deliveries, chapters, slots: [],
-  };
-  const slots = readSlots(projectDir);
-  if (slots.length === 0) return timeline;
+function slotCopy(id: Sha256Prefixed, root: PackageCopy, copiesById: PackageCopies): PackageCopy | undefined {
+  if (id === root.manifest.pkg_id) return root;
+  const copies = copiesById.get(id);
+  return copies === undefined ? undefined : preferredConsistencyCopy(copies, root.caseName);
+}
 
-  const copiesById = packageCopies(projectDir);
+function projectSlots(
+  slots: readonly SlotRecord[],
+  deliveries: readonly Delivery[],
+  copiesById: PackageCopies,
+  targets: ReadonlyMap<SlotRecord, PackageCopy>,
+): Map<string, Slot> {
   const dispatchedById = new Map<Sha256Prefixed, Slot["members"][number]["dispatchedDeliveries"]>();
   for (const { pkgId, folder, title, dispatches } of deliveries) {
     if (dispatches.length === 0) continue;
@@ -241,42 +247,56 @@ export function readProjectTimeline(projectDir: string): ViewerTimeline {
     else dispatched.push(summary);
   }
   const projectedByName = new Map<string, Slot>();
+  const roots: { name: string; pkgId: Sha256Prefixed; target: PackageCopy }[] = [];
   for (const slot of slots) {
-    const target = selectSlotTarget(slot, copiesById.get(slot.pkg_id));
+    const target = targets.get(slot);
     const { targetPath: _targetPath, ...record } = slot;
     const members: Slot["members"] = [];
     if (target !== undefined) {
-      const inputs = target.copy.manifest.identity.inputs;
+      roots.push({ name: slot.slot, pkgId: slot.pkg_id, target });
+      const inputs = target.manifest.identity.inputs;
       for (const [name, { pkg: pkgId }] of Object.entries(inputs).sort(([a], [b]) => compareText(a, b))) {
         const copies = copiesById.get(pkgId);
-        const member = copies === undefined ? undefined : preferredCopy(copies, target.caseName);
+        const displayCopy = copies === undefined ? undefined : preferredCopy(copies, target.caseName);
         members.push({
           name, pkgId,
-          title: member === undefined ? null : member.title ?? member.manifest.meta.slug,
-          role: member?.manifest.identity.role ?? null,
+          title: displayCopy === undefined ? null : displayCopy.title ?? displayCopy.manifest.meta.slug,
+          role: slotCopy(pkgId, target, copiesById)?.manifest.identity.role ?? null,
           dispatchedDeliveries: dispatchedById.get(pkgId) ?? [],
         });
       }
     }
+    const targetCopies = target === undefined ? undefined : copiesById.get(slot.pkg_id);
+    const displayCopy = target === undefined || targetCopies === undefined ? undefined : preferredCopy(targetCopies, target.caseName);
     const projected: Slot = {
       ...record,
-      targetTitle: target === undefined ? null : target.copy.title ?? target.copy.manifest.meta.slug,
-      targetRole: target?.copy.manifest.identity.role ?? null,
+      targetTitle: displayCopy === undefined ? null : displayCopy.title ?? displayCopy.manifest.meta.slug,
+      targetRole: target?.manifest.identity.role ?? null,
       targetCase: target?.caseName ?? null,
       members, consistencyIssues: [],
     };
     projectedByName.set(slot.slot, projected);
-    timeline.slots.push(projected);
   }
 
-  const findings = analyzeSlotConsistency(
-    slots.map(({ slot, pkg_id }) => ({ name: slot, pkgId: pkg_id })),
-    (id) => copiesById.get(id)?.[0]?.manifest,
-  );
+  const findings = analyzeSlotConsistency(roots, (id, root) => slotCopy(id, root.target, copiesById)?.manifest);
   for (const finding of findings) {
     const roots = new Set(finding.left.roots);
     for (const name of finding.right.roots) roots.add(name);
     for (const name of roots) projectedByName.get(name)?.consistencyIssues.push(finding);
+  }
+  return projectedByName;
+}
+
+export function readProjectTimeline(projectDir: string): ViewerTimeline {
+  const { deliveries } = readDeliveries(projectDir);
+  const chapters = readTimelineChapters(projectDir, deliveries);
+  const timeline: ViewerTimeline = {
+    project: path.basename(projectDir), focus: deliveries[0]?.folder ?? null, deliveries, chapters, slots: [],
+  };
+  const slots = readSlots(projectDir);
+  if (slots.length > 0) {
+    const copiesById = packageCopies(projectDir);
+    timeline.slots = [...projectSlots(slots, deliveries, copiesById, bindSlots(slots, copiesById)).values()];
   }
   return timeline;
 }
@@ -308,13 +328,31 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
   const delivery = slot === undefined ? deliveries.find((item) => item.folder === graphFocus) : undefined;
   if (graphFocus !== "" && delivery === undefined && slot === undefined) return undefined;
   const copiesById = packageCopies(projectDir);
-  const target = slot === undefined ? undefined : selectSlotTarget(slot, copiesById.get(slot.pkg_id));
+  const targets = bindSlots(slots, copiesById);
+  const target = slot === undefined ? undefined : targets.get(slot);
   if (slot !== undefined && target === undefined) return undefined;
   const focusedCase = target?.caseName ?? delivery?.caseName ?? null;
+  // Keep active inputs from folding as trials and pin the focused closure's physical copies.
+  const current = new Set<Sha256Prefixed>();
+  const focusedCopies = new Map<Sha256Prefixed, PackageCopy>();
+  for (const root of targets.values()) {
+    const pending = [root.manifest.pkg_id];
+    const seen = new Set<Sha256Prefixed>();
+    for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const copy = slotCopy(id, root, copiesById);
+      if (copy === undefined) continue;
+      current.add(id);
+      if (root === target) focusedCopies.set(id, copy);
+      for (const input of Object.values(copy.manifest.identity.inputs)) pending.push(input.pkg);
+    }
+  }
   const nodes = new Map<Sha256Prefixed, ViewerNode>();
   const preferred = new Map<Sha256Prefixed, PackageCopy>();
   for (const [pkgId, copies] of copiesById) {
-    const copy = preferredCopy(copies, focusedCase);
+    const displayCopy = preferredCopy(copies, focusedCase);
+    const copy = focusedCopies.get(pkgId) ?? displayCopy;
     const { manifest, packagePath } = copy;
     const outputs = manifest.outputs.flatMap((output) => {
       const projectPath = `${packagePath}/out/${output.path}`;
@@ -324,7 +362,7 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
       pkgId, packagePath,
       caseName: copy.caseName,
       cases: [...new Set(copies.map((item) => item.caseName))],
-      title: copy.title ?? manifest.meta.slug,
+      title: displayCopy.title ?? displayCopy.manifest.meta.slug,
       slug: manifest.meta.slug,
       role: manifest.identity.role,
       specPath: file(projectDir, `${packagePath}/spec.yaml`) === undefined ? null : `${packagePath}/spec.yaml`,
@@ -397,16 +435,6 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
     }
   }
 
-  // A Current Slot also references the inputs of its authoritative Package.
-  const current = new Set<Sha256Prefixed>();
-  const pending = slots.map(({ pkg_id }) => pkg_id);
-  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
-    if (current.has(id)) continue;
-    current.add(id);
-    const node = nodes.get(id);
-    if (node !== undefined) for (const input of Object.values(node.inputs)) pending.push(input.pkg);
-  }
-
   for (const node of nodes.values()) {
     measure(node);
     const previous = preferred.get(node.pkgId)?.manifest.meta.revised_from;
@@ -423,5 +451,7 @@ export function readStarMap(projectDir: string, focus?: string): ViewerStarMap |
     }
     node.foldedTrialCount = node.trialPkgIds.length;
   }
-  return { focus: graphFocus || null, nodes: [...nodes.values()], edges };
+  const graph: ViewerStarMap = { focus: graphFocus || null, nodes: [...nodes.values()], edges };
+  if (slot !== undefined) graph.focusedSlot = projectSlots(slots, deliveries, copiesById, targets).get(slot.slot);
+  return graph;
 }

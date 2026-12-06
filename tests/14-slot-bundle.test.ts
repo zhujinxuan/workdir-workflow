@@ -8,7 +8,7 @@ import type { z } from "zod";
 import { BundleManifestSchema } from "../src/schemas/bundle.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema, type CliEnvelope } from "../src/schemas/cli.ts";
-import { SlotYamlSchema } from "../src/schemas/delivery.ts";
+import { SlotCheckResultSchema, SlotYamlSchema } from "../src/schemas/delivery.ts";
 import { DraftCreateResultSchema, SealResultSchema, type SealResult } from "../src/schemas/draft.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { PackageManifestSchema, SpecYamlSchema } from "../src/schemas/package.ts";
@@ -170,6 +170,101 @@ test("slot bundle blocks member and cross-Slot divergence before any Closure Cop
   const slotDir = path.join(f.projectDir, "registry", "current", "candidate");
   const slot = SlotYamlSchema.parse(YAML.parse(fs.readFileSync(path.join(slotDir, "slot.yaml"), "utf8")));
   expect(slot.divergence_override).toMatchObject({ finding_count: 1, reason: "Comparison is intentional" });
+}));
+
+test("slot bundle checks the prospective bundle against active Slots before sealing", () => fixture(f => {
+  const target = f.newCase("baseline");
+  const first = f.ingest(target, "initial", "first.txt", "initial approved data");
+  const second = f.ingest(target, "updated", "second.txt", "different approved data");
+  const args = ["project", "slot", "bundle", "--case", target, "--slug", "baseline"];
+  const active = f.call(...args, "--member", `data=${first.pkgId}`, "--slot", "official", "--note", "Approved baseline");
+  expect(active.ok).toBe(true);
+  const activeId = SealResultSchema.passthrough().parse(active.data).pkgId;
+  const store = path.join(target, "store");
+  const previousStore = fs.readdirSync(store).sort();
+  const promotion = [...args, "--member", `data=${second.pkgId}`, "--slot", "next", "--note", "Proposed baseline"];
+  const slotDir = path.join(f.projectDir, "registry", "current", "next");
+
+  const refused = f.call(...promotion);
+  expect(refused.exitCode).toBe(3);
+  expect(refused.error?.code).toBe("SLOT_DIVERGENCE");
+  const { findings } = SlotCheckResultSchema.parse(refused.error?.details);
+  const [conflict] = findings;
+  expect(findings).toHaveLength(1);
+  expect(conflict).toMatchObject({
+    signals: ["origin_case_slug"], outputsEqual: false,
+    diffSummary: { onlyInLeft: [], onlyInRight: [], modified: ["bundle.yaml"] },
+  });
+  expect([conflict?.left, conflict?.right]).toContainEqual({ pkgId: activeId, roots: ["official"] });
+  expect(fs.readdirSync(store).sort()).toEqual(previousStore);
+  expect(fs.readdirSync(path.join(target, "drafts"))).toEqual([]);
+  expect(fs.existsSync(path.join(slotDir, "slot.yaml"))).toBe(false);
+
+  const promoted = f.call(...promotion, "--allow-divergence", "--reason", "Review both baselines");
+  expect(promoted.ok).toBe(true);
+  const accepted = SealResultSchema.passthrough().parse(promoted.data);
+  expect(accepted.consistencyIssues).toEqual([{
+    ...conflict,
+    left: accepted.pkgId < activeId ? { pkgId: accepted.pkgId, roots: ["next"] } : { pkgId: activeId, roots: ["official"] },
+    right: accepted.pkgId < activeId ? { pkgId: activeId, roots: ["official"] } : { pkgId: accepted.pkgId, roots: ["next"] },
+  }]);
+  const slot = SlotYamlSchema.parse(YAML.parse(fs.readFileSync(path.join(slotDir, "slot.yaml"), "utf8")));
+  expect(slot.pkg_id).toBe(accepted.pkgId);
+  expect(slot.divergence_override).toMatchObject({ finding_count: 1, reason: "Review both baselines" });
+  const manifest = BundleManifestSchema.parse(YAML.parse(fs.readFileSync(path.join(slotDir, "out", "bundle.yaml"), "utf8")));
+  expect(manifest.members.map(member => member.pkg_id)).toEqual([second.pkgId]);
+}));
+
+test("a reseeded slot bundle replays its original output independently of mutable config", () => fixture(f => {
+  const target = f.newCase("baseline");
+  const raw = f.ingest(target, "data", "data.txt", "reviewed source");
+  const build = f.seal({ caseDir: target, role: "build", pkgId: raw.pkgId, output: "map.txt", content: "reviewed map" });
+  const started = Date.now();
+  const result = f.call("project", "slot", "bundle", "--case", target, "--slug", "baseline", "--member", `map=${build.pkgId}`, "--copy");
+  const sealed = SealResultSchema.passthrough().parse(result.data);
+  const original = fs.readFileSync(path.join(sealed.storeDir, "out", "bundle.yaml"), "utf8");
+  const recorded = BundleManifestSchema.parse(YAML.parse(original));
+  expect(new Date(recorded.created_at).getTime()).toBeGreaterThanOrEqual(started);
+  expect(new Date(recorded.created_at).getTime()).toBeLessThanOrEqual(Date.now());
+  expect(recorded.members[0]?.title).toBe("Mapped area");
+
+  const draft = DraftCreateResultSchema.parse(f.call("pkg", "draft", "new", "baseline", "--case", target, "--from", sealed.pkgId).data);
+  const config = path.join(draft.draftDir, "config", "bundle.yaml");
+  fs.writeFileSync(config, YAML.stringify({
+    ...recorded,
+    created_at: "2000-01-01T00:00:00.000Z",
+    members: recorded.members.map(member => ({ ...member, title: "unreviewed replacement" })),
+  }));
+  expect(f.call("pkg", "draft", "run", draft.draftId, "--case", target).ok).toBe(true);
+  expect(fs.readFileSync(path.join(draft.draftDir, "out", "bundle.yaml"), "utf8")).toBe(original);
+  expect(fs.readFileSync(path.join(draft.draftDir, "out", "map", "map.txt"), "utf8")).toBe("reviewed map");
+
+  fs.unlinkSync(config);
+  const replay = SealResultSchema.parse(f.call("pkg", "seal", draft.draftId, "--case", target).data);
+  expect(replay.pkgId).toBe(sealed.pkgId);
+  expect(replay.status).toBe("reused");
+}));
+
+test("a reseeded slot bundle refuses narrowed Input Slots in both modes", () => fixture(f => {
+  const target = f.newCase("baseline");
+  const files = path.resolve(f.projectDir, "../..", "source-files");
+  fs.mkdirSync(files);
+  fs.writeFileSync(path.join(files, "allowed.txt"), "allowed");
+  fs.writeFileSync(path.join(files, "outside.txt"), "outside the Input Slot");
+  const raw = IngestResultSchema.parse(f.call("pkg", "ingest", "data", "--case", target, "--from", files).data);
+
+  for (const mode of [[], ["--copy"]]) {
+    const result = f.call("project", "slot", "bundle", "--case", target, "--slug", "baseline", "--member", `data=${raw.pkgId}`, ...mode);
+    const sealed = SealResultSchema.passthrough().parse(result.data);
+    const draft = DraftCreateResultSchema.parse(f.call("pkg", "draft", "new", "baseline", "--case", target, "--from", sealed.pkgId).data);
+    const specPath = path.join(draft.draftDir, "spec.yaml");
+    const spec = SpecYamlSchema.parse(YAML.parse(fs.readFileSync(specPath, "utf8")));
+    fs.writeFileSync(specPath, YAML.stringify({ ...spec, inputs: { data: { pkg: raw.pkgId, path: "allowed.txt" } } }));
+
+    const refused = f.call("pkg", "draft", "run", draft.draftId, "--case", target);
+    expect(refused.error?.code).toBe("RECIPE_EXECUTION_FAILED");
+    expect(fs.readdirSync(path.join(draft.draftDir, "out"))).toEqual([]);
+  }
 }));
 
 test("slot bundle refuses Verify, missing Case, and invalid promotion arguments without writing", () => fixture(f => {

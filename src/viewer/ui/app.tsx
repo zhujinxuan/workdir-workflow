@@ -4,7 +4,7 @@ import { StarMapSchema, TimelineSchema, type ViewerStarMap, type ViewerTimeline 
 import { getJson } from "./api.ts";
 import { Inspector } from "./inspector.tsx";
 import { StarMap } from "./star-map.tsx";
-import { createTaskScope, initialTimelineTab, projectGraph, selectDeliveries, type TimelineTab } from "./state.ts";
+import { createTaskScope, initialTimelineTab, projectGraph, resolveSlotMember, selectDeliveries, type TimelineTab } from "./state.ts";
 import { Timeline } from "./timeline.tsx";
 import "./app.css";
 
@@ -27,11 +27,21 @@ function Viewer() {
   const [timelineTasks] = useState(createTaskScope);
   const [graphTasks] = useState(createTaskScope);
 
-  function loadGraph(focus: string | null) {
+  function loadGraph(focus: string | null, memberPkgId?: string) {
     setGraphLoad({ status: "loading" });
     const url = `/api/star-map?${new URLSearchParams({ focus: focus ?? "" })}`;
     void graphTasks.run((signal) => getJson(url, StarMapSchema, signal)).then((graph) => {
-      if (graph !== undefined) setGraphLoad({ status: "ready", data: graph });
+      if (graph === undefined) return;
+      const { focusedSlot } = graph;
+      if (focusedSlot !== undefined) {
+        setTimelineLoad((load) => load.status === "ready" ? {
+          status: "ready", data: {
+            ...load.data, slots: load.data.slots.map((slot) => slot.slot === focusedSlot.slot ? focusedSlot : slot),
+          },
+        } : load);
+        setActiveNode(resolveSlotMember(graph, memberPkgId));
+      }
+      setGraphLoad({ status: "ready", data: graph });
     }, (error: unknown) => setGraphLoad({
       status: "error", message: error instanceof Error ? error.message : "Unable to read the Star-Map",
     }));
@@ -87,13 +97,18 @@ function Viewer() {
 
   function chooseSlot(slot: ViewerTimeline["slots"][number], memberPkgId?: string) {
     if (slot.targetTitle === null) return;
-    if (memberPkgId !== undefined) setActiveNode(memberPkgId);
-    if (slotFocus === slot.slot) return;
+    if (slotFocus === slot.slot) {
+      if (memberPkgId === undefined) return;
+      if (graph !== null) {
+        setActiveNode(resolveSlotMember(graph, memberPkgId));
+        return;
+      }
+    }
     setSlotFocus(slot.slot);
-    if (memberPkgId === undefined) setActiveNode(null);
+    setActiveNode(null);
     setDeliveryJump(null);
     setHoverDelivery(null);
-    loadGraph(`slot:${slot.slot}`);
+    loadGraph(`slot:${slot.slot}`, memberPkgId);
   }
 
   function openDispatchedDelivery(folder: string) {
@@ -120,13 +135,13 @@ function Viewer() {
 
   const timeline = timelineLoad.status === "ready" ? timelineLoad.data : null;
   const focusedDelivery = selection[0] ?? null;
-  const focusedSlot = slotFocus === null ? undefined : timeline?.slots.find(({ slot }) => slot === slotFocus);
   const graphFocus = slotFocus === null ? focusedDelivery : `slot:${slotFocus}`;
   const graph = graphLoad.status === "ready" && graphLoad.data.focus === graphFocus ? graphLoad.data : null;
+  const focusedSlot = graph?.focusedSlot;
   const activeDeliveries = slotFocus === null ? selection : NO_DELIVERY_SELECTION;
   const projection = useMemo(() => {
     if (graph === null || timeline === null) return null;
-    return projectGraph(graph, selection, expanded, showTrials, timeline.slots);
+    return projectGraph(graph, selection, expanded, showTrials, timeline.slots.filter(({ targetTitle }) => targetTitle !== null));
   }, [graph, selection, expanded, showTrials, timeline]);
   const node = activeNode === null ? undefined : graph?.nodes.find((item) => item.pkgId === activeNode);
   const deliveryTitles = useMemo(() => {
@@ -170,7 +185,7 @@ function Viewer() {
             <div class="viewer-graph-toolbar">
               <div>
                 <h1 id="viewer-graph-title">Star-Map</h1>
-                <p>{focusedSlot !== undefined ? `Current Slot · ${focusedSlot.slot} · ${focusedSlot.targetTitle}`
+                <p>{slotFocus !== null ? `Current Slot · ${slotFocus}${focusedSlot === undefined ? "" : ` · ${focusedSlot.targetTitle}`}`
                   : focusedDelivery === null ? "Project lineage" : selection.length === 1
                     ? deliveryTitles.get(focusedDelivery) : `${selection.length} Deliveries overlaid`}</p>
               </div>

@@ -180,6 +180,7 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       ]);
       expect(timeline.slots).toMatchObject([{ slot: "official", pkg_id: id("e"), linkHealthy: true }]);
       const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map"));
+      expect(graph).not.toHaveProperty("focusedSlot");
       const find = (hex: string) => graph.nodes.find(({ pkgId }) => pkgId === id(hex));
       expect(graph.nodes.filter(({ pkgId }) => pkgId === id("a"))).toHaveLength(1);
       expect(find("a")).toMatchObject({ title: "From the origin", cases: [one, two], dehydrated: true, depth: 0, deliveryFolders: [delivered, earlier, archiveFolder] });
@@ -220,11 +221,15 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
   }
 });
 
-test("focuses a Current Slot without a Delivery", async () => {
+test("focused Star-Map returns the repointed Slot target and members rather than the earlier Timeline card", async () => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-slot-"));
   try {
     addPackage(project, { caseName: one, hex: "a", role: "source", slug: "survey" });
     const baseline = addPackage(project, { caseName: one, hex: "b", role: "build", slug: "baseline", input: "a" });
+    addPackage(project, { caseName: two, hex: "c", role: "source", slug: "final-survey", title: "# Final survey" });
+    const replacement = addPackage(project, {
+      caseName: two, hex: "d", role: "build", slug: "new-baseline", title: "# New baseline", inputs: { final: "c" },
+    });
     const slot = "registry/current/official";
     write(project, `${slot}/slot.yaml`, YAML.stringify({
       schema: "workdir-current-slot/v5", slot: "official", pkg_id: id("b"),
@@ -234,15 +239,35 @@ test("focuses a Current Slot without a Delivery", async () => {
 
     const server = startViewer({ projectDir: project, port: 0 });
     try {
-      expect(TimelineSchema.parse(await getJson(server.url, "/api/timeline")).focus).toBeNull();
+      const earlier = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
+      expect(earlier.focus).toBeNull();
+      expect(earlier.slots[0]).toMatchObject({ pkg_id: id("b"), members: [{ pkgId: id("a") }] });
+
+      write(project, `${slot}/slot.yaml`, YAML.stringify({
+        schema: "workdir-current-slot/v5", slot: "official", pkg_id: id("d"),
+        pkg_relpath: `../../../${replacement}/out`, note: "New baseline accepted", updated_at: stamp,
+      }));
+      fs.unlinkSync(path.join(project, slot, "out"));
+      linkDirectory(project, `${slot}/out`, path.join(project, replacement, "out"));
+      const before = treeSnapshot(project);
       const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:official"));
       expect(graph.focus).toBe("slot:official");
+      expect(graph).toMatchObject({
+        focusedSlot: {
+          slot: "official", pkg_id: id("d"), note: "New baseline accepted", updated_at: stamp,
+          outPath: `${slot}/out`, linkHealthy: true, targetCase: two, targetTitle: "New baseline",
+          targetRole: "build", divergenceOverride: null, consistencyIssues: [],
+          members: [{ name: "final", pkgId: id("c"), title: "Final survey", role: "source", dispatchedDeliveries: [] }],
+        },
+      });
+      expect(graph.edges).toContainEqual({ from: id("c"), to: id("d"), kind: "input", slot: "final" });
       expect(graph.nodes.find(({ pkgId }) => pkgId === id("b"))?.deliveryFolders).toEqual([]);
       expect(graph.edges).toContainEqual({ from: id("a"), to: id("b"), kind: "input", slot: "upstream" });
       expect((await fetch(new URL("/api/star-map?focus=slot:unknown", server.url))).status).toBe(404);
       for (const query of ["focus=slot:", "focus=slot:Official", "focus=slot:..%2Fofficial", "focus=delivery:", "focus=slot:official&focus=other"]) {
         expect((await fetch(new URL(`/api/star-map?${query}`, server.url))).status).toBe(400);
       }
+      expect(treeSnapshot(project)).toEqual(before);
     } finally {
       await server.stop(true);
     }
@@ -251,12 +276,20 @@ test("focuses a Current Slot without a Delivery", async () => {
   }
 });
 
-test("describes Current Slot members, dispatches and divergence using only eligible Packages", async () => {
+test("Current Slot members and dispatches retain divergence when a same-ID copy lacks provenance", async () => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-members-"));
   try {
     addPackage(project, { caseName: one, hex: "a", role: "source", slug: "survey", title: "# Internal survey", files: { "survey.gpkg": "old" } });
+    const localSurvey = addPackage(project, {
+      caseName: two, hex: "a", role: "source", slug: "survey", origin: one,
+      title: "# Local survey", files: { "survey.gpkg": "old" },
+    });
     const revision = addPackage(project, {
       caseName: one, hex: "b", role: "source", slug: "survey", title: "# Revised survey", previous: "a", files: { "survey.gpkg": "new" },
+    });
+    addPackage(project, {
+      caseName: one, hex: "b", role: "source", slug: "alias", origin: "external-origin",
+      files: { "survey.gpkg": "new" },
     });
     const product = { hex: "c", role: "build", slug: "result", origin: "external-origin", input: "a" } as const;
     const delivered = addPackage(project, { ...product, caseName: one, title: "# Title in Delivery Case" });
@@ -330,8 +363,15 @@ test("describes Current Slot members, dispatches and divergence using only eligi
       });
 
       const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:official"));
+      expect(graph).toMatchObject({ focusedSlot: slots.get("official") });
+      expect(graph.nodes.find(({ pkgId }) => pkgId === id("a"))).toMatchObject({
+        title: "Internal survey", packagePath: localSurvey,
+      });
+      expect(graph.nodes.find(({ pkgId }) => pkgId === id("b"))?.packagePath).toBe(revision);
       expect(graph.nodes.find(({ pkgId }) => pkgId === id("c"))?.title).toBe("Title in Slot Case");
       expect(graph.nodes.some(({ pkgId }) => pkgId === id("f"))).toBe(false);
+      const plansGraph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:plans"));
+      expect(plansGraph.nodes.find(({ pkgId }) => pkgId === id("b"))?.packagePath).toBe(revision);
       expect((await fetch(new URL("/api/star-map?focus=slot:missing", server.url))).status).toBe(404);
     } finally {
       await server.stop(true);

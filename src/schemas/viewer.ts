@@ -126,6 +126,7 @@ export const StarMapQuerySchema = z.object({
 }).strict();
 export const StarMapSchema = z.object({
   focus: z.union([FolderSchema, SlotFocusSchema]).nullable(),
+  focusedSlot: ViewerSlotSchema.optional(),
   nodes: z.array(ViewerNodeSchema),
   edges: z.array(ViewerEdgeSchema),
 }).strict();

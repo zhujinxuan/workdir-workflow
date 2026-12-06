@@ -69,7 +69,11 @@ export const DeliveryYamlSchema = z
     dispatches: z.array(DeliveryDispatchSchema),
     do_not_send: DeliveryDoNotSendSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(({ dispatches, do_not_send }) => dispatches.length === 0 || do_not_send === undefined, {
+    path: ["do_not_send"],
+    message: "A Delivery with Dispatch Records cannot be marked do-not-send.",
+  });
 export type DeliveryYaml = z.infer<typeof DeliveryYamlSchema>;
 
 export const SlotDivergenceOverrideSchema = z.object({
@@ -147,7 +151,11 @@ export const CancelDeliveryResultSchema = z
     projectDir: z.string().min(1),
     folderName: z.string().min(1),
     deliveryDir: z.string().min(1),
-    delivery: DeliveryYamlSchema.extend({ do_not_send: DeliveryDoNotSendSchema }),
+    delivery: DeliveryYamlSchema.refine(
+      (delivery): delivery is DeliveryYaml & { do_not_send: z.infer<typeof DeliveryDoNotSendSchema> } =>
+        delivery.do_not_send !== undefined,
+      { path: ["do_not_send"], message: "Expected a do-not-send record." },
+    ),
   })
   .strict();
 export type CancelDeliveryResult = z.infer<typeof CancelDeliveryResultSchema>;

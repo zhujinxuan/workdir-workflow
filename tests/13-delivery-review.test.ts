@@ -193,6 +193,21 @@ test("Delivery cancel refuses a blank reason or a malformed cancellation record"
   });
 });
 
+test("Delivery rejects a ledger that records both do-not-send and an actual Dispatch", async () => {
+  await withFixture(({ delivery, dispatch, project, ledger }) => {
+    project(dispatch("Review"));
+    const contradictory = YAML.stringify({
+      ...DeliveryYamlSchema.parse(YAML.parse(ledger())),
+      do_not_send: { marked_at: "2026-12-06T14:00:00Z", reason: "Abandoned review" },
+    });
+    fs.writeFileSync(delivery.deliveryYamlPath, contradictory);
+
+    const result = project(["deliver", "cancel", delivery.folderName, "--reason", "Second review"], 4);
+    expect(result.error?.code).toBe("INVALID_DELIVERY_YAML");
+    expect(ledger()).toBe(contradictory);
+  });
+});
+
 test("Failed Verify ledger publication rolls back only the new Link and permits a retry", async () => {
   await withFixture(({ delivery, sealVerify, project, ledger }, root) => {
     const verify = sealVerify();
@@ -320,6 +335,29 @@ test("Pack publishes complete archives without hardlinks and refuses a destinati
     expect(ledger()).toBe(originalLedger);
   });
 });
+
+for (const role of ["Build", "Verify"] as const) {
+  test(`Pack refuses a frozen ${role} source before creating the Delivery lock`, async () => {
+    await withFixture(({ build, delivery, sealVerify, pack, project, ledger }) => {
+      let source = build;
+      if (role === "Verify") {
+        source = sealVerify();
+        project(["deliver", "attach-verify", delivery.folderName, source.pkgId, "--name", "qa"]);
+      }
+      const lock = path.join(delivery.deliveryDir, ".delivery.lock");
+      fs.rmSync(lock, { force: true });
+      const originalLedger = ledger();
+      const marker = path.join(source.storeDir, "workdir-dag.yaml");
+      fs.writeFileSync(marker, "schema: v4\n");
+
+      expect(project(pack(...(role === "Verify" ? ["--include-verify"] : [])), 2).error?.code)
+        .toBe("FROZEN_V1_V4_WORKTREE");
+      expect(fs.existsSync(lock)).toBe(false);
+      expect(fs.existsSync(path.join(delivery.deliveryDir, "outbound"))).toBe(false);
+      expect(ledger()).toBe(originalLedger);
+    });
+  });
+}
 
 test("Pack refuses destinations that could write Store or Project evidence, including linked ancestors", async () => {
   await withFixture(({ build, delivery, pack, project, ledger }, root) => {

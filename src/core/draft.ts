@@ -113,6 +113,7 @@ export interface SealDraftInput {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly configPath?: string;
+  readonly beforePublish?: (candidate: PackageManifest, finalStoreDir: string) => void;
 }
 
 export interface ResolvedDraft {
@@ -1544,6 +1545,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
       }
 
       if (manifest === undefined) {
+        input.beforePublish?.(candidate, finalStoreDir);
         fs.writeFileSync(path.join(stagingDir, "manifest.json"), `${JSON.stringify(candidate, null, 2)}\n`, { flag: "wx" });
         fs.renameSync(stagingDir, finalStoreDir);
         manifest = candidate;
@@ -1562,6 +1564,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
       removeTreeForce(stagingDir);
     }
   }
+  if (existing !== undefined && manifest !== undefined) input.beforePublish?.(manifest, finalStoreDir);
 
   removeTreeForce(draftDir);
   return SealResultSchema.parse({

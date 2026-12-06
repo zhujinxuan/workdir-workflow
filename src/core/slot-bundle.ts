@@ -1,58 +1,66 @@
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
+import type { z } from "zod";
 import { BundleManifestSchema, BundleMemberNameSchema } from "../schemas/bundle.ts";
 import { EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
+import type { SlotSetResult } from "../schemas/delivery.ts";
+import type { SealResult } from "../schemas/draft.ts";
 import { SpecYamlSchema } from "../schemas/package.ts";
 import { assertReplaceableSlot, resolveSlotStorage } from "./current-slot.ts";
 import { preflightSlotConsistency, resolveProjectDir, setCurrentSlot, validateCurrentSlotSelection } from "./delivery.ts";
-import { createDraft, discardDraft, sealDraft } from "./draft.ts";
+import { createDraft, discardDraft, sealDraft, type SealDraftInput } from "./draft.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 import { findMarkdownH1 } from "./markdown-heading.ts";
 import { copyPackageClosure } from "./store.ts";
 import { assertValidSlug, locatePackageCase, resolveCaseDir, resolveProjectPkgRef } from "./store-ref.ts";
 
-// Stored in scripts/ so this is a runnable standard Recipe, independent of the wpkg checkout.
-const BUNDLE_RECIPE = `import { createHash } from "node:crypto";
+// Store the validated output data in the Recipe so a seeded Draft can replay it verbatim.
+function bundleRecipe(bundle: z.infer<typeof BundleManifestSchema>): string {
+  return `import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 
-const { config_dir, out_dir, inputs } = JSON.parse(readFileSync(process.env.V5_CONTEXT, "utf8"));
-const metadata = readFileSync(path.join(config_dir, "bundle.yaml"), "utf8");
-const bundle = Bun.YAML.parse(metadata);
+const { out_dir, inputs } = JSON.parse(readFileSync(process.env.V5_CONTEXT, "utf8"));
+const bundle = ${JSON.stringify(bundle, null, 2)};
 if (Object.keys(inputs).length !== bundle.members.length) throw new Error("Bundle member count does not match Recipe inputs.");
 for (const member of bundle.members) {
   const input = inputs[member.name];
   if (input?.pkg_id !== member.pkg_id) throw new Error("Bundle member binding does not match: " + member.name);
-  if (bundle.mode !== "copy") continue;
-  const sourceRoot = realpathSync(input.out_dir);
-  const destinationRoot = path.join(out_dir, member.name);
-  for (const entry of member.outputs) {
-    const source = path.join(sourceRoot, entry.path);
-    const dest = path.join(destinationRoot, entry.path);
-    if (path.relative(sourceRoot, realpathSync(source)) !== entry.path.split("/").join(path.sep)) {
-      throw new Error("Bundle member output is not a canonical file: " + source);
-    }
-    const hash = createHash("sha256");
-    let size = 0;
-    mkdirSync(path.dirname(dest), { recursive: true });
-    await pipeline(createReadStream(source), async function* (chunks) {
-      for await (const chunk of chunks) {
-        size += chunk.length;
-        hash.update(chunk);
-        yield chunk;
+  if (input.resolved_path !== input.out_dir) throw new Error("Bundle member requires a whole Input Slot: " + member.name);
+}
+if (bundle.mode === "copy") {
+  for (const member of bundle.members) {
+    const sourceRoot = realpathSync(inputs[member.name].out_dir);
+    const destinationRoot = path.join(out_dir, member.name);
+    for (const entry of member.outputs) {
+      const source = path.join(sourceRoot, entry.path);
+      const dest = path.join(destinationRoot, entry.path);
+      if (path.relative(sourceRoot, realpathSync(source)) !== entry.path.split("/").join(path.sep)) {
+        throw new Error("Bundle member output is not a canonical file: " + source);
       }
-    }, createWriteStream(dest, { flags: "wx" }));
-    if (size !== entry.size || "sha256:" + hash.digest("hex") !== entry.sha256) {
-      throw new Error("Bundle member output differs from its Manifest: " + source);
+      const hash = createHash("sha256");
+      let size = 0;
+      mkdirSync(path.dirname(dest), { recursive: true });
+      await pipeline(createReadStream(source), async function* (chunks) {
+        for await (const chunk of chunks) {
+          size += chunk.length;
+          hash.update(chunk);
+          yield chunk;
+        }
+      }, createWriteStream(dest, { flags: "wx" }));
+      if (size !== entry.size || "sha256:" + hash.digest("hex") !== entry.sha256) {
+        throw new Error("Bundle member output differs from its Manifest: " + source);
+      }
     }
   }
 }
-writeFileSync(path.join(out_dir, "bundle.yaml"), metadata, { flag: "wx" });
+writeFileSync(path.join(out_dir, "bundle.yaml"), JSON.stringify(bundle, null, 2) + "\\n", { flag: "wx" });
 `;
+}
 
 const SPATIAL_OUTPUT = /\.(?:gpkg|geojson|shp|kml|kmz|fgb|gml|tiff?|geoparquet)$/i;
 
@@ -117,9 +125,9 @@ export function createSlotBundle(input: CreateSlotBundleInput) {
     }
     return { name: name.data, pkg, role };
   });
-  const consistencyIssues = preflightSlotConsistency({
+  let consistencyIssues = preflightSlotConsistency({
     projectRoot: projectDir,
-    roots: members.map(({ name, pkg }) => ({ name, pkgId: pkg.pkgId })),
+    roots: members.map(({ name, pkg }) => ({ name, pkgId: pkg.pkgId, caseDir: pkg.caseDir, manifest: pkg.manifest })),
     ...(selection !== undefined ? { replacingSlot: selection.slot } : {}),
     allowDivergence: input.allowDivergence,
     ...(input.reason !== undefined ? { reason: input.reason } : {}),
@@ -149,36 +157,52 @@ export function createSlotBundle(input: CreateSlotBundleInput) {
     impl: { mode: "scripted", runtime: { kind: "system", name: "bun", version: Bun.version }, entrypoint: "scripts/bundle.js" },
   });
 
-  const copied = new Set<string>();
-  for (const { pkg } of members) {
-    if (pkg.caseDir === caseDir || copied.has(pkg.pkgId)) continue;
-    const closure = copyPackageClosure({
-      pkgRef: pkg.pkgId, fromCaseOption: pkg.caseDir, caseOption: caseDir,
+  function sealBundle(beforePublish?: SealDraftInput["beforePublish"]): SealResult {
+    const copied = new Set<string>();
+    for (const { pkg } of members) {
+      if (pkg.caseDir === caseDir || copied.has(pkg.pkgId)) continue;
+      const closure = copyPackageClosure({
+        pkgRef: pkg.pkgId, fromCaseOption: pkg.caseDir, caseOption: caseDir,
+        cwd: input.cwd, config: input.config, env: input.env,
+      });
+      for (const { pkgId } of closure.packages) copied.add(pkgId);
+    }
+    const draft = createDraft({
+      slug, mode: "scripted", title: input.title ?? slug, caseOption: caseDir,
       cwd: input.cwd, config: input.config, env: input.env,
     });
-    for (const { pkgId } of closure.packages) copied.add(pkgId);
+    try {
+      fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify(spec));
+      fs.writeFileSync(path.join(draft.draftDir, "scripts", "bundle.js"), bundleRecipe(bundle));
+      return sealDraft({
+        draftRef: draft.draftId, caseOption: caseDir, cwd: input.cwd, configPath: input.configPath, env: input.env,
+        ...(beforePublish === undefined ? {} : { beforePublish }),
+      });
+    } catch (error) {
+      discardDraft({ draftRef: draft.draftId, caseOption: caseDir, cwd: input.cwd });
+      throw error;
+    }
   }
-  const draft = createDraft({
-    slug, mode: "scripted", title: input.title ?? slug, caseOption: caseDir,
-    cwd: input.cwd, config: input.config, env: input.env,
-  });
-  let sealed;
-  try {
-    fs.writeFileSync(path.join(draft.draftDir, "spec.yaml"), YAML.stringify(spec));
-    fs.writeFileSync(path.join(draft.draftDir, "config", "bundle.yaml"), YAML.stringify(bundle, { aliasDuplicateObjects: false }));
-    fs.writeFileSync(path.join(draft.draftDir, "scripts", "bundle.js"), BUNDLE_RECIPE);
-    sealed = sealDraft({
-      draftRef: draft.draftId, caseOption: caseDir, cwd: input.cwd, configPath: input.configPath, env: input.env,
+
+  let sealed: SealResult | undefined;
+  let slot: SlotSetResult | undefined;
+  if (selection === undefined) {
+    sealed = sealBundle();
+  } else {
+    slot = setCurrentSlot({
+      ...selection, projectOption: projectDir,
+      cwd: input.cwd, config: input.config, env: input.env, allowDivergence: input.allowDivergence,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      seal(checkCandidate) {
+        const result = sealBundle((manifest, pkgDir) => {
+          consistencyIssues = checkCandidate({ pkgId: manifest.pkg_id, pkgDir, dirName: path.basename(pkgDir), manifest });
+        });
+        sealed = result;
+        return { pkgId: result.pkgId, pkgDir: result.storeDir, dirName: result.dirName, manifest: result.manifest };
+      },
     });
-  } catch (error) {
-    discardDraft({ draftRef: draft.draftId, caseOption: caseDir, cwd: input.cwd });
-    throw error;
   }
-  const slot = selection === undefined ? undefined : setCurrentSlot({
-    ...selection, pkgRef: sealed.pkgId, projectOption: projectDir,
-    cwd: input.cwd, config: input.config, env: input.env, allowDivergence: input.allowDivergence,
-    ...(input.reason !== undefined ? { reason: input.reason } : {}),
-  });
+  if (sealed === undefined) throw new Error("Slot promotion returned without sealing the bundle.");
   return {
     ...sealed, mode: bundle.mode, bundlePath: path.join(sealed.storeDir, "out", "bundle.yaml"), consistencyIssues,
     ...(slot !== undefined ? { slot } : {}),

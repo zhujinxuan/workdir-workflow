@@ -4,7 +4,7 @@
 
 In the Draft's `spec.yaml`, use `schema: workdir-pkg-spec/v5`, `role: build` or `verify`, `inputs`, `params`, and `impl`. An Input Slot has `{pkg: "sha256:<64 hex digits>", path: "optional/file"}`; `path` is relative to the upstream `out/` and omitted to use that whole tree. Resolve Delivery and Current Slot selectors to full IDs before recording them. Copy missing cross-Case inputs with `wpkg case copy`. Build and Verify may consume Source or Build, never Verify.
 
-Put computation parameters in JSON-compatible `params` and extra config files in `config/`; keep prose and timestamps out of the Recipe. For a `repo` or `uv` runtime, add a `repos` entry in your [local wpkg config](../SKILL.md#run-wpkg): the key is the Recipe's logical `repo_id`, and the value is the absolute path to the local checkout. Keep checkout paths out of the Recipe's argv. Seal requires a clean checkout; when `commit` is declared, the checkout must match it. The `uv` runtime also binds `uv.lock`.
+Put computation parameters in JSON-compatible `params` and extra config files in `config/`. Keep incidental prose and timestamps out of the Recipe. A Baseline Bundle is a snapshot: the recorded member titles and creation time are output data, and the generated Recipe captures them so it can reproduce the same bytes. For a `repo` or `uv` runtime, add a `repos` entry in your [local wpkg config](../SKILL.md#run-wpkg): the key is the Recipe's logical `repo_id`, and the value is the absolute path to the local checkout. Keep checkout paths out of the Recipe's argv. Seal requires a clean checkout; when `commit` is declared, the checkout must match it. The `uv` runtime also binds `uv.lock`.
 
 ## Pick one execution mode
 

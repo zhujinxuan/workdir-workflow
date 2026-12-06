@@ -47,13 +47,14 @@ import { computePackageHashesAndId, hashFileBytes, stripSha256Prefix } from "./h
 import { assertNotRealPathConflict, createDirectoryLink, isDirectoryLink, readDirectoryLinkTarget, removeDirectoryLink, replaceDirectoryLink } from "./links.ts";
 import { findMarkdownH1 } from "./markdown-heading.ts";
 import { pathContains, relativeWithin } from "./path-containment.ts";
-import { analyzeSlotConsistency, type SlotConsistencyFinding, type SlotConsistencyRoot } from "./slot-consistency.ts";
+import { analyzeSlotConsistency, preferredConsistencyCopy, type SlotConsistencyFinding, type SlotConsistencyRoot } from "./slot-consistency.ts";
 import {
   findAllProjectPkgMatches,
   isCaseDirectory,
   listProjectCases,
   readStoreManifest,
   resolveProjectPkgRef,
+  type ResolvedPackageRef,
 } from "./store.ts";
 
 const WINDOWS_INVALID_FILENAME_CHARS = /[<>:"/\\|?*\x00-\x1f]/;
@@ -286,6 +287,7 @@ function withDeliveryLock<T>(
   deliveryYamlPath: string,
   cwd: string,
   run: (existing: DeliveryYaml) => T,
+  beforeLock?: (existing: DeliveryYaml) => void,
 ): T {
   const lockPath = path.join(path.dirname(deliveryYamlPath), ".delivery.lock");
   assertNotFrozenLegacy([deliveryYamlPath, lockPath], cwd);
@@ -295,6 +297,7 @@ function withDeliveryLock<T>(
       `Expected a regular delivery.yaml at "${deliveryYamlPath}".`, { deliveryYamlPath },
     );
   }
+  if (beforeLock !== undefined) beforeLock(readDeliveryYaml(deliveryYamlPath));
   return withFileLock(lockPath, () => run(readDeliveryYaml(deliveryYamlPath)));
 }
 
@@ -724,10 +727,13 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
     requestedDest = path.resolve(input.cwd, assertNonEmptyTrimmed(input.dest, "dest"));
   }
   assertNotFrozenLegacy([requestedDest ?? outbound], input.cwd);
+  const checkSources = (existing: DeliveryYaml) => checkedPackSources(deliveryDir, existing, includeVerify, input.cwd);
 
+  // Reject frozen sources before opening the lock, then recheck the locked ledger.
   // Keep cancellation and archive publication mutually exclusive.
   return withDeliveryLock(deliveryYamlPath, input.cwd, (existing) => {
     assertDeliverySendable(existing, folderName);
+    const sources = checkSources(existing);
 
     const pkg8 = stripSha256Prefix(existing.build.pkg_id).slice(0, 8);
     const verifySuffix = includeVerify ? "+verify" : "";
@@ -771,15 +777,9 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
         { dest: requested, dispatchId: prior.id },
       );
     }
-    const trees = [packSource(deliveryDir, deliveryYamlPath, "deliverable", existing.build, input.cwd)];
-    if (includeVerify) {
-      if (existing.verifications.length === 0) {
-        throw new WpkgError(EXIT_PRECONDITION, "PACK_VERIFICATION_MISSING", "No Verify evidence is attached to this Delivery.");
-      }
-      for (const verification of existing.verifications) {
-        const name = normalizeSingleFolderName(verification.name, "INVALID_VERIFICATION_NAME", "verification name");
-        trees.push(packSource(deliveryDir, deliveryYamlPath, `verification/${name}`, verification, input.cwd));
-      }
+    const trees = sources.map((source) => packSource(deliveryYamlPath, source));
+    if (includeVerify && trees.length === 1) {
+      throw new WpkgError(EXIT_PRECONDITION, "PACK_VERIFICATION_MISSING", "No Verify evidence is attached to this Delivery.");
     }
     const { fileCount, sha256: bundleSha256 } = publishOutboundArchive(destAbs, format, trees);
     const archiveMember = relativeWithin(path.dirname(realOutbound), destAbs);
@@ -796,7 +796,7 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
       includedVerify: includeVerify,
       fileCount,
     });
-  });
+  }, checkSources);
 }
 
 function hasManagedAncestor(dir: string): boolean {
@@ -809,17 +809,37 @@ function hasManagedAncestor(dir: string): boolean {
   }
 }
 
-function packSource(
+interface PackSource {
+  readonly archivePath: string;
+  readonly link: string;
+  readonly target: string;
+  readonly pkgId: Sha256Prefixed;
+}
+
+function checkedPackSources(
   deliveryDir: string,
-  deliveryYamlPath: string,
-  archivePath: string,
-  binding: DeliveryYaml["build"],
+  delivery: DeliveryYaml,
+  includeVerify: boolean,
   cwd: string,
-) {
-  const target = path.resolve(deliveryDir, binding.relpath);
-  const link = path.join(deliveryDir, archivePath);
-  assertNotFrozenLegacy([link, target, path.join(path.dirname(target), "manifest.json")], cwd);
-  verifyLinkTargetParity(target, binding.pkg_id, deliveryYamlPath);
+): PackSource[] {
+  const checked = (archivePath: string, binding: DeliveryYaml["build"]): PackSource => {
+    const target = path.resolve(deliveryDir, binding.relpath);
+    const link = path.join(deliveryDir, archivePath);
+    assertNotFrozenLegacy([link, target, path.join(path.dirname(target), "manifest.json")], cwd);
+    return { archivePath, link, target, pkgId: binding.pkg_id };
+  };
+  const sources = [checked("deliverable", delivery.build)];
+  if (includeVerify) {
+    for (const verification of delivery.verifications) {
+      const name = normalizeSingleFolderName(verification.name, "INVALID_VERIFICATION_NAME", "verification name");
+      sources.push(checked(`verification/${name}`, verification));
+    }
+  }
+  return sources;
+}
+
+function packSource(deliveryYamlPath: string, { archivePath, link, target, pkgId }: PackSource) {
+  verifyLinkTargetParity(target, pkgId, deliveryYamlPath);
   const sourceDir = fs.realpathSync.native(target);
   if (!isDirectoryLink(link) || !fs.existsSync(link) || path.relative(sourceDir, fs.realpathSync.native(link)) !== "") {
     throw new WpkgError(
@@ -835,7 +855,7 @@ function verifyLinkTargetParity(
   targetOutDir: string,
   expectedPkgId: Sha256Prefixed,
   sourceFile: string,
-): void {
+): PackageManifest {
   if (path.basename(targetOutDir) !== "out" || !fs.lstatSync(targetOutDir, { throwIfNoEntry: false })?.isDirectory()) {
     throw new WpkgError(
       EXIT_PRECONDITION,
@@ -866,6 +886,7 @@ function verifyLinkTargetParity(
       { pkgDir, sourceFile, expectedPkgId, actualPkgId: recomputed.pkg_id, claimedPkgId: manifest.pkg_id },
     );
   }
+  return manifest;
 }
 
 interface RepairLinkPlan {
@@ -1074,41 +1095,89 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
   });
 }
 
-function activeSlotRoots(projectDir: string, excluding?: string): SlotConsistencyRoot[] {
+interface ProjectSlotRoot extends SlotConsistencyRoot {
+  readonly caseDir: string;
+  readonly manifest: PackageManifest;
+}
+
+function slotRoot(name: string, pkg: ResolvedPackageRef): ProjectSlotRoot {
+  return { name, pkgId: pkg.pkgId, caseDir: path.resolve(pkg.pkgDir, "..", ".."), manifest: pkg.manifest };
+}
+
+function readBoundSlotPackage(projectDir: string, slot: string): ResolvedPackageRef | undefined {
+  const slotDir = path.join(projectDir, "registry", "current", slot);
+  const storage = resolveSlotStorage(slotDir);
+  const record = path.join(storage?.dir ?? slotDir, "slot.yaml");
+  assertNotFrozenLegacy([record], projectDir);
+  if (storage === undefined) return undefined;
+  const snapshot = readSlotSnapshot(slotDir, storage);
+  if (snapshot === undefined) return undefined;
+  const { pkg_id: pkgId, pkg_relpath: relpath } = snapshot.slotData;
+  const target = path.resolve(slotDir, relpath);
+  const pkgDir = path.dirname(target);
+  assertNotFrozenLegacy([target, path.join(pkgDir, "manifest.json")], projectDir);
+  const manifest = verifyLinkTargetParity(target, pkgId, record);
+  return { pkgId, pkgDir, dirName: path.basename(pkgDir), manifest };
+}
+
+function requireBoundSlotPackage(projectDir: string, slot: string): ResolvedPackageRef {
+  const pkg = readBoundSlotPackage(projectDir, slot);
+  if (pkg !== undefined) return pkg;
+  throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current Slot "${slot}" is not set.`, { slot, projectDir });
+}
+
+function resolveSlotPackageRef(projectDir: string, ref: string): ResolvedPackageRef {
+  if (ref.startsWith("current:")) {
+    return requireBoundSlotPackage(projectDir, parseSlotName(ref.slice("current:".length)));
+  }
+  return resolveProjectPkgRef(projectDir, ref);
+}
+
+function activeSlotRoots(projectDir: string, excluding?: string): ProjectSlotRoot[] {
   const currentDir = path.join(projectDir, "registry", "current");
   assertNotFrozenLegacy([currentDir], projectDir);
-  const roots: SlotConsistencyRoot[] = [];
+  const roots: ProjectSlotRoot[] = [];
   for (const name of listSlotNames(currentDir)) {
     if (name === excluding) continue;
-    const slotDir = path.join(currentDir, name);
-    const storage = resolveSlotStorage(slotDir);
-    if (storage === undefined) continue;
-    assertNotFrozenLegacy([storage.dir], projectDir);
-    const snapshot = readSlotSnapshot(slotDir, storage);
-    if (snapshot !== undefined) roots.push({ name, pkgId: snapshot.slotData.pkg_id });
+    const pkg = readBoundSlotPackage(projectDir, name);
+    if (pkg !== undefined) roots.push(slotRoot(name, pkg));
   }
   return roots;
 }
 
-function projectSlotFindings(projectDir: string, roots: readonly SlotConsistencyRoot[]): SlotConsistencyFinding[] {
-  if (roots.length === 0) return [];
-  const manifests = new Map<Sha256Prefixed, PackageManifest>();
+type ConsistencyCopy = { readonly caseName: string; readonly manifest: PackageManifest };
+
+function collectProjectConsistencyCopies(projectDir: string): Map<Sha256Prefixed, ConsistencyCopy[]> {
+  const copiesById = new Map<Sha256Prefixed, ConsistencyCopy[]>();
   for (const caseDir of listProjectCases(projectDir)) {
     const storeDir = path.join(caseDir, "store");
     if (!fs.lstatSync(storeDir, { throwIfNoEntry: false })?.isDirectory() || isFrozenLegacyDir(storeDir)) continue;
     const caseName = path.basename(caseDir);
-    for (const entry of fs.readdirSync(storeDir, { withFileTypes: true })) {
+    const entries = fs.readdirSync(storeDir, { withFileTypes: true })
+      .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".staging-")) continue;
       const pkgDir = path.join(storeDir, entry.name);
       const record = fs.lstatSync(path.join(pkgDir, "manifest.json"), { throwIfNoEntry: false });
       if (!record?.isFile() || isFrozenLegacyDir(pkgDir)) continue;
       const manifest = readStoreManifest(pkgDir);
-      if (!manifests.has(manifest.pkg_id) || manifest.meta.origin_case === caseName) {
-        manifests.set(manifest.pkg_id, manifest);
-      }
+      const copy = { caseName, manifest };
+      const copies = copiesById.get(manifest.pkg_id);
+      if (copies === undefined) copiesById.set(manifest.pkg_id, [copy]);
+      else copies.push(copy);
     }
   }
-  return analyzeSlotConsistency(roots, id => manifests.get(id));
+  return copiesById;
+}
+
+function projectSlotFindings(projectDir: string, roots: readonly ProjectSlotRoot[]): SlotConsistencyFinding[] {
+  let copiesById: Map<Sha256Prefixed, ConsistencyCopy[]> | undefined;
+  return analyzeSlotConsistency(roots, (id, root) => {
+    if (id === root.pkgId) return root.manifest;
+    copiesById ??= collectProjectConsistencyCopies(projectDir);
+    const copies = copiesById.get(id);
+    return copies === undefined ? undefined : preferredConsistencyCopy(copies, path.basename(root.caseDir))?.manifest;
+  });
 }
 
 function assertSlotConsistency(projectDir: string, findings: SlotConsistencyFinding[]): void {
@@ -1137,7 +1206,7 @@ function slotOverrideReason(input: SlotConsistencyOverride): string | undefined 
 
 interface SlotPreflightInput extends SlotConsistencyOverride {
   readonly projectRoot: string;
-  readonly roots: readonly SlotConsistencyRoot[];
+  readonly roots: readonly ProjectSlotRoot[];
   readonly replacingSlot?: string;
 }
 
@@ -1163,23 +1232,25 @@ interface CheckCurrentSlotsInput {
 export function checkCurrentSlots(input: CheckCurrentSlotsInput): SlotCheckResult {
   const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
   const slot = input.slot === undefined ? undefined : parseSlotName(input.slot);
-  const active = activeSlotRoots(projectDir);
-  let roots: SlotConsistencyRoot[];
-  if (input.refs.length === 0) {
-    if (slot !== undefined && !active.some(root => root.name === slot)) {
-      throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current Slot "${slot}" is not set.`, { slot, projectDir });
-    }
-    roots = active;
-  } else {
-    roots = input.refs.map(ref => ({
-      name: slot !== undefined && input.refs.length === 1 ? slot : ref,
-      pkgId: active.find(root => root.name === ref)?.pkgId ?? resolveProjectPkgRef(projectDir, ref).pkgId,
-    }));
-    if (slot !== undefined) {
-      for (const root of active) if (root.name !== slot) roots.push(root);
-    }
+  const selected = input.refs.map(ref => {
+    const namedSlot = SlotSlugSchema.safeParse(ref);
+    const pkg = (namedSlot.success ? readBoundSlotPackage(projectDir, namedSlot.data) : undefined)
+      ?? resolveSlotPackageRef(projectDir, ref);
+    return slotRoot(slot !== undefined && input.refs.length === 1 ? slot : ref, pkg);
+  });
+  if (slot !== undefined && selected.length === 0) selected.push(slotRoot(slot, requireBoundSlotPackage(projectDir, slot)));
+  const roots = slot !== undefined || selected.length === 0
+    ? [...selected, ...activeSlotRoots(projectDir, slot)]
+    : selected;
+  // A scoped check reports only pairs that are actually related to a requested
+  // root, including conflicts within a replacement's own input closure.
+  let findings = projectSlotFindings(projectDir, roots);
+  if (slot !== undefined) {
+    const focusedNames = new Set(selected.map(root => root.name));
+    findings = findings.filter(({ left, right }) =>
+      left.roots.some(name => focusedNames.has(name)) || right.roots.some(name => focusedNames.has(name)),
+    );
   }
-  const findings = projectSlotFindings(projectDir, roots);
   assertSlotConsistency(projectDir, findings);
   return SlotCheckResultSchema.parse({ projectDir, findings });
 }
@@ -1209,56 +1280,94 @@ export function validateCurrentSlotSelection(slot: string, note: string): { slot
   return { slot: parseSlotName(slot), note: assertNonEmptyTrimmed(note, "note") };
 }
 
-export interface SetCurrentSlotInput extends SlotConsistencyOverride {
+type CheckSlotCandidate = (resolved: ResolvedPackageRef) => SlotConsistencyFinding[];
+type SealSlotCandidate = (checkCandidate: CheckSlotCandidate) => ResolvedPackageRef;
+
+export type SetCurrentSlotInput = SlotConsistencyOverride & {
   readonly slot: string;
-  readonly pkgRef: string;
   readonly note: string;
   readonly projectOption?: string;
   readonly cwd: string;
   readonly config: WpkgConfig;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: Date;
+} & (
+  | { readonly pkgRef: string; readonly seal?: never }
+  // Seal must check the exact candidate before publication or successful reuse.
+  | { readonly pkgRef?: never; readonly seal: SealSlotCandidate }
+);
+
+function assertSlotCandidateWritable(slot: SlotSlug, resolved: ResolvedPackageRef, cwd: string, pkgRef?: string): void {
+  if (resolved.manifest.identity.role === "verify") {
+    throw new WpkgError(
+      EXIT_USAGE_OR_FREEZE,
+      "INVALID_PACKAGE_ROLE",
+      `Current Slot cannot point to a "verify" package ("${resolved.dirName}"); expected "build" or "source".`,
+      { slot, pkgRef, pkgId: resolved.pkgId, role: resolved.manifest.identity.role },
+    );
+  }
+  assertNotFrozenLegacy([path.join(resolved.pkgDir, "out"), path.join(resolved.pkgDir, "manifest.json")], cwd);
+}
+
+function assertActiveSlotGenerationsNotFrozen(currentDir: string, cwd: string): void {
+  for (const name of listSlotNames(currentDir)) {
+    const slotDir = path.join(currentDir, name);
+    const storage = resolveSlotStorage(slotDir);
+    if (storage === undefined) continue;
+    assertNotFrozenLegacy([path.join(storage.dir, "slot.yaml"), path.join(storage.dir, "out")], cwd);
+  }
 }
 
 export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
   const { slot, note } = validateCurrentSlotSelection(input.slot, input.note);
   const reason = slotOverrideReason(input);
   const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
-  const resolved = resolveProjectPkgRef(projectDir, input.pkgRef);
-
-  if (resolved.manifest.identity.role === "verify") {
-    throw new WpkgError(
-      EXIT_USAGE_OR_FREEZE,
-      "INVALID_PACKAGE_ROLE",
-      `Current Slot cannot point to a "verify" package ("${resolved.dirName}"); expected "build" or "source".`,
-      { slot, pkgRef: input.pkgRef, pkgId: resolved.pkgId, role: resolved.manifest.identity.role },
-    );
+  let selectCandidate: SealSlotCandidate;
+  if (input.seal === undefined) {
+    const resolved = resolveSlotPackageRef(projectDir, input.pkgRef);
+    assertSlotCandidateWritable(slot, resolved, input.cwd, input.pkgRef);
+    selectCandidate = () => resolved;
+  } else {
+    selectCandidate = input.seal;
   }
 
-  const slotDir = path.join(projectDir, "registry", "current", slot);
+  const currentDir = path.join(projectDir, "registry", "current");
+  const slotDir = path.join(currentDir, slot);
   const slotYamlPath = path.join(slotDir, "slot.yaml");
   const outLink = path.join(slotDir, "out");
-  const targetOutDir = path.join(resolved.pkgDir, "out");
 
   // Keep the decision and publication under the same Project lock, and retain
   // the per-Slot writer lock to exclude repair of this specific pointer.
   const projectLock = path.join(projectDir, ".wpkg-current-slots.lock");
-  assertNotFrozenLegacy([slotYamlPath, outLink, targetOutDir, projectLock], input.cwd);
+  assertNotFrozenLegacy([slotYamlPath, outLink, projectLock], input.cwd);
+  // The Project lock is a persistent filesystem entry. A frozen generation
+  // (even one with a missing public pointer) must refuse before creating it.
+  assertActiveSlotGenerationsNotFrozen(currentDir, input.cwd);
   return withFileLock(projectLock, () => withSlotWriter(slotDir, input.cwd, () => {
+    assertActiveSlotGenerationsNotFrozen(currentDir, input.cwd);
     const previous = resolveSlotStorage(slotDir);
     assertReplaceableSlot(slotDir, previous);
-    if (previous !== undefined) {
-      assertNotFrozenLegacy([path.join(previous.dir, "slot.yaml"), path.join(previous.dir, "out")], input.cwd);
-      assertNotRealPathConflict(path.join(previous.dir, "out"));
-    }
+    if (previous !== undefined) assertNotRealPathConflict(path.join(previous.dir, "out"));
     const previousPkgId = readSlotSnapshot(slotDir, previous)?.slotData.pkg_id;
+    let checked: { readonly candidate: ResolvedPackageRef; readonly findings: SlotConsistencyFinding[] } | undefined;
+    const checkCandidate: CheckSlotCandidate = candidate => {
+      assertSlotCandidateWritable(slot, candidate, input.cwd, input.pkgRef);
+      const findings = preflightSlotConsistency({
+        projectRoot: projectDir,
+        roots: [slotRoot(slot, candidate)],
+        replacingSlot: slot,
+        ...(reason === undefined ? {} : { allowDivergence: true, reason }),
+      });
+      checked = { candidate, findings };
+      return findings;
+    };
+    const resolved = selectCandidate(checkCandidate);
+    const targetOutDir = path.join(resolved.pkgDir, "out");
     verifyLinkTargetParity(targetOutDir, resolved.pkgId, slotYamlPath);
-    const findings = preflightSlotConsistency({
-      projectRoot: projectDir,
-      roots: [{ name: slot, pkgId: resolved.pkgId }],
-      replacingSlot: slot,
-      ...(reason === undefined ? {} : { allowDivergence: true, reason }),
-    });
+    if (input.seal !== undefined && (checked?.candidate.pkgId !== resolved.pkgId || checked.candidate.pkgDir !== resolved.pkgDir)) {
+      throw new Error("Seal must preflight the Package being installed in the Current Slot.");
+    }
+    const findings = checked?.findings ?? checkCandidate(resolved);
     const updatedAt = (input.now ?? new Date()).toISOString();
     const slotData = SlotYamlSchema.parse({
       schema: "workdir-current-slot/v5",
