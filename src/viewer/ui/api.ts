@@ -1,5 +1,16 @@
 import type { ZodType, ZodTypeDef } from "zod";
 import { ViewerErrorSchema, ViewerHandoffRequestSchema, ViewerHandoffSchema } from "../../schemas/viewer.ts";
+import { projectHref } from "../routes.ts";
+
+// The document route is fixed for this page; selecting another Project loads a new document.
+const projectSegment = /^\/p\/([^/]+)\/$/.exec(window.location.pathname)?.[1];
+export const documentProject = projectSegment === undefined ? null : decodeURIComponent(projectSegment);
+const projectApiPrefix = documentProject === null ? null : `/api${projectHref(documentProject)}`;
+
+export function projectApiUrl(route: string): string {
+  if (projectApiPrefix === null) throw new Error("A Project route is required");
+  return projectApiPrefix + route;
+}
 
 async function readJson<T>(response: Response, schema: ZodType<T, ZodTypeDef, unknown>): Promise<T> {
   if (!response.ok) {
@@ -18,11 +29,11 @@ export async function getJson<T>(url: string, schema: ZodType<T, ZodTypeDef, unk
 export function artifactUrl(route: "" | "raw" | "parquet" | "gpkg", path: string, layer?: string): string {
   const params = new URLSearchParams({ path });
   if (layer !== undefined) params.set("layer", layer);
-  return `/api/artifact${route === "" ? "" : `/${route}`}?${params}`;
+  return projectApiUrl(`artifact${route === "" ? "" : `/${route}`}?${params}`);
 }
 
 export async function handoff(kind: "open-explorer" | "open-file", path: string): Promise<void> {
-  const response = await fetch(`/api/${kind}`, {
+  const response = await fetch(projectApiUrl(kind), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(ViewerHandoffRequestSchema.parse({ path })),

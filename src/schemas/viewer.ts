@@ -13,6 +13,7 @@ export const ViewerPathSchema = z.string().max(32767).refine(
 );
 
 export const ViewerSessionSchema = z.object({ url: z.string().url() }).strict();
+export const ViewerProjectsSchema = z.object({ projects: z.array(z.string()) }).strict();
 export const ViewerHandoffRequestSchema = z.object({ path: ViewerPathSchema }).strict();
 export const ViewerHandoffSchema = z.object({ launched: z.literal(true) }).strict();
 export const ViewerErrorSchema = z.object({
@@ -139,6 +140,7 @@ export const ViewerGeoPackageQuerySchema = ViewerArtifactQuerySchema.extend({
 
 export const ViewerArtifactSchema = z.object({
   path: ViewerPathSchema,
+  rawUrl: z.string().regex(/^\/(?!\/)[^\\\x00-\x20]*$/).optional(),
   size: z.number().int().nonnegative().safe(),
   sha256: Sha256PrefixedSchema.optional(),
   tier: z.union([z.literal(1), z.literal(2), z.literal(3)]),

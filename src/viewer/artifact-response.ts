@@ -45,7 +45,7 @@ const SECURITY_HEADERS = {
 };
 
 const OFFLINE_CSP = "default-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; "
-  + "frame-ancestors 'self'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:";
+  + "frame-ancestors 'self'; style-src 'unsafe-inline'; font-src data:; media-src data: blob:; img-src data: blob:";
 
 export function describeArtifact(path: string, size: number, sha256?: string): ViewerArtifact {
   const file = sha256 === undefined ? { path, size } : {
@@ -88,7 +88,9 @@ function parseByteRange(value: string, size: number, maxLength: number): { start
   return { start, end: start + Math.min(lastByte - start + 1, size - start, maxLength) };
 }
 
-export async function serveArtifact(request: Request, absolute: string, artifact: ViewerArtifact): Promise<Response> {
+export async function serveArtifact(
+  request: Request, absolute: string, artifact: ViewerArtifact, packageImageSource?: string,
+): Promise<Response> {
   const head = request.method === "HEAD";
   if (artifact.refusal) {
     const status = artifact.refusal.code === "SIZE_LIMIT" ? 413 : 415;
@@ -101,9 +103,10 @@ export async function serveArtifact(request: Request, absolute: string, artifact
   headers.set("Accept-Ranges", "bytes");
   if (artifact.format === "html" || artifact.mimeType === SVG_MIME || artifact.format === "kml") {
     // Header sandbox also takes effect when a visitor opens the raw URL directly.
-    // HTML reports may run embedded scripts, but cannot load network subresources.
+    // HTML reports may run embedded scripts; only the sealed copy can supply network images.
     const sandbox = artifact.format === "html" ? "sandbox allow-scripts; script-src 'unsafe-inline'; " : "sandbox; ";
-    headers.set("Content-Security-Policy", sandbox + OFFLINE_CSP);
+    const imageSource = artifact.format === "html" && packageImageSource !== undefined ? ` ${packageImageSource}` : "";
+    headers.set("Content-Security-Policy", `${sandbox}${OFFLINE_CSP}${imageSource};`);
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-DNS-Prefetch-Control", "off");
   }

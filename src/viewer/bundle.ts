@@ -45,28 +45,32 @@ function browserAssets() {
   });
 }
 
-export async function serveViewerAsset(request: Request, pathname: string): Promise<Response | undefined> {
-  if (pathname !== "/" && !pathname.startsWith("/assets/")) return undefined;
-  const asset = pathname === "/" ? undefined : (await browserAssets()).get(pathname.slice("/assets/".length));
-  if (pathname !== "/" && asset === undefined) return undefined;
+export async function serveViewerPage(request: Request): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response(null, { status: 405, headers: { ...ASSET_HEADERS, Allow: "GET, HEAD" } });
   }
-  const head = request.method === "HEAD";
-  if (asset !== undefined) {
-    return new Response(head ? null : asset, {
-      headers: { ...ASSET_HEADERS, "Content-Type": asset.type, "Content-Length": String(asset.size) },
-    });
-  }
+
   // A successful entry page always has a complete build behind it.
   await browserAssets();
-  return new Response(head ? null : PAGE, {
+  return new Response(request.method === "HEAD" ? null : PAGE, {
     headers: {
       ...ASSET_HEADERS,
       "Content-Type": "text/html; charset=utf-8",
       "Content-Length": String(PAGE.length),
       "Content-Security-Policy": PAGE_POLICY,
     },
+  });
+}
+
+export async function serveViewerAsset(request: Request, pathname: string): Promise<Response | undefined> {
+  if (!pathname.startsWith("/assets/")) return undefined;
+  const asset = (await browserAssets()).get(pathname.slice("/assets/".length));
+  if (asset === undefined) return undefined;
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(null, { status: 405, headers: { ...ASSET_HEADERS, Allow: "GET, HEAD" } });
+  }
+  return new Response(request.method === "HEAD" ? null : asset, {
+    headers: { ...ASSET_HEADERS, "Content-Type": asset.type, "Content-Length": String(asset.size) },
   });
 }
 

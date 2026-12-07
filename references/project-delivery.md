@@ -1,12 +1,12 @@
 # Deliver from a Project
 
-Run these commands from the intended Project (or pass `--project "$project"`). Set variables to resolved references and actual values, not guessed selections.
+Run these commands from the intended Project (or pass `--project "$project"`). Set variables to resolved references and actual values, not guessed selections. If `bun-wpkg` is unavailable, see the [CLI fallback](../SKILL.md#run-wpkg).
 
 1. Create a Delivery bound to an exact `Build` Package; attach relevant `Verify` evidence when useful:
 
    ```bash
-   wpkg project deliver create "$build_ref" --slug "$delivery_slug" --title "$title"
-   wpkg project deliver attach-verify "$delivery_folder" "$verify_ref"
+   bun-wpkg project deliver create "$build_ref" --slug "$delivery_slug" --title "$title"
+   bun-wpkg project deliver attach-verify "$delivery_folder" "$verify_ref"
    ```
 
    Use the returned dated folder name for `$delivery_folder`. The full folder name is at most 40 characters. `deliverable/` points to the Build's `out/`; `verification/` holds separate Verify Links. A Delivery cannot be repointed to a different Build. Multiple sends of the same Delivery get separate ledger entries, not duplicated folders.
@@ -15,23 +15,23 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
 2. If sending an archive, pack real bytes (ZIP by default; use `--format 7z` for 7z). Use `--include-verify` only when the send should include the attached Verify evidence. Pack prints the absolute archive path and SHA-256 digest (JSON: `bundleAbsPath` and `bundleSha256`); it does not record or send anything.
 
    ```bash
-   wpkg project deliver pack "$delivery_folder"
+   bun-wpkg project deliver pack "$delivery_folder"
    # Actually send the resulting archive before recording the event.
-   wpkg project dispatch "$delivery_folder" --channel "$channel" --recipient "$recipient" --operator "$operator" --bundle "$bundle_path"
+   bun-wpkg project dispatch "$delivery_folder" --channel "$channel" --recipient "$recipient" --operator "$operator" --bundle "$bundle_path"
    ```
 
    Pass `--bundle` only if an archive was actually sent, using the exact file sent. Dispatch hashes that file rather than trusting a supplied digest. Add `--include-verify` to dispatch to attest that the archive included Verify evidence. A send without an archive omits both flags.
 
    Pack publishes only the completed archive and never replaces an existing file or reuses an archive path already recorded in the Project, even after pruning. On filesystems such as FAT and exFAT, an exclusive same-volume rename publishes the archive without a hardlink. If the destination supports neither exclusive rename nor hardlinks, pack fails without exposing a partial archive. To pack again, use `--dest` with a new path inside this Delivery's `outbound/` or outside the managed workdirs. Pruning `outbound/` does not remove canonical Package bytes or send records. Use a default app for recipient formats that the Viewer cannot preview.
 
-   If an unsent Delivery was abandoned, run `wpkg project deliver cancel "$delivery_folder" --reason "$reason"`. The Delivery stays in the timeline as explicitly do-not-send. It can no longer be packed or dispatched, and an already-dispatched Delivery cannot be cancelled. To send after cancellation, create a new Delivery.
+   If an unsent Delivery was abandoned, run `bun-wpkg project deliver cancel "$delivery_folder" --reason "$reason"`. The Delivery stays in the timeline as explicitly do-not-send. It can no longer be packed or dispatched, and an already-dispatched Delivery cannot be cancelled. To send after cancellation, create a new Delivery.
 
 3. On user direction, set or update a Current Slot for one authoritative `Build` or official `Source`.
 
    ```bash
-   wpkg project slot check --slot "$slot" "$pkg_ref"
-   wpkg project slot set "$slot" "$pkg_ref" --note "$one_line_rationale"
-   wpkg project slot list
+   bun-wpkg project slot check --slot "$slot" "$pkg_ref"
+   bun-wpkg project slot set "$slot" "$pkg_ref" --note "$one_line_rationale"
+   bun-wpkg project slot list
    ```
 
    `slot check` is read-only. With no arguments it checks all active Current Slots. With `--slot "$slot"` alone it checks that active Slot against the others. Positional Package references or Slot names inspect only those roots; adding `--slot` simulates replacing that Slot alongside the remaining active Slots.
@@ -46,7 +46,7 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
 4. When several Packages form one baseline, seal a **Baseline Bundle** in an existing Case:
 
    ```bash
-   wpkg project slot bundle --case "$case_dir" --slug "$bundle_slug" \
+   bun-wpkg project slot bundle --case "$case_dir" --slug "$bundle_slug" \
      --member "survey=$survey_ref" --member "report=$report_ref"
    ```
 
@@ -56,7 +56,11 @@ Run these commands from the intended Project (or pass `--project "$project"`). S
 
 ## Inspect, retitle, or repair
 
-- Start `wpkg project view [project]` to inspect the timeline, Star-Map, Package evidence, or dispatch history. The printed loopback URL is session-local; stop the foreground process with Ctrl+C. The Viewer has lightweight inline previews and bounded table/map previews; larger/unsupported artifacts go to an OS app. OS handoffs are confined to Project paths.
+- Run `bun-wpkg view` for an index of active Projects under the configured `defaultRoot`; refresh to rescan. Run `bun-wpkg project view [project]` to start at a Project by name or path, or omit the argument to infer the Project from cwd. Use **All Projects** or the Project selector to switch Projects. If the selected Project is not discoverable under `defaultRoot`, only that Project is available. The index excludes frozen trees, and a frozen selection is refused.
+
+  Both commands print the `127.0.0.1` URL (JSON: `data.url`) without opening it. Open it in a browser and stop the foreground Viewer with Ctrl+C. Use `--port <port>` (1–65535) for a fixed port; the Viewer fails if it cannot bind that port. Omit it to use an ephemeral port.
+
+  Inspect the timeline, Star-Map, Package evidence, or dispatch history. The Viewer has lightweight inline previews and bounded table/map previews; sealed HTML reports can load relative images from the same Package's outputs. Open larger or unsupported artifacts in an OS app. OS handoffs are confined to Project paths.
   The timeline opens **已发送** (Dispatched) when sends exist, then falls back to **当前基线** (Current Slots) or **全部** (All). Filter sends by recipient, channel, or text. All includes narrative chapters and shows pending and explicitly do-not-send Deliveries. Click a Current Slot to inspect its lineage and members, see which members have dispatched Deliveries, and compare current consistency findings with any recorded acknowledgement.
-- `wpkg project retitle "$pkg_ref" "$new_title"` updates README H1 across all Case copies of the same ID in this Project. If the target is `delivery:<folder>`, it changes Delivery display metadata only. IDs, paths, and Links stay fixed.
-- After a Project move or loss of a public Slot Link, run `wpkg project doctor` to inspect drift. Relative directory symlinks can survive moves; Windows falls back to absolute-target junctions if needed. `wpkg project repair-links` validates recorded Package identities and rebuilds a missing public Slot Link from its recorded active selection. If the selection itself is missing, repair refuses to guess from retained generations. It never replaces real files/directories. Doctor and the Viewer never repair Links.
+- `bun-wpkg project retitle "$pkg_ref" "$new_title"` updates README H1 across all Case copies of the same ID in this Project. If the target is `delivery:<folder>`, it changes Delivery display metadata only. IDs, paths, and Links stay fixed.
+- After a Project move or loss of a public Slot Link, run `bun-wpkg project doctor` to inspect drift. Relative directory symlinks can survive moves; Windows falls back to absolute-target junctions if needed. `bun-wpkg project repair-links` validates recorded Package identities and rebuilds a missing public Slot Link from its recorded active selection. If the selection itself is missing, repair refuses to guess from retained generations. It never replaces real files/directories. Doctor and the Viewer never repair Links.

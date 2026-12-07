@@ -11,7 +11,7 @@ Produce in a v5 Case under the central `workdirs/<project>/`, independent of the
 
 ## Preview or explicitly mount
 
-- **Preview:** Use the read-only `wpkg project view <project>` for bounded artifact previews, or `qgis-map-render` for offscreen rendering without adding layers. Producing, sealing, previewing, or delivering a Package is not permission to change the live QGIS layer tree.
+- **Preview:** Use the read-only `bun-wpkg project view <project>` for bounded artifact previews, or `qgis-map-render` for offscreen rendering without adding layers. Producing, sealing, previewing, or delivering a Package is not permission to change the live QGIS layer tree.
 - **Mount:** Use `workdir-map-to-qgis` only on explicit request. Resolve the Case and selector to the full Package ID and immutable `workdirs/<project>/<case>/store/<package>/out/<output>` paths; a `delivery:` or `current:` name selects a Package once, never a live layer source. Preview the placement with the exact open `.qgz` before applying. Mount only the selected sealed outputs, read-only, additively and hidden by default; leave the canvas and existing layers alone and do not save the project. Edit/export into a new Draft, not into the Store. After a Project move, validate QGIS external paths independently of `wpkg` Link repair.
 
 ## Label archived panoramas and build 2D layers

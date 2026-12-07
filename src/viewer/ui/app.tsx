@@ -1,7 +1,8 @@
 import { render } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { StarMapSchema, TimelineSchema, type ViewerStarMap, type ViewerTimeline } from "../../schemas/viewer.ts";
-import { getJson } from "./api.ts";
+import { StarMapSchema, TimelineSchema, ViewerProjectsSchema, type ViewerStarMap, type ViewerTimeline } from "../../schemas/viewer.ts";
+import { projectHref } from "../routes.ts";
+import { documentProject, getJson, projectApiUrl } from "./api.ts";
 import { Inspector } from "./inspector.tsx";
 import { StarMap } from "./star-map.tsx";
 import { createTaskScope, initialTimelineTab, projectGraph, resolveSlotMember, selectDeliveries, type TimelineTab } from "./state.ts";
@@ -29,7 +30,7 @@ function Viewer() {
 
   function loadGraph(focus: string | null, memberPkgId?: string) {
     setGraphLoad({ status: "loading" });
-    const url = `/api/star-map?${new URLSearchParams({ focus: focus ?? "" })}`;
+    const url = projectApiUrl(`star-map?${new URLSearchParams({ focus: focus ?? "" })}`);
     void graphTasks.run((signal) => getJson(url, StarMapSchema, signal)).then((graph) => {
       if (graph === undefined) return;
       const { focusedSlot } = graph;
@@ -49,7 +50,7 @@ function Viewer() {
 
   function loadTimeline() {
     setTimelineLoad({ status: "loading" });
-    void timelineTasks.run((signal) => getJson("/api/timeline", TimelineSchema, signal)).then((timeline) => {
+    void timelineTasks.run((signal) => getJson(projectApiUrl("timeline"), TimelineSchema, signal)).then((timeline) => {
       if (timeline === undefined) return;
       const initialTab = initialTimelineTab(timeline);
       const delivery = initialTab === "dispatched"
@@ -160,14 +161,7 @@ function Viewer() {
   }, [timeline, tab, slotFocus, chapterLine, deliveryJump, hoverDelivery]);
 
   return (
-    <div class="viewer-shell">
-      <header class="viewer-header">
-        <div class="viewer-identity">
-          <span class="viewer-wordmark">WPKG <span>VIEWER</span></span>
-          <span class="viewer-project-name" title={timeline?.project}>{timeline?.project ?? "Work Package"}</span>
-        </div>
-        <span class="viewer-readonly">Read-only</span>
-      </header>
+    <>
       {timeline === null ? (
         <main class="viewer-message">
           {timelineLoad.status === "error" ? <div role="alert">
@@ -218,10 +212,65 @@ function Viewer() {
             }} />}
         </div>
       )}
-    </div>
+    </>
   );
+}
+
+function ProjectIndex({ load, onRetry }: { load: Load<string[]>; onRetry: () => void }) {
+  return <main class="viewer-index">
+    <h1>Projects</h1>
+    {load.status === "loading" ? <p role="status">Loading Projects…</p>
+      : load.status === "error" ? <div role="alert">
+        <p>{load.message}</p><button type="button" onClick={onRetry}>Retry Projects</button>
+      </div>
+      : load.data.length === 0 ? <p>No Projects found.</p>
+      : <ul>{load.data.map((project) => <li key={project}><a href={projectHref(project)}>{project}</a></li>)}</ul>}
+  </main>;
+}
+
+function App() {
+  const [projectsLoad, setProjectsLoad] = useState<Load<string[]>>({ status: "loading" });
+  const [projectsTasks] = useState(createTaskScope);
+
+  function loadProjects() {
+    setProjectsLoad({ status: "loading" });
+    void projectsTasks.run((signal) => getJson("/api/projects", ViewerProjectsSchema, signal)).then((result) => {
+      if (result !== undefined) setProjectsLoad({ status: "ready", data: result.projects.sort() });
+    }, (error: unknown) => setProjectsLoad({
+      status: "error", message: error instanceof Error ? error.message : "Unable to list Projects",
+    }));
+  }
+
+  useEffect(() => {
+    loadProjects();
+    return () => projectsTasks.cancel();
+  }, []);
+
+  const project = documentProject;
+  const projects = projectsLoad.status === "ready" ? projectsLoad.data : undefined;
+  return <div class="viewer-shell">
+    <header class="viewer-header">
+      <div class="viewer-identity">
+        <span class="viewer-wordmark">WPKG <span>VIEWER</span></span>
+        {project !== null && <nav class="viewer-project-nav" aria-label="Project navigation">
+          <a href="/">All Projects</a>
+          <select aria-label="Project" value={project} disabled={projects === undefined}
+            title={projectsLoad.status === "error" ? projectsLoad.message : project}
+            onChange={(event) => {
+              const next = event.currentTarget.value;
+              if (next !== project) window.location.assign(projectHref(next));
+            }}>
+            {!projects?.includes(project) && <option value={project}>{project}</option>}
+            {projects?.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </nav>}
+      </div>
+      <span class="viewer-readonly">Read-only</span>
+    </header>
+    {project === null ? <ProjectIndex load={projectsLoad} onRetry={loadProjects} /> : <Viewer />}
+  </div>;
 }
 
 const root = document.getElementById("viewer");
 if (root === null) throw new Error("Missing Viewer root");
-render(<Viewer />, root);
+render(<App />, root);

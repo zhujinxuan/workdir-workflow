@@ -8,7 +8,7 @@ import { runWpkgCli } from "../src/cli/wpkg.ts";
 import type { SlotConsistencyFinding } from "../src/core/slot-consistency.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { PackageManifestSchema, type PackageRole } from "../src/schemas/package.ts";
-import { StarMapSchema, TimelineSchema, ViewerSessionSchema } from "../src/schemas/viewer.ts";
+import { StarMapSchema, TimelineSchema, ViewerArtifactSchema, ViewerProjectsSchema, ViewerSessionSchema } from "../src/schemas/viewer.ts";
 import { startViewer, type ViewerLaunch } from "../src/viewer/server.ts";
 
 const id = (hex: string) => `sha256:${hex.repeat(64)}`;
@@ -76,10 +76,41 @@ function treeSnapshot(dir: string, root = dir): unknown[] {
   });
 }
 
-async function getJson(url: URL, relative: string): Promise<unknown> {
-  const response = await fetch(new URL(relative, url));
+function projectApi(entryUrl: URL, route: string): URL {
+  return new URL(`/api${entryUrl.pathname}${route}`, entryUrl);
+}
+
+function artifactUrl(entryUrl: URL, path: string, route = "artifact/raw"): URL {
+  const url = projectApi(entryUrl, route);
+  url.searchParams.set("path", path);
+  return url;
+}
+
+async function getJson(url: URL): Promise<unknown> {
+  const response = await fetch(url);
   expect(response.status).toBe(200);
   return response.json();
+}
+
+async function getProjectNames(entryUrl: URL): Promise<string[]> {
+  return ViewerProjectsSchema.parse(await getJson(new URL("/api/projects", entryUrl))).projects;
+}
+
+function launchViewerCli(args: string[], cwd: string, config: string) {
+  let stdout = "";
+  let stderr = "";
+  const ready = Promise.withResolvers<void>();
+  const execution = runWpkgCli([...args, "--config", config, "--json"], {
+    cwd, streams: {
+      stdout: { write: (line) => { stdout += line; ready.resolve(); } },
+      stderr: { write: (line) => { stderr += line; } },
+    },
+  });
+  return {
+    execution,
+    ready: Promise.race([ready.promise, execution]),
+    output: () => ({ envelope: CliEnvelopeSchema.parse(JSON.parse(stdout)), stderr }),
+  };
 }
 
 test("derives current Timeline and merged Star-Map from a mixed Project without writing", async () => {
@@ -163,9 +194,9 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
     }));
     linkDirectory(project, `${slot}/out`, path.join(project, baseline, "out"));
     const before = treeSnapshot(project);
-    const server = startViewer({ projectDir: project, port: 0 });
+    const { server, entryUrl } = startViewer({ projectDir: project, port: 0 });
     try {
-      const timeline = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
+      const timeline = TimelineSchema.parse(await getJson(projectApi(entryUrl, "timeline")));
       expect(timeline.focus).toBe(delivered);
       expect(timeline.deliveries.map(({ folder, caseName }) => [folder, caseName])).toEqual([[delivered, two], [earlier, one], [archiveFolder, two]]);
       expect(timeline.deliveries.map(({ doNotSend }) => doNotSend)).toEqual([
@@ -179,7 +210,7 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
         ["2026-11", [delivered]], ["2026-11-30", [earlier]],
       ]);
       expect(timeline.slots).toMatchObject([{ slot: "official", pkg_id: id("e"), linkHealthy: true }]);
-      const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map"));
+      const graph = StarMapSchema.parse(await getJson(projectApi(entryUrl, "star-map")));
       expect(graph).not.toHaveProperty("focusedSlot");
       const find = (hex: string) => graph.nodes.find(({ pkgId }) => pkgId === id(hex));
       expect(graph.nodes.filter(({ pkgId }) => pkgId === id("a"))).toHaveLength(1);
@@ -202,16 +233,16 @@ test("derives current Timeline and merged Star-Map from a mixed Project without 
       expect(find("d")?.deliveryFolders).toEqual([archiveFolder]);
       expect(find("e")?.deliveryFolders).toEqual([]);
       expect(graph.edges).toContainEqual({ from: id("d"), to: id("5"), kind: "revised_from" });
-      const refocused = StarMapSchema.parse(await getJson(server.url, `/api/star-map?focus=${earlier}`));
+      const refocused = StarMapSchema.parse(await getJson(projectApi(entryUrl, `star-map?focus=${earlier}`)));
       expect(refocused.focus).toBe(earlier);
-      const alias = StarMapSchema.parse(await getJson(server.url, `/api/star-map?focus=delivery:${earlier}`));
+      const alias = StarMapSchema.parse(await getJson(projectApi(entryUrl, `star-map?focus=delivery:${earlier}`)));
       expect(alias).toEqual(refocused);
       expect(refocused.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
       expect(refocused.nodes.find(({ pkgId }) => pkgId === id("5"))).toMatchObject({ trialPkgIds: [id("0")], foldedTrialCount: 1 });
-      const latest = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus="));
+      const latest = StarMapSchema.parse(await getJson(projectApi(entryUrl, "star-map?focus=")));
       expect(latest.nodes.find(({ pkgId }) => pkgId === id("2"))?.title).toBe("Newest outside focus");
-      expect((await fetch(new URL("/api/star-map?focus=..%2Foutside", server.url))).status).toBe(400);
-      expect((await fetch(new URL("/api/star-map?focus=not-a-delivery", server.url))).status).toBe(404);
+      expect((await fetch(projectApi(entryUrl, "star-map?focus=..%2Foutside"))).status).toBe(400);
+      expect((await fetch(projectApi(entryUrl, "star-map?focus=not-a-delivery"))).status).toBe(404);
     } finally {
       await server.stop(true);
     }
@@ -237,9 +268,9 @@ test("focused Star-Map returns the repointed Slot target and members rather than
     }));
     linkDirectory(project, `${slot}/out`, path.join(project, baseline, "out"));
 
-    const server = startViewer({ projectDir: project, port: 0 });
+    const { server, entryUrl } = startViewer({ projectDir: project, port: 0 });
     try {
-      const earlier = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
+      const earlier = TimelineSchema.parse(await getJson(projectApi(entryUrl, "timeline")));
       expect(earlier.focus).toBeNull();
       expect(earlier.slots[0]).toMatchObject({ pkg_id: id("b"), members: [{ pkgId: id("a") }] });
 
@@ -250,7 +281,7 @@ test("focused Star-Map returns the repointed Slot target and members rather than
       fs.unlinkSync(path.join(project, slot, "out"));
       linkDirectory(project, `${slot}/out`, path.join(project, replacement, "out"));
       const before = treeSnapshot(project);
-      const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:official"));
+      const graph = StarMapSchema.parse(await getJson(projectApi(entryUrl, "star-map?focus=slot:official")));
       expect(graph.focus).toBe("slot:official");
       expect(graph).toMatchObject({
         focusedSlot: {
@@ -263,9 +294,9 @@ test("focused Star-Map returns the repointed Slot target and members rather than
       expect(graph.edges).toContainEqual({ from: id("c"), to: id("d"), kind: "input", slot: "final" });
       expect(graph.nodes.find(({ pkgId }) => pkgId === id("b"))?.deliveryFolders).toEqual([]);
       expect(graph.edges).toContainEqual({ from: id("a"), to: id("b"), kind: "input", slot: "upstream" });
-      expect((await fetch(new URL("/api/star-map?focus=slot:unknown", server.url))).status).toBe(404);
+      expect((await fetch(projectApi(entryUrl, "star-map?focus=slot:unknown"))).status).toBe(404);
       for (const query of ["focus=slot:", "focus=slot:Official", "focus=slot:..%2Fofficial", "focus=delivery:", "focus=slot:official&focus=other"]) {
-        expect((await fetch(new URL(`/api/star-map?${query}`, server.url))).status).toBe(400);
+        expect((await fetch(projectApi(entryUrl, `star-map?${query}`))).status).toBe(400);
       }
       expect(treeSnapshot(project)).toEqual(before);
     } finally {
@@ -331,9 +362,9 @@ test("Current Slot members and dispatches retain divergence when a same-ID copy 
     }
 
     const before = treeSnapshot(project);
-    const server = startViewer({ projectDir: project, port: 0 });
+    const { server, entryUrl } = startViewer({ projectDir: project, port: 0 });
     try {
-      const timeline = TimelineSchema.parse(await getJson(server.url, "/api/timeline"));
+      const timeline = TimelineSchema.parse(await getJson(projectApi(entryUrl, "timeline")));
       const slots = new Map(timeline.slots.map((slot) => [slot.slot, slot]));
       const finding = {
         left: { pkgId: id("a"), roots: ["official"] },
@@ -362,7 +393,7 @@ test("Current Slot members and dispatches retain divergence when a same-ID copy 
         targetTitle: null, targetRole: null, targetCase: null, members: [], consistencyIssues: [], linkHealthy: false,
       });
 
-      const graph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:official"));
+      const graph = StarMapSchema.parse(await getJson(projectApi(entryUrl, "star-map?focus=slot:official")));
       expect(graph).toMatchObject({ focusedSlot: slots.get("official") });
       expect(graph.nodes.find(({ pkgId }) => pkgId === id("a"))).toMatchObject({
         title: "Internal survey", packagePath: localSurvey,
@@ -370,9 +401,9 @@ test("Current Slot members and dispatches retain divergence when a same-ID copy 
       expect(graph.nodes.find(({ pkgId }) => pkgId === id("b"))?.packagePath).toBe(revision);
       expect(graph.nodes.find(({ pkgId }) => pkgId === id("c"))?.title).toBe("Title in Slot Case");
       expect(graph.nodes.some(({ pkgId }) => pkgId === id("f"))).toBe(false);
-      const plansGraph = StarMapSchema.parse(await getJson(server.url, "/api/star-map?focus=slot:plans"));
+      const plansGraph = StarMapSchema.parse(await getJson(projectApi(entryUrl, "star-map?focus=slot:plans")));
       expect(plansGraph.nodes.find(({ pkgId }) => pkgId === id("b"))?.packagePath).toBe(revision);
-      expect((await fetch(new URL("/api/star-map?focus=slot:missing", server.url))).status).toBe(404);
+      expect((await fetch(projectApi(entryUrl, "star-map?focus=slot:missing"))).status).toBe(404);
     } finally {
       await server.stop(true);
     }
@@ -400,9 +431,9 @@ test("Retitle updates the README headings the Viewer recognizes without rewritin
       ...pkg, caseName: "2026-12-01-third", origin: one, title: `\uFEFF${fenceOnly}`,
     });
     const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot: root }));
-    const server = startViewer({ projectDir: project, port: 0 });
+    const { server, entryUrl } = startViewer({ projectDir: project, port: 0 });
     try {
-      const title = async () => StarMapSchema.parse(await getJson(server.url, "/api/star-map")).nodes[0]?.title;
+      const title = async () => StarMapSchema.parse(await getJson(projectApi(entryUrl, "star-map"))).nodes[0]?.title;
       expect(await title()).toBe("Authored title");
       let stdout = "";
       let stderr = "";
@@ -430,7 +461,7 @@ test("Retitle updates the README headings the Viewer recognizes without rewritin
 function postWithHost(url: URL, host: string): Promise<number | undefined> {
   const { promise, resolve, reject } = Promise.withResolvers<number | undefined>();
   const body = JSON.stringify({ path: "notes.md" });
-  const outgoing = request(new URL("/api/open-file", url), {
+  const outgoing = request(projectApi(url, "open-file"), {
     method: "POST", headers: { host, origin: url.origin, "content-type": "application/json", "content-length": Buffer.byteLength(body) },
   }, (response) => {
     response.resume();
@@ -459,10 +490,10 @@ test("only same-origin confined handoffs reach the launcher and default apps nev
     linkDirectory(project, "internal-alias", path.join(project, "scripts"));
     const launches: ViewerLaunch[] = [];
     const before = treeSnapshot(project);
-    const server = startViewer({ projectDir: project, launcher: (launch) => { launches.push(launch); } });
+    const { server, entryUrl } = startViewer({ projectDir: project, launcher: (launch) => { launches.push(launch); } });
     try {
-      const post = (route: string, target: unknown, headers: Record<string, string> = {}, origin = server.url.origin) =>
-        fetch(new URL(`/api/${route}`, server.url), {
+      const post = (route: string, target: unknown, headers: Record<string, string> = {}, origin = entryUrl.origin) =>
+        fetch(projectApi(entryUrl, route), {
           method: "POST", headers: { "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}), ...headers },
           body: JSON.stringify(target),
         });
@@ -476,14 +507,14 @@ test("only same-origin confined handoffs reach the launcher and default apps nev
         expect((await post("open-file", { path: forbidden })).status).toBe(403);
       }
       expect((await post("open-explorer", { path: "escape" })).status).toBe(403);
-      expect((await fetch(new URL("/api/open-file", server.url))).status).toBe(405);
+      expect((await fetch(projectApi(entryUrl, "open-file"))).status).toBe(405);
       expect((await post("open-file", { path: "notes.md", extra: true })).status).toBe(400);
       expect((await post("open-file", { path: "notes.md" }, { "Content-Type": "text/plain" })).status).toBe(400);
       for (const origin of ["", "null", "https://example.test"]) {
         expect((await post("open-file", { path: "notes.md" }, {}, origin)).status).toBe(403);
       }
       expect((await post("open-file", { path: "notes.md" }, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
-      expect(await postWithHost(server.url, `localhost:${server.url.port}`)).toBe(403);
+      expect(await postWithHost(entryUrl, `localhost:${entryUrl.port}`)).toBe(403);
       expect(launches).toEqual([
         { kind: "open-file", path: fs.realpathSync(readme) },
         { kind: "open-explorer", path: fs.realpathSync(bundle), select: true },
@@ -498,27 +529,165 @@ test("only same-origin confined handoffs reach the launcher and default apps nev
   }
 });
 
-test("project view prints one ready URL while still serving and stops on signal", async () => {
+test("the index discovers Projects on refresh and confines each scoped route to its active Project", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-index-"));
+  try {
+    const defaultRoot = path.join(root, "workdirs");
+    const { server, entryUrl } = startViewer({ defaultRoot });
+    try {
+      expect(entryUrl.pathname).toBe("/");
+      const index = await fetch(entryUrl);
+      expect(index.status).toBe(200);
+      expect(index.headers.get("content-type")).toContain("text/html");
+      expect(await getProjectNames(entryUrl)).toEqual([]);
+
+      write(defaultRoot, "zeta/registry/.keep", "");
+      write(defaultRoot, "zeta/notes.md", "registry Project");
+      write(defaultRoot, "A% Site/deliveries/.keep", "");
+      write(defaultRoot, "A% Site/notes.md", "delivery Project");
+      addPackage(path.join(defaultRoot, "case-only"), { caseName: one, hex: "a", role: "source", slug: "input" });
+      write(defaultRoot, ".hidden/registry/.keep", "");
+      write(defaultRoot, "plain/notes.md", "");
+      write(defaultRoot, "frozen/registry/.keep", "");
+      write(defaultRoot, "frozen/workdir-dag.yaml", "schema: frozen");
+      linkDirectory(defaultRoot, "linked", path.join(defaultRoot, "A% Site"));
+      expect(await getProjectNames(entryUrl)).toEqual(["A% Site", "case-only", "zeta"]);
+
+      const delivery = new URL("/p/A%25%20Site/", entryUrl);
+      const registry = new URL("/p/zeta/", entryUrl);
+      expect((await fetch(delivery)).status).toBe(200);
+      expect(await (await fetch(artifactUrl(delivery, "notes.md"))).text()).toBe("delivery Project");
+      expect(await (await fetch(artifactUrl(registry, "notes.md"))).text()).toBe("registry Project");
+      expect((await fetch(new URL("/api/timeline", entryUrl))).status).toBe(404);
+      for (const name of ["frozen", "linked", "missing"]) {
+        const unavailable = new URL(`/p/${name}/`, entryUrl);
+        expect((await fetch(unavailable)).status).toBe(404);
+        expect((await fetch(projectApi(unavailable, "timeline"))).status).toBe(404);
+      }
+
+      write(defaultRoot, "A% Site/workdir-dag.yaml", "schema: frozen");
+      expect((await fetch(artifactUrl(delivery, "notes.md"))).status).toBe(404);
+      expect(await getProjectNames(entryUrl)).toEqual(["case-only", "zeta"]);
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sealed HTML and relative images use the exact Package copy URL without relaxing the raw-query policy", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-sealed-"));
+  try {
+    const project = path.join(root, "Reports %");
+    const report = '<img src="assets/chart.svg" alt="Report chart">';
+    const image = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>';
+    const pkg = {
+      hex: "a", slug: "report", role: "build",
+      files: { "web/report page.html": report, "web/assets/chart.svg": image },
+    } as const;
+    addPackage(project, { ...pkg, caseName: one });
+    const copy = addPackage(project, { ...pkg, caseName: two, origin: one });
+    write(project, `${copy}/out/web/unlisted.html`, "not in the Manifest");
+    const { server, entryUrl } = startViewer({ projectDir: project });
+    try {
+      const copyPrefix = `/p/Reports%20%25/artifacts/${encodeURIComponent(id("a"))}/${two}/report-aaaaaaaa/`;
+      const reportPath = `${copy}/out/web/report page.html`;
+      const metadata = ViewerArtifactSchema.parse(await getJson(artifactUrl(entryUrl, reportPath, "artifact")));
+      const reportUrl = `${copyPrefix}web/report%20page.html`;
+      expect(metadata.rawUrl).toBe(reportUrl);
+
+      const page = await fetch(new URL(reportUrl, entryUrl));
+      expect(page.status).toBe(200);
+      expect(await page.text()).toBe(report);
+      const csp = page.headers.get("content-security-policy");
+      expect(csp).toContain("sandbox allow-scripts;");
+      expect(csp).not.toContain("allow-same-origin");
+      expect(csp).toContain("connect-src 'none'");
+      expect(csp?.match(/(?:^|;\s*)img-src ([^;]+)/)?.[1]?.split(/\s+/).sort()).toEqual(
+        ["data:", "blob:", new URL(copyPrefix, entryUrl).href].sort(),
+      );
+
+      const asset = await fetch(new URL("assets/chart.svg", page.url));
+      expect(asset.headers.get("content-type")).toStartWith("image/svg+xml");
+      expect(await asset.text()).toBe(image);
+      expect((await fetch(new URL(`${copyPrefix}web/unlisted.html`, entryUrl))).status).toBe(404);
+      const wrongId = page.url.replace(encodeURIComponent(id("a")), encodeURIComponent(id("b")));
+      expect((await fetch(wrongId)).status).toBe(404);
+      const wrongCase = page.url.replace(`/${two}/`, "/2026-11-29-missing/");
+      expect((await fetch(wrongCase)).status).toBe(404);
+
+      const raw = await fetch(artifactUrl(entryUrl, reportPath));
+      const rawCsp = raw.headers.get("content-security-policy");
+      expect(rawCsp?.match(/(?:^|;\s*)img-src ([^;]+)/)?.[1]).toBe("data: blob:");
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("view prints the index URL on the requested port and refuses an occupied port", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-port-"));
+  try {
+    const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot: path.join(root, "workdirs") }));
+    const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = occupied.url.port;
+    const args = ["view", "--port", port];
+    try {
+      const blocked = launchViewerCli(args, root, config);
+      try {
+        await blocked.ready;
+        expect(blocked.output().envelope.ok).toBe(false);
+        expect(await blocked.execution).not.toBe(0);
+      } finally {
+        process.emit("SIGTERM", "SIGTERM");
+        await blocked.execution;
+      }
+    } finally {
+      await occupied.stop(true);
+    }
+
+    const running = launchViewerCli(args, root, config);
+    try {
+      await running.ready;
+      const { envelope } = running.output();
+      expect(envelope.ok).toBe(true);
+      const url = new URL(ViewerSessionSchema.parse(envelope.data).url);
+      expect(url.href).toBe(`http://127.0.0.1:${port}/`);
+      expect((await fetch(url)).status).toBe(200);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await running.execution;
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("project view isolates an explicit external Project of the same name and stops on signal", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-cli-"));
   try {
-    const project = path.join(root, "project");
-    fs.mkdirSync(path.join(project, "registry"), { recursive: true });
-    const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot: root }));
-    let stdout = "";
-    let stderr = "";
-    const ready = Promise.withResolvers<void>();
-    const execution = runWpkgCli(["project", "view", project, "--config", config, "--json"], {
-      cwd: project, streams: {
-        stdout: { write: (line) => { stdout += line; ready.resolve(); } },
-        stderr: { write: (line) => { stderr += line; } },
-      },
-    });
-    await Promise.race([ready.promise, execution]);
+    const defaultRoot = path.join(root, "workdirs");
+    write(defaultRoot, "project/registry/.keep", "");
+    write(defaultRoot, "project/notes.md", "configured Project");
+    write(defaultRoot, "other/registry/.keep", "");
+    const project = path.join(root, "external", "project");
+    write(project, "registry/.keep", "");
+    write(project, "notes.md", "explicit Project");
+    const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot }));
+    const { execution, ready, output } = launchViewerCli(["project", "view", project], project, config);
     try {
-      const envelope = CliEnvelopeSchema.parse(JSON.parse(stdout));
+      await ready;
+      const { envelope, stderr } = output();
       expect(envelope.ok).toBe(true);
       const url = new URL(ViewerSessionSchema.parse(envelope.data).url);
       expect(url.hostname).toBe("127.0.0.1");
+      expect(url.pathname).toBe("/p/project/");
+      expect(await getProjectNames(url)).toEqual(["project"]);
+      expect(await (await fetch(artifactUrl(url, "notes.md"))).text()).toBe("explicit Project");
+      expect((await fetch(new URL("/api/p/other/timeline", url))).status).toBe(404);
       const page = await fetch(url);
       expect(page.status).toBe(200);
       expect(page.headers.get("content-type")).toContain("text/html");
@@ -553,11 +722,11 @@ test("project view prints one ready URL while still serving and stops on signal"
       expect(head.status).toBe(200);
       expect(await head.text()).toBe("");
       expect((await fetch(new URL("/assets/parquet-worker.js", url))).status).toBe(404);
-      expect(TimelineSchema.parse(await getJson(url, "/api/timeline")).deliveries).toEqual([]);
+      expect(TimelineSchema.parse(await getJson(projectApi(url, "timeline"))).deliveries).toEqual([]);
       expect(stderr).toBe("");
       process.emit("SIGINT", "SIGINT");
       expect(await execution).toBe(0);
-      await expect(fetch(new URL("/api/timeline", url))).rejects.toThrow();
+      await expect(fetch(projectApi(url, "timeline"))).rejects.toThrow();
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await execution;

@@ -487,9 +487,9 @@ test("Viewer still shows authored timeline chapters and links them to Deliveries
       "## 2026-11-12 — Field handoff", "Field team received the report.",
     ].join("\r\n");
     fs.writeFileSync(file, story);
-    const viewer = startViewer({ projectDir, port: 0 });
+    const { server, entryUrl } = startViewer({ projectDir, port: 0 });
     try {
-      const response = await fetch(new URL("/api/timeline", viewer.url));
+      const response = await fetch(new URL(`/api${entryUrl.pathname}timeline`, entryUrl));
       expect(response.status).toBe(200);
       const timeline = TimelineSchema.parse(await response.json());
       expect(timeline.chapters.map(({ title, deliveryRefs }) => [title, deliveryRefs])).toEqual([
@@ -498,7 +498,7 @@ test("Viewer still shows authored timeline chapters and links them to Deliveries
       expect(timeline.deliveries[0]?.chapterLines).toEqual([1]);
       expect(fs.readFileSync(file, "utf8")).toBe(story);
     } finally {
-      await viewer.stop(true);
+      await server.stop(true);
     }
   });
 });

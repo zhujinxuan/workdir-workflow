@@ -43,13 +43,24 @@ button:disabled { cursor: default; }
 .viewer-identity { display: flex; align-items: center; min-width: 0; gap: 14px; }
 .viewer-wordmark { flex-shrink: 0; font-weight: 800; letter-spacing: .065em; }
 .viewer-wordmark > span { font-weight: 600; color: var(--muted); }
-.viewer-project-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.viewer-project-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
   border-left: 1px solid var(--line);
   padding-left: 14px;
-  font-weight: 650;
+}
+.viewer-project-nav a { color: var(--accent); white-space: nowrap; }
+.viewer-project-nav select {
+  min-width: 0;
+  max-width: 24rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--paper);
 }
 
 .viewer-readonly {
@@ -60,6 +71,32 @@ button:disabled { cursor: default; }
   border: 1px solid var(--line);
   border-radius: 20px;
 }
+
+.viewer-index {
+  flex: 1 1 auto;
+  width: min(100%, 44rem);
+  margin-inline: auto;
+  padding: 28px 20px;
+  overflow: auto;
+}
+.viewer-index h1 { margin: 0 0 16px; font-size: 22px; }
+.viewer-index p { color: var(--muted); }
+.viewer-index ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+}
+.viewer-index li + li { border-top: 1px solid var(--line); }
+.viewer-index a {
+  display: block;
+  padding: 10px 14px;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+.viewer-index a:hover { background: var(--accent-wash); }
 
 .viewer-workspace {
   display: flex;
@@ -101,7 +138,7 @@ button:disabled { cursor: default; }
   text-align: center;
   color: var(--muted);
 }
-.viewer-message button {
+:is(.viewer-message, .viewer-index) button {
   border: 1px solid var(--line);
   border-radius: 5px;
   padding: 5px 12px;
@@ -111,5 +148,8 @@ button:disabled { cursor: default; }
 
 @media (max-width: 580px) {
   .viewer-header, .viewer-graph-toolbar { padding-inline: 10px; }
+  .viewer-header, .viewer-identity, .viewer-project-nav { gap: 8px; }
+  .viewer-project-nav { padding-left: 8px; }
+  .viewer-identity { flex-wrap: wrap; }
   .viewer-graph-toolbar { align-items: flex-start; flex-direction: column; }
 }

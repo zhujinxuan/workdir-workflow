@@ -118,21 +118,26 @@ function Content({ content, path }: { content: PreviewContent; path: string }) {
   }
 }
 
+function rawPreviewUrl({ path, rawUrl }: ViewerArtifact): string {
+  return rawUrl ?? artifactUrl("raw", path);
+}
+
 async function readContent(description: ViewerArtifact, signal: AbortSignal): Promise<Exclude<PreviewContent, { kind: "media" }>> {
   const { path, size, format } = description;
-  const raw = artifactUrl("raw", path);
   switch (format) {
     case "text": {
       // With no explicit range, the server supplies the BOM-stripped 512 KiB prefix or the whole file.
-      const response = await fetch(raw, { signal, redirect: "error" });
+      const response = await fetch(rawPreviewUrl(description), { signal, redirect: "error" });
       if (!response.ok) throw new Error(`Cannot read the text file (${response.status}).`);
       return { kind: "text", text: await response.text(), truncated: response.status === 206 };
     }
     case "csv":
-    case "tsv": return { kind: "delimited", slice: await readWorkerPreview({ kind: "delimited", url: raw, size, delimiter: format === "csv" ? "," : "\t" }, signal) };
+    case "tsv": return { kind: "delimited", slice: await readWorkerPreview({
+      kind: "delimited", url: rawPreviewUrl(description), size, delimiter: format === "csv" ? "," : "\t",
+    }, signal) };
     case "parquet": return { kind: "parquet", data: await getJson(artifactUrl("parquet", path), ViewerParquetSchema, signal) };
     case "gpkg": return { kind: "gpkg", data: await getJson(artifactUrl("gpkg", path), ViewerGeoPackageSchema, signal) };
-    case "kml": return { kind: "kml", data: await readWorkerPreview({ kind: "kml", url: raw, size }, signal) };
+    case "kml": return { kind: "kml", data: await readWorkerPreview({ kind: "kml", url: rawPreviewUrl(description), size }, signal) };
     default: throw new Error("Unexpected inline preview format.");
   }
 }
@@ -156,7 +161,7 @@ function FilePreview({ file }: { file: PreviewFile }) {
       if (tier === 3) {
         content = { kind: "handoff", message: refusal?.message ?? "This file has no inline preview." };
       } else if (format === "html" || format === "pdf" || format === "image") {
-        disposeMedia = await mountMedia(host, format, artifactUrl("raw", path), name, signal);
+        disposeMedia = await mountMedia(host, format, rawPreviewUrl(description), name, signal);
         content = { kind: "media" };
       } else {
         content = await readContent(description, signal);

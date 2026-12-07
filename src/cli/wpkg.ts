@@ -30,7 +30,7 @@ import { buildDoctorCommands } from "./routes/doctor.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
 import { buildPkgInspectionCommands } from "./routes/pkg-inspect.ts";
 import { buildProjectRoutes } from "./routes/project.ts";
-import { buildProjectViewCommand } from "./routes/project-view.ts";
+import { buildViewerCommands } from "./routes/project-view.ts";
 
 interface PkgIngestFlags extends GlobalFlags {
   readonly from: string;
@@ -69,11 +69,12 @@ async function runWpkgCommand(
 }
 
 const { projectDoctor, caseDoctor } = buildDoctorCommands(runWpkgCommand);
+const { view, projectView } = buildViewerCommands(runWpkgCommand);
 
 const projectRoutes = buildProjectRoutes({
   runCommand: runWpkgCommand,
   doctorCommand: projectDoctor,
-  viewCommand: buildProjectViewCommand(runWpkgCommand),
+  viewCommand: projectView,
 });
 
 const caseRoutes = buildCaseRoutes({
@@ -160,9 +161,11 @@ const rootRoutes = buildRouteMap({
     case: caseRoutes,
     pkg: pkgRoutes,
     blob: blobRoutes,
+    view,
   },
   docs: {
     brief: "workdir package workflow v5 (wpkg) — immutable Store Packages, Source Blob CAS, & Delivery Zone",
+    fullDescription: "Browse configured Projects with bun-wpkg view, or open a specific Project with bun-wpkg project view [project]. Both print a loopback URL and accept --port <port>.",
   },
 });
 

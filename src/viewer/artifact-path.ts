@@ -5,14 +5,24 @@ import path from "node:path";
 import { z } from "zod";
 import { getBlobPath, getBlobStoreRoot, getMirrorBlobPath } from "../core/blobs.ts";
 import { pathContains } from "../core/path-containment.ts";
-import { PackageManifestSchema, type TreeEntry } from "../schemas/package.ts";
+import { PackageManifestSchema, type PackageRole, type TreeEntry } from "../schemas/package.ts";
 import { resolveViewerPath, ViewerPathError } from "./paths.ts";
 import { runPreviewWorker } from "./preview-worker.ts";
+
+interface StoreOutput {
+  output: TreeEntry;
+  pkgRef: string;
+  role: PackageRole;
+  packagePath: string;
+  caseName: string;
+  packageName: string;
+}
 
 interface ResolvedArtifact {
   absolute: string;
   size: number;
   sha256?: string;
+  storeOutput?: StoreOutput;
 }
 
 export class ArtifactUnavailable extends Error {
@@ -29,16 +39,16 @@ export const ArtifactMirrorRootsSchema = z.array(z.object({
   mountRoot: z.string().min(1).optional(),
 }).strict());
 
-async function readStoreOutput(projectDir: string, relative: string) {
+async function readStoreOutput(projectDir: string, relative: string): Promise<StoreOutput | undefined> {
   const [, caseName, packageName, member] = /^([^/]+)\/store\/([^/]+)\/out\/(.+)$/s.exec(relative) ?? [];
   if (!caseName || !packageName || !member || caseName === "deliveries" || caseName === "registry" ||
       caseName.startsWith(".") || packageName.startsWith(".")) return undefined;
   const packagePath = `${caseName}/store/${packageName}`;
   const pkg = resolveViewerPath(projectDir, packagePath);
-  if (!pkg.stat.isDirectory() || path.relative(path.join(projectDir, packagePath), pkg.absolute) !== "" ||
+  if (!pkg.stat.isDirectory() || path.join(projectDir, packagePath) !== pkg.absolute ||
       !resolveViewerPath(projectDir, `${caseName}/drafts`).stat.isDirectory()) return undefined;
   const metadata = resolveViewerPath(projectDir, `${packagePath}/manifest.json`);
-  if (!metadata.stat.isFile() || path.relative(path.join(pkg.absolute, "manifest.json"), metadata.absolute) !== "") {
+  if (!metadata.stat.isFile() || path.join(pkg.absolute, "manifest.json") !== metadata.absolute) {
     return undefined;
   }
   const manifest = PackageManifestSchema.parse(JSON.parse(await readFile(metadata.absolute, "utf8")));
@@ -48,12 +58,15 @@ async function readStoreOutput(projectDir: string, relative: string) {
     if (output !== undefined) throw new Error("Store manifest declares the same output more than once");
     output = entry;
   }
-  return output === undefined ? undefined : { output, pkgRef: manifest.pkg_id, role: manifest.identity.role, packagePath };
+  return output === undefined ? undefined : {
+    output, pkgRef: manifest.pkg_id, role: manifest.identity.role, packagePath, caseName, packageName,
+  };
 }
 
-async function assertMissingMember(projectDir: string, relative: string, packagePath: string): Promise<void> {
+async function assertMissingMember(projectDir: string, relative: string, packagePath: string): Promise<boolean> {
   // The full path did not resolve. Check the nearest existing parent for frozen trees
   // and escapes, and do not treat broken links or a non-directory parent as dehydration.
+  // Return whether the missing output still has a canonical parent path.
   let child = relative;
   while (child !== packagePath) {
     const parent = path.posix.dirname(child);
@@ -69,7 +82,9 @@ async function assertMissingMember(projectDir: string, relative: string, package
     try {
       await lstat(path.join(resolved.absolute, path.posix.basename(child)));
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return path.join(projectDir, parent) === resolved.absolute;
+      }
       throw error;
     }
     break;
@@ -139,22 +154,34 @@ async function findBlob(projectDir: string, output: TreeEntry, pkgRef: string, e
   throw new ArtifactUnavailable(corrupt ? "SOURCE_CORRUPT" : "SOURCE_OFFLINE", pkgRef);
 }
 
-/** `projectDir` is the canonical Project root established at Viewer startup. */
+/** `projectDir` is the canonical Project root. Supplying an ID requires an exact Store output. */
 export async function resolveArtifact(
-  projectDir: string, relative: string, env: NodeJS.ProcessEnv, signal?: AbortSignal,
+  projectDir: string, relative: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, expectedPkgId?: string,
 ): Promise<ResolvedArtifact> {
   signal?.throwIfAborted();
+  let result: StoreOutput | undefined;
+  if (expectedPkgId !== undefined) {
+    result = await readStoreOutput(projectDir, relative);
+    if (result?.pkgRef !== expectedPkgId) throw new ViewerPathError(404, "No matching Package output was found");
+  }
   let missing: ViewerPathError;
   try {
     const { absolute, stat: info } = resolveViewerPath(projectDir, relative);
     if (!info.isFile()) throw new ViewerPathError(403, "Expected a regular artifact file");
-    if (path.relative(path.join(projectDir, relative), absolute) === "") {
-      try {
-        const result = await readStoreOutput(projectDir, relative);
-        if (result?.output.size === info.size) return { absolute, size: info.size, sha256: result.output.sha256 };
-      } catch {
-        // A digest from sealed metadata is optional for an existing project file.
+    if (path.join(projectDir, relative) === absolute) {
+      if (result === undefined) {
+        try {
+          result = await readStoreOutput(projectDir, relative);
+        } catch {
+          // Sealed metadata is optional for an existing file on the generic route.
+        }
       }
+      if (result !== undefined) return {
+        absolute, size: info.size, storeOutput: result,
+        ...(result.output.size === info.size && { sha256: result.output.sha256 }),
+      };
+    } else if (expectedPkgId !== undefined) {
+      throw new ViewerPathError(403, "Expected a canonical Store output path");
     }
     return { absolute, size: info.size };
   } catch (error) {
@@ -162,14 +189,18 @@ export async function resolveArtifact(
     missing = error;
   }
 
-  let result;
-  try {
-    result = await readStoreOutput(projectDir, relative);
-  } catch (error) {
-    if (error instanceof ViewerPathError && error.status === 404) throw missing;
-    throw error;
+  if (result === undefined) {
+    try {
+      result = await readStoreOutput(projectDir, relative);
+    } catch (error) {
+      if (error instanceof ViewerPathError && error.status === 404) throw missing;
+      throw error;
+    }
   }
   if (result?.role !== "source") throw missing;
-  await assertMissingMember(projectDir, relative, result.packagePath);
-  return findBlob(projectDir, result.output, result.pkgRef, env, signal);
+  const canonical = await assertMissingMember(projectDir, relative, result.packagePath);
+  if (!canonical && expectedPkgId !== undefined) throw new ViewerPathError(403, "Expected a canonical Store output path");
+  const artifact = await findBlob(projectDir, result.output, result.pkgRef, env, signal);
+  if (canonical) artifact.storeOutput = result;
+  return artifact;
 }

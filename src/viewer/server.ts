@@ -1,31 +1,32 @@
 import path from "node:path";
-import fs from "node:fs";
-import { createHash } from "node:crypto";
-import { assertNotFrozenLegacy } from "../core/freeze.ts";
 import {
-  StarMapQuerySchema, StarMapSchema, TimelineSchema, ViewerErrorSchema,
-  ViewerArtifactQuerySchema, ViewerArtifactSchema, ViewerGeoPackageQuerySchema, ViewerTiandituStatusSchema,
+  StarMapQuerySchema, StarMapSchema, TimelineSchema, ViewerProjectsSchema, ViewerTiandituStatusSchema,
   ViewerHandoffRequestSchema, ViewerHandoffSchema,
 } from "../schemas/viewer.ts";
+import { handleArtifactApi, handlePackageArtifact } from "./artifact-routes.ts";
+import { ArtifactUnavailable } from "./artifact-path.ts";
+import { serveViewerAsset, serveViewerPage } from "./bundle.ts";
+import { createProjectCatalog } from "./catalog.ts";
 import { projectRelativePath, resolveViewerPath, ViewerPathError } from "./paths.ts";
 import { readProjectTimeline, readStarMap } from "./project-data.ts";
-import { ArtifactUnavailable, resolveArtifact } from "./artifact-path.ts";
-import { describeArtifact, serveArtifact } from "./artifact-response.ts";
-import { PreviewWorkerError, runPreviewWorker } from "./preview-worker.ts";
+import { PreviewWorkerError } from "./preview-worker.ts";
+import { errorResponse, JSON_HEADERS, uniqueQuery } from "./responses.ts";
+import { projectHref } from "./routes.ts";
 import { createTianditu, TiandituTileQuerySchema, type FetchTianditu } from "./tianditu.ts";
-import { previewWorkerBundle, serveViewerAsset } from "./bundle.ts";
 
 export type ViewerLaunch =
   | { readonly kind: "open-explorer"; readonly path: string; readonly select: boolean }
   | { readonly kind: "open-file"; readonly path: string };
 
-export interface ViewerOptions {
-  readonly projectDir: string;
+export type ViewerOptions = (
+  | { readonly defaultRoot: string; readonly projectDir?: string }
+  | { readonly defaultRoot?: never; readonly projectDir: string }
+) & {
   readonly port?: number;
   readonly launcher?: (launch: ViewerLaunch) => void | Promise<void>;
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchTianditu?: FetchTianditu;
-}
+};
 
 // Default-app launch is an allowlist, not a filter a new executable association can bypass.
 const DOCUMENT_EXTENSIONS = new Set([
@@ -34,18 +35,6 @@ const DOCUMENT_EXTENSIONS = new Set([
   ".parquet", ".gpkg", ".kml", ".kmz", ".geojson", ".shp", ".rsf", ".wtg", ".nc",
   ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".zip", ".7z", ".tar", ".gz", ".rar",
 ]);
-
-const JSON_HEADERS = {
-  "Cache-Control": "no-store",
-  "Cross-Origin-Resource-Policy": "same-origin",
-  "X-Content-Type-Options": "nosniff",
-};
-
-function errorResponse(status: number, code: string, message: string, allow?: string): Response {
-  return Response.json(ViewerErrorSchema.parse({ error: { code, message } }), {
-    status, headers: { ...JSON_HEADERS, ...(allow === undefined ? {} : { Allow: allow }) },
-  });
-}
 
 async function launchWithOs(launch: ViewerLaunch): Promise<void> {
   const options = { stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
@@ -116,69 +105,74 @@ async function handleHandoff(
   return Response.json(ViewerHandoffSchema.parse({ launched: true }), { headers: JSON_HEADERS });
 }
 
-function uniqueQuery(params: URLSearchParams): Record<string, string> | undefined {
-  const query = Object.fromEntries(params);
-  return Object.keys(query).length === params.size ? query : undefined;
-}
-
-async function handleArtifact(request: Request, url: URL, root: string, env: NodeJS.ProcessEnv): Promise<Response> {
-  const raw = url.pathname === "/api/artifact/raw";
-  const gpkg = url.pathname === "/api/artifact/gpkg";
-  const parquet = url.pathname === "/api/artifact/parquet";
-  if (request.method !== "GET" && !(raw && request.method === "HEAD")) {
-    return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET to read an artifact", raw ? "GET, HEAD" : "GET");
-  }
-  const query = (gpkg ? ViewerGeoPackageQuerySchema : ViewerArtifactQuerySchema).safeParse(uniqueQuery(url.searchParams));
-  if (!query.success) return errorResponse(400, "INVALID_QUERY", "Supply one confined project-relative artifact path");
-
-  const relative = query.data.path;
-  const { absolute, size, sha256 } = await resolveArtifact(root, relative, env, request.signal);
-  const artifact = describeArtifact(relative, size, sha256);
-  if (raw) return serveArtifact(request, absolute, ViewerArtifactSchema.parse(artifact));
-  if (!gpkg && !parquet) {
-    if (artifact.tier === 3 && artifact.sha256 === undefined) {
-      const hash = createHash("sha256");
-      for await (const chunk of fs.createReadStream(absolute, { signal: request.signal })) hash.update(chunk);
-      artifact.sha256 = `sha256:${hash.digest("hex")}`;
+function handleProjectApi(
+  request: Request,
+  url: URL,
+  root: string,
+  project: string,
+  route: string,
+  env: NodeJS.ProcessEnv,
+  launcher: NonNullable<ViewerOptions["launcher"]>,
+): Response | Promise<Response> {
+  switch (route) {
+    case "open-explorer":
+    case "open-file":
+      return handleHandoff(request, url.origin, root, route, launcher);
+    case "artifact":
+      return handleArtifactApi(request, url, root, env, "", projectHref(project));
+    case "artifact/raw":
+      return handleArtifactApi(request, url, root, env, "raw", projectHref(project));
+    case "artifact/parquet":
+      return handleArtifactApi(request, url, root, env, "parquet", projectHref(project));
+    case "artifact/gpkg":
+      return handleArtifactApi(request, url, root, env, "gpkg", projectHref(project));
+    case "timeline": {
+      if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Timeline", "GET");
+      if (url.search !== "") return errorResponse(400, "INVALID_QUERY", "The Timeline accepts no query parameters");
+      const timeline = readProjectTimeline(root);
+      return Response.json(TimelineSchema.parse(timeline), { headers: JSON_HEADERS });
     }
-    return Response.json(ViewerArtifactSchema.parse(artifact), { headers: JSON_HEADERS });
+    case "star-map": {
+      if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Star-Map", "GET");
+      const query = StarMapQuerySchema.safeParse(uniqueQuery(url.searchParams));
+      if (!query.success) return errorResponse(400, "INVALID_QUERY", "Supply at most one Delivery folder or Current Slot as focus");
+      const graph = readStarMap(root, query.data.focus);
+      if (graph === undefined) {
+        return query.data.focus?.startsWith("slot:")
+          ? errorResponse(404, "SLOT_NOT_FOUND", "Focused Current Slot or its target Package not found")
+          : errorResponse(404, "DELIVERY_NOT_FOUND", "Focused Delivery not found");
+      }
+      return Response.json(StarMapSchema.parse(graph), { headers: JSON_HEADERS });
+    }
+    default:
+      return errorResponse(404, "NOT_FOUND", "No Viewer route matches this URL");
   }
-  if (artifact.format !== (gpkg ? "gpkg" : "parquet")) {
-    return errorResponse(415, "FORMAT_NOT_SUPPORTED", gpkg ? "Expected a GeoPackage" : "Expected a Parquet artifact");
-  }
-  const worker = await previewWorkerBundle(gpkg ? "geopackage" : "parquet");
-  const layer = url.searchParams.get("layer");
-  const json = await runPreviewWorker(worker, layer === null ? { absolute } : { absolute, layer }, request.signal);
-  return new Response(json, { headers: { ...JSON_HEADERS, "Content-Type": "application/json; charset=utf-8" } });
 }
 
 export function startViewer({
-  projectDir, port = 0, launcher = launchWithOs, env = process.env, fetchTianditu = fetch,
-}: ViewerOptions): Bun.Server<undefined> {
-  const root = fs.realpathSync(projectDir);
-  if (!fs.statSync(root).isDirectory()) throw new Error("The Viewer requires a Project directory");
-  assertNotFrozenLegacy([root], projectDir);
+  defaultRoot, projectDir, port = 0, launcher = launchWithOs, env = process.env, fetchTianditu = fetch,
+}: ViewerOptions): { server: Bun.Server<undefined>; entryUrl: URL } {
+  const catalog = createProjectCatalog(defaultRoot, projectDir);
   const tianditu = createTianditu(env.TIANDITU_API_KEY, fetchTianditu);
-  return Bun.serve({
+  const server = Bun.serve<undefined>({
     hostname: "127.0.0.1",
     port,
+    reusePort: false,
+    id: null,
     maxRequestBodySize: 64 * 1024,
     async fetch(request, server) {
-      if (request.headers.get("Host") !== server.url.host) {
+      const url = new URL(request.url);
+      if (request.headers.get("Host") !== server.url.host || url.origin !== server.url.origin) {
         return errorResponse(403, "HOST_FORBIDDEN", "Use the active loopback Viewer address");
       }
-      const url = new URL(request.url);
       try {
         switch (url.pathname) {
-          case "/api/open-explorer":
-            return await handleHandoff(request, server.url.origin, root, "open-explorer", launcher);
-          case "/api/open-file":
-            return await handleHandoff(request, server.url.origin, root, "open-file", launcher);
-          case "/api/artifact":
-          case "/api/artifact/raw":
-          case "/api/artifact/parquet":
-          case "/api/artifact/gpkg":
-            return await handleArtifact(request, url, root, env);
+          case "/":
+            return await serveViewerPage(request);
+          case "/api/projects":
+            if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Project index", "GET");
+            if (url.search !== "") return errorResponse(400, "INVALID_QUERY", "The Project index accepts no query parameters");
+            return Response.json(ViewerProjectsSchema.parse({ projects: catalog.list() }), { headers: JSON_HEADERS });
           case "/api/tianditu":
           case "/api/tianditu/tile": {
             if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the basemap", "GET");
@@ -198,27 +192,29 @@ export function startViewer({
             const tile = await tianditu.tile(query.data, server.url.href, request.signal);
             return tile ?? errorResponse(503, "TIANDITU_UNAVAILABLE", "Basemap tiles are unavailable; vector data is unaffected");
           }
-          case "/api/timeline": {
-            if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Timeline", "GET");
-            if (url.search !== "") return errorResponse(400, "INVALID_QUERY", "The Timeline accepts no query parameters");
-            const timeline = readProjectTimeline(root);
-            return Response.json(TimelineSchema.parse(timeline), { headers: JSON_HEADERS });
-          }
-          case "/api/star-map": {
-            if (request.method !== "GET") return errorResponse(405, "METHOD_NOT_ALLOWED", "Use GET for the Star-Map", "GET");
-            const query = StarMapQuerySchema.safeParse(uniqueQuery(url.searchParams));
-            if (!query.success) return errorResponse(400, "INVALID_QUERY", "Supply at most one Delivery folder or Current Slot as focus");
-            const graph = readStarMap(root, query.data.focus);
-            if (graph === undefined) {
-              return query.data.focus?.startsWith("slot:")
-                ? errorResponse(404, "SLOT_NOT_FOUND", "Focused Current Slot or its target Package not found")
-                : errorResponse(404, "DELIVERY_NOT_FOUND", "Focused Delivery not found");
+          default: {
+            const match = /^(\/api)?\/p\/([^/]+)\/(.*)$/.exec(url.pathname);
+            const segment = match?.[2];
+            const route = match?.[3];
+            if (segment === undefined || route === undefined) {
+              return (await serveViewerAsset(request, url.pathname))
+                ?? errorResponse(404, "NOT_FOUND", "No Viewer route matches this URL");
             }
-            return Response.json(StarMapSchema.parse(graph), { headers: JSON_HEADERS });
+            let project: string;
+            try {
+              project = decodeURIComponent(segment);
+            } catch {
+              return errorResponse(404, "PROJECT_NOT_FOUND", "This Project is not available in the Viewer");
+            }
+            const root = catalog.resolve(project);
+            if (root === undefined) return errorResponse(404, "PROJECT_NOT_FOUND", "This Project is not available in the Viewer");
+            if (match?.[1] !== undefined) return await handleProjectApi(request, url, root, project, route, env, launcher);
+            if (route === "") return await serveViewerPage(request);
+            if (route.startsWith("artifacts/")) {
+              return await handlePackageArtifact(request, url, root, env, projectHref(project), route.slice("artifacts/".length));
+            }
+            return errorResponse(404, "NOT_FOUND", "No Viewer route matches this URL");
           }
-          default:
-            return (await serveViewerAsset(request, url.pathname))
-              ?? errorResponse(404, "NOT_FOUND", "No Viewer route matches this URL");
         }
       } catch (error) {
         if (error instanceof ViewerPathError) return errorResponse(error.status, "INVALID_TARGET", error.message);
@@ -232,4 +228,5 @@ export function startViewer({
       }
     },
   });
+  return { server, entryUrl: new URL(catalog.selected === undefined ? "/" : projectHref(catalog.selected), server.url) };
 }

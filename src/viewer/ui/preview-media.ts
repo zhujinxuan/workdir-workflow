@@ -46,7 +46,7 @@ export async function mountMedia(
   signal.addEventListener("abort", aborted, { once: true });
   try {
     signal.throwIfAborted();
-    // Use the raw URL for HTML: its own CSP restricts access to APIs and relative resources.
+    // HTML uses the response URL so its CSP applies and relative image paths keep their base.
     media.src = source;
     mount.append(media);
     await promise;

@@ -17,3 +17,9 @@ Status: accepted (2026-12-06, workdir-pkg-v5 specification & decision record 08;
 - Disk bloat from repeated raw-data copies across Cases and Projects is eliminated via hardlinked `Source` blobs and mirror-verified dehydration, while Deliveries remain self-contained and offline-readable.
 - Human analysts gain a calm, delivery-first Star-Map + Timeline + 3-tier non-blocking preview Viewer without reintroducing a background service, dual mutation path, or SQLite event store.
 - All v5 persisted files, configs, CLI `--json` envelopes, and Viewer HTTP payloads are boundary-validated by strict Zod schemas under strict TypeScript compilation.
+
+## Multi-Project Viewer
+
+`view` and `project view` start the same foreground Viewer. One loopback port serves the `/` index and `/p/<project>/` Project URLs. The configured workdirs root is rediscovered on refresh; a legacy selection outside that scan stays viewable by itself. A requested port is exact, not a rendezvous with another process. There is no daemon, instance registry, or port fallback.
+
+Sealed output URLs identify both Package Identity and the physical Case Store copy, so a report and its relative images share a directory without choosing an arbitrary copy. The HTML sandbox remains opaque and restricts image sources to that copy. Only image subresource responses from the dedicated sealed-output route relax `Cross-Origin-Resource-Policy` so that the opaque iframe can display them; no CORS access is granted.

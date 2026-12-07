@@ -33,17 +33,17 @@ function digest(data: Uint8Array): string {
 }
 
 async function withProject(
-  run: (fixture: { tmp: string; project: string; start: (options?: Omit<ViewerOptions, "projectDir">) => URL }) => Promise<void>,
+  run: (fixture: { tmp: string; project: string; start: (options?: Omit<ViewerOptions, "defaultRoot" | "projectDir">) => URL }) => Promise<void>,
 ) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-previews-"));
   const project = path.join(tmp, "workdirs", "project");
-  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(path.join(project, "registry"), { recursive: true });
   const servers: Bun.Server<undefined>[] = [];
   try {
     await run({ tmp, project, start(options) {
-      const server = startViewer({ projectDir: project, env: {}, ...options });
+      const { server, entryUrl } = startViewer({ projectDir: project, env: {}, ...options });
       servers.push(server);
-      return server.url;
+      return entryUrl;
     } });
   } finally {
     await Promise.all(servers.map((server) => server.stop(true)));
@@ -51,14 +51,18 @@ async function withProject(
   }
 }
 
+function projectApi(entryUrl: URL, route: string): URL {
+  return new URL(`/api${entryUrl.pathname}${route}`, entryUrl);
+}
+
 function endpoint(base: URL, route: string, relative: string): URL {
-  const url = new URL(route, base);
+  const url = projectApi(base, route);
   url.searchParams.set("path", relative);
   return url;
 }
 
-const raw = (base: URL, file: string) => endpoint(base, "/api/artifact/raw", file);
-const info = (base: URL, file: string) => endpoint(base, "/api/artifact", file);
+const raw = (base: URL, file: string) => endpoint(base, "artifact/raw", file);
+const info = (base: URL, file: string) => endpoint(base, "artifact", file);
 
 async function errorCode(response: Response): Promise<string> {
   return ViewerErrorSchema.parse(await response.json()).error.code;
@@ -159,7 +163,7 @@ test("caps HTML and PDF even through Range, exposes Tier 3 metadata and sandboxe
       fs.truncateSync(write(project, relative, "x"), limit + 1);
     }
     fs.truncateSync(write(project, "long.txt", "\uFEFFprefix"), 512 * 1024 + 10);
-    write(project, "report.html", "<script>parent.fetch('/api/open-file')</script>");
+    write(project, "report.html", "<script>parent.fetch('/api/p/project/open-file')</script>");
     write(project, "vector.svg", '<svg xmlns="http://www.w3.org/2000/svg"><script>fetch("/")</script></svg>');
     write(project, "report.pdf", "%PDF-1.7\n");
     write(project, "report.xlsx", "abc");
@@ -196,7 +200,7 @@ test("caps HTML and PDF even through Range, exposes Tier 3 metadata and sandboxe
       expect(csp).toContain("default-src 'none'");
       expect(await response.text()).toContain("<script>");
     }
-    const handoff = await fetch(new URL("/api/open-file", base), {
+    const handoff = await fetch(projectApi(base, "open-file"), {
       method: "POST", headers: { Origin: "null", "Content-Type": "application/json" },
       body: JSON.stringify({ path: "report.html" }),
     });
@@ -214,7 +218,7 @@ test("refuses traversal, duplicate parameters, external junctions and frozen wor
     write(project, "legacy/workdir-dag.yaml", "version: 4");
     write(project, "legacy/page.html", "legacy");
     const base = start();
-    for (const route of ["/api/artifact", "/api/artifact/raw", "/api/artifact/parquet", "/api/artifact/gpkg"]) {
+    for (const route of ["artifact", "artifact/raw", "artifact/parquet", "artifact/gpkg"]) {
       for (const malicious of ["../outside/secret.html", path.join(outside, "secret.html"), "x\\..\\secret.html", "page.html:stream"]) {
         expect((await fetch(endpoint(base, route, malicious))).status).toBe(400);
       }
@@ -246,7 +250,7 @@ test("reads a ZSTD Parquet footer by byte range and exposes separate Arrow and T
     expect(trailer.headers.get("Content-Range")).toBe("bytes 800-807/808");
     expect([...await trailer.bytes()]).toEqual([241, 1, 0, 0, 80, 65, 82, 49]);
 
-    const response = await fetch(endpoint(base, "/api/artifact/parquet", "dual.parquet"));
+    const response = await fetch(endpoint(base, "artifact/parquet", "dual.parquet"));
     expect(response.status).toBe(200);
     const preview = ViewerParquetSchema.parse(await response.json());
     expect(preview.rowCount).toBe("150");
@@ -261,10 +265,10 @@ test("reads a ZSTD Parquet footer by byte range and exposes separate Arrow and T
     expect(preview.rows[0]).toEqual({ i: 0 });
     expect(preview.rows[99]).toEqual({ i: 99 });
 
-    const malformed = await fetch(endpoint(base, "/api/artifact/parquet", "broken.parquet"));
+    const malformed = await fetch(endpoint(base, "artifact/parquet", "broken.parquet"));
     expect(malformed.status).toBe(422);
     expect(await errorCode(malformed)).toBe("PREVIEW_READ_FAILED");
-    expect((await fetch(new URL("/api/timeline", base))).status).toBe(200);
+    expect((await fetch(projectApi(base, "timeline"))).status).toBe(200);
   });
 });
 
@@ -320,7 +324,7 @@ test("reads a real WAL GeoPackage immutably, reprojects and truncates the GeoJSO
     expect([...fs.readFileSync(gpkg).subarray(18, 20)]).toEqual([2, 2]);
     const before = snapshot(project);
     const base = start();
-    const url = endpoint(base, "/api/artifact/gpkg", name);
+    const url = endpoint(base, "artifact/gpkg", name);
     url.searchParams.set("layer", "plots");
     const response = await fetch(url);
     expect(response.status).toBe(200);
@@ -443,7 +447,7 @@ test("reads a dehydrated Source from verified backing bytes without rehydrating 
     expect(mirrorRange.status).toBe(206);
     expect(await mirrorRange.text()).toBe("A,2");
     expect(await (await fetch(info(base, relative))).json()).toMatchObject({ format: "csv", sha256: output.sha256 });
-    const handoff = await fetch(new URL("/api/open-file", base), {
+    const handoff = await fetch(projectApi(base, "open-file"), {
       method: "POST", headers: { "Content-Type": "application/json", Origin: base.origin }, body: JSON.stringify({ path: relative }),
     });
     expect(handoff.status).toBe(404);
