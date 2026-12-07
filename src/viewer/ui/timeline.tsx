@@ -35,6 +35,13 @@ type TimelineEntry =
   | { kind: "chapter"; date: string; chapter: Chapter }
   | { kind: "delivery"; date: string; timestamp: number; delivery: Delivery };
 
+type DispatchPosition = {
+  left: string;
+  top: string;
+  bottom: string;
+  "--dispatch-available-height": string | undefined;
+};
+
 const naturalOrder = new Intl.Collator("en", { numeric: true });
 const TABS: readonly { id: TimelineTab; label: string }[] = [
   { id: "dispatched", label: "已发送" }, { id: "slots", label: "当前基线" }, { id: "all", label: "全部" },
@@ -168,13 +175,19 @@ export function Timeline({
   const hovered = useRef<string | null>(null);
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [popover, sendPopover] = useReducer(reducePopover, initialPopover);
-  const [position, setPosition] = useState<{ left: number; top: number }>();
+  const [position, setPosition] = useState<DispatchPosition>();
   const expiry = useRef<number | null>(null);
   const rail = useRef<HTMLElement>(null);
   const lastJump = useRef<TimelineProps["jumpTo"]>(null);
-  const anchor = useRef<HTMLLIElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
+  const pointer = useRef<{
+    x: number;
+    y: number;
+    dismissed: boolean;
+    badge: HTMLButtonElement | null;
+    bubble: HTMLDivElement | null;
+  }>({ x: NaN, y: NaN, dismissed: false, badge: null, bubble: null });
   const openFolder = collapsed || popover.folder === null || !visibleFolders.has(popover.folder) ? null : popover.folder;
 
   const cancelExpiry = useCallback(() => {
@@ -182,9 +195,12 @@ export function Timeline({
     expiry.current = null;
   }, []);
 
-  function scheduleExpiry() {
-    if (openFolder === null || popover.pinned) return;
-    cancelExpiry();
+  function scheduleExpiry(focusTarget: EventTarget | null = document.activeElement) {
+    if (openFolder === null || popover.pinned || expiry.current !== null) return;
+    const badge = trigger.current;
+    const bubble = dialog.current;
+    if (badge && pointer.current.badge === badge) return;
+    if (bubble && (pointer.current.bubble === bubble || (focusTarget instanceof Node && bubble.contains(focusTarget)))) return;
     const { revision } = popover;
     expiry.current = window.setTimeout(() => {
       expiry.current = null;
@@ -192,9 +208,22 @@ export function Timeline({
     }, POPOVER_GRACE_MS);
   }
 
+  function trackPointer(event: PointerEvent) {
+    if (event.pointerType === "touch") return;
+    const last = pointer.current;
+    if (last.x !== event.clientX || last.y !== event.clientY) {
+      last.x = event.clientX;
+      last.y = event.clientY;
+      last.dismissed = false;
+    }
+  }
+
   const closePopover = useCallback((returnFocus: boolean) => {
-    cancelExpiry();
+    // Removing the bubble can expose a badge under the stationary pointer.
+    pointer.current.dismissed = true;
+    pointer.current.bubble = null;
     if (returnFocus) trigger.current?.focus({ preventScroll: true });
+    cancelExpiry();
     sendPopover({ type: "close" });
   }, [cancelExpiry, sendPopover]);
 
@@ -235,29 +264,43 @@ export function Timeline({
 
   useLayoutEffect(() => {
     if (openFolder === null) return;
-    function placeDialog() {
-      if (!anchor.current || !dialog.current) return;
-      const row = anchor.current.getBoundingClientRect();
-      const width = dialog.current.offsetWidth;
-      const height = dialog.current.offsetHeight;
-      const gap = 8;
-      const maxLeft = window.innerWidth - gap - width;
-      const maxTop = window.innerHeight - gap - height;
-      const beside = row.right + gap <= maxLeft || row.left - gap - width >= gap;
-      const left = beside
-        ? row.right + gap <= maxLeft ? row.right + gap : row.left - gap - width
-        : row.left;
-      const top = beside ? row.top : row.bottom + gap <= maxTop ? row.bottom + gap : row.top - gap - height;
-      const x = Math.max(gap, Math.min(left, maxLeft));
-      const y = Math.max(gap, Math.min(top, maxTop));
-      setPosition((last) => last?.left === x && last.top === y ? last : { left: x, top: y });
-    }
-    placeDialog();
-    window.addEventListener("resize", placeDialog);
-    window.addEventListener("scroll", placeDialog, true);
+    const badge = trigger.current;
+    const bubble = dialog.current;
+    if (!badge || !bubble) return;
+    const place = () => {
+      const rect = badge.getBoundingClientRect();
+      const margin = 8;
+      const gap = 4;
+      const width = bubble.offsetWidth;
+      const viewportHeight = window.innerHeight;
+      const maxLeft = window.innerWidth - margin - width;
+      const right = rect.right + gap;
+      const left = rect.left - gap - width;
+      const side = right <= maxLeft ? right : left >= margin ? left : undefined;
+      const x = `${side ?? Math.max(margin, Math.min(rect.left, maxLeft))}px`;
+      const belowStart = Math.max(margin, rect.bottom + gap);
+      const aboveEnd = Math.min(viewportHeight - margin, rect.top - gap);
+      const above = aboveEnd - margin;
+      const below = viewportHeight - margin - belowStart;
+      const placeBelow = below >= above;
+      const top = side !== undefined
+        ? `${Math.max(margin, Math.min(rect.top, viewportHeight - margin - bubble.offsetHeight))}px`
+        : placeBelow ? `${belowStart}px` : "auto";
+      const bottom = side !== undefined || placeBelow ? "auto" : `${viewportHeight - aboveEnd}px`;
+      const available = side !== undefined ? undefined : `${Math.max(0, placeBelow ? below : above)}px`;
+      setPosition((last) => last?.left === x && last.top === top && last.bottom === bottom &&
+          last["--dispatch-available-height"] === available
+        ? last : { left: x, top, bottom, "--dispatch-available-height": available });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(bubble);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
     return () => {
-      window.removeEventListener("resize", placeDialog);
-      window.removeEventListener("scroll", placeDialog, true);
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
     };
   }, [openFolder, chapter, entries]);
 
@@ -280,7 +323,8 @@ export function Timeline({
   }, [collapsed, jumpTo, tab, visibleFolders]);
 
   return (
-    <aside class="viewer-timeline" ref={rail} data-collapsed={collapsed} aria-label="Project Timeline">
+    <aside class="viewer-timeline" ref={rail} data-collapsed={collapsed} aria-label="Project Timeline"
+      onPointerMove={trackPointer} onPointerLeave={trackPointer}>
       <header class="timeline-header">
         {!collapsed && <h2>Timeline</h2>}
         <button
@@ -403,19 +447,13 @@ export function Timeline({
                     data-delivery-folder={folder}
                     data-selected={checked}
                     data-highlighted={highlighted.has(folder)}
-                    ref={open ? anchor : null}
                     onPointerEnter={(event) => {
                       if (event.pointerType === "touch") return;
                       hoverDelivery(folder);
-                      if (dispatches.length > 0 && !popover.pinned) {
-                        cancelExpiry();
-                        sendPopover({ type: "enter", folder });
-                      }
                     }}
                     onPointerLeave={(event) => {
                       if (event.pointerType === "touch") return;
                       hoverDelivery(null);
-                      if (open && !dialog.current?.contains(document.activeElement)) scheduleExpiry();
                     }}
                   >
                     <DeliveryChoice delivery={delivery} checked={checked} onDelivery={onDelivery} />
@@ -432,7 +470,25 @@ export function Timeline({
                           aria-expanded={open}
                           aria-pressed={open && popover.pinned}
                           title="Click to pin dispatch history"
+                          onPointerEnter={(event) => {
+                            if (event.pointerType === "touch") return;
+                            trackPointer(event);
+                            pointer.current.badge = event.currentTarget;
+                            if (pointer.current.dismissed || popover.pinned) return;
+                            cancelExpiry();
+                            sendPopover({ type: "enter", folder });
+                          }}
+                          onPointerLeave={(event) => {
+                            if (event.pointerType === "touch") return;
+                            trackPointer(event);
+                            if (pointer.current.badge === event.currentTarget) pointer.current.badge = null;
+                            if (open) scheduleExpiry();
+                          }}
                           onClick={() => {
+                            if (open && popover.pinned) {
+                              closePopover(false);
+                              return;
+                            }
                             cancelExpiry();
                             sendPopover({ type: "pin", folder });
                           }}
@@ -453,17 +509,24 @@ export function Timeline({
                         role="dialog"
                         aria-labelledby={dialogTitleId}
                         tabIndex={-1}
-                        onPointerEnter={cancelExpiry}
-                        onFocusIn={cancelExpiry}
-                        onFocusOut={(event) => {
-                          if (hovered.current !== folder && !(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
-                            scheduleExpiry();
-                          }
+                        onPointerEnter={(event) => {
+                          if (event.pointerType === "touch") return;
+                          trackPointer(event);
+                          pointer.current.bubble = event.currentTarget;
+                          cancelExpiry();
                         }}
+                        onPointerLeave={(event) => {
+                          if (event.pointerType === "touch") return;
+                          trackPointer(event);
+                          if (pointer.current.bubble === event.currentTarget) pointer.current.bubble = null;
+                          scheduleExpiry();
+                        }}
+                        onFocusIn={cancelExpiry}
+                        onFocusOut={(event) => scheduleExpiry(event.relatedTarget)}
                       >
                         <header class="timeline-dispatch-header">
                           <strong id={dialogTitleId}>Dispatch history · {delivery.title}</strong>
-                          <button type="button" aria-label="Close dispatch history" onClick={() => closePopover(true)}>×</button>
+                          <button type="button" onClick={() => closePopover(true)}>Collapse</button>
                         </header>
                         <button type="button" onClick={() => openExplorer(delivery.deliverablePath)}>Open deliverable/</button>
                         <DispatchRecords delivery={delivery} openExplorer={openExplorer} />

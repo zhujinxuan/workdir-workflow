@@ -96,12 +96,12 @@ async function getProjectNames(entryUrl: URL): Promise<string[]> {
   return ViewerProjectsSchema.parse(await getJson(new URL("/api/projects", entryUrl))).projects;
 }
 
-function launchViewerCli(args: string[], cwd: string, config: string) {
+function launchViewerCli(args: string[], cwd: string, env: Readonly<Record<string, string | undefined>> = {}) {
   let stdout = "";
   let stderr = "";
   const ready = Promise.withResolvers<void>();
-  const execution = runWpkgCli([...args, "--config", config, "--json"], {
-    cwd, streams: {
+  const execution = runWpkgCli([...args, "--json"], {
+    cwd, env, streams: {
       stdout: { write: (line) => { stdout += line; ready.resolve(); } },
       stderr: { write: (line) => { stderr += line; } },
     },
@@ -628,15 +628,15 @@ test("sealed HTML and relative images use the exact Package copy URL without rel
   }
 });
 
-test("view prints the index URL on the requested port and refuses an occupied port", async () => {
+test.serial("view prints the index URL on the requested port and refuses an occupied port", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-port-"));
   try {
     const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot: path.join(root, "workdirs") }));
     const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const port = occupied.url.port;
-    const args = ["view", "--port", port];
+    const args = ["view", "--port", port, "--config", config];
     try {
-      const blocked = launchViewerCli(args, root, config);
+      const blocked = launchViewerCli(args, root);
       try {
         await blocked.ready;
         expect(blocked.output().envelope.ok).toBe(false);
@@ -649,7 +649,7 @@ test("view prints the index URL on the requested port and refuses an occupied po
       await occupied.stop(true);
     }
 
-    const running = launchViewerCli(args, root, config);
+    const running = launchViewerCli(args, root);
     try {
       await running.ready;
       const { envelope } = running.output();
@@ -666,7 +666,71 @@ test("view prints the index URL on the requested port and refuses an occupied po
   }
 });
 
-test("project view isolates an explicit external Project of the same name and stops on signal", async () => {
+test.serial("both Viewer commands resolve and validate the port with flag, environment, then config dotenv precedence", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-port-policy-"));
+  try {
+    const cwd = path.join(root, "cwd");
+    write(cwd, ".env", "WPKG_VIEWER_PORT=wrong-directory\n");
+    const defaultRoot = path.join(root, "workdirs");
+    write(defaultRoot, "example/registry/.keep", "");
+    const configDir = path.join(root, "config");
+    const config = write(configDir, "viewer.json", JSON.stringify({ defaultRoot }));
+
+    const reservationOptions = { hostname: "127.0.0.1", port: 0, fetch: () => new Response() };
+    const dotenvReservation = Bun.serve(reservationOptions);
+    const dotenvPort = dotenvReservation.url.port;
+    let overridePort: string;
+    try {
+      const overrideReservation = Bun.serve(reservationOptions);
+      overridePort = overrideReservation.url.port;
+      await overrideReservation.stop(true);
+    } finally {
+      await dotenvReservation.stop(true);
+    }
+
+    const cases = [
+      { name: "adjacent dotenv", dotenv: dotenvPort, expectedPort: dotenvPort },
+      { name: "environment overrides dotenv", dotenv: dotenvPort, environment: overridePort, expectedPort: overridePort },
+      { name: "flag overrides invalid lower values", dotenv: "1e3", environment: "invalid", flag: overridePort, expectedPort: overridePort },
+      { name: "invalid environment shadows valid dotenv", dotenv: dotenvPort, environment: "" },
+      { name: "invalid dotenv", dotenv: "1e3" },
+    ];
+    for (const route of [
+      { command: "view", args: ["view", "--config", config], env: {}, pathname: "/" },
+      { command: "project view", args: ["project", "view", "example"], env: { WPKG_CONFIG: config }, pathname: "/p/example/" },
+    ]) {
+      for (const { name, dotenv, environment, flag, expectedPort } of cases) {
+        write(configDir, ".env", `WPKG_VIEWER_PORT=${dotenv}\n`);
+        const args = flag === undefined ? route.args : [...route.args, "--port", flag];
+        const env = environment === undefined ? route.env : { ...route.env, WPKG_VIEWER_PORT: environment };
+        const cli = launchViewerCli(args, cwd, env);
+        const scenario = `${route.command}: ${name}`;
+        try {
+          await cli.ready;
+          const { envelope } = cli.output();
+          if (expectedPort === undefined) {
+            expect(envelope, scenario).toMatchObject({
+              ok: false, exitCode: 2, error: { code: "INVALID_VIEWER_PORT" },
+            });
+            expect(await cli.execution, scenario).toBe(2);
+          } else {
+            expect(envelope.ok, scenario).toBe(true);
+            const url = ViewerSessionSchema.parse(envelope.data).url;
+            expect(url, scenario).toBe(`http://127.0.0.1:${expectedPort}${route.pathname}`);
+            expect(await getProjectNames(new URL(url)), scenario).toEqual(["example"]);
+          }
+        } finally {
+          process.emit("SIGTERM", "SIGTERM");
+          await cli.execution;
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.serial("project view isolates an explicit external Project of the same name and stops on signal", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wpkg-viewer-cli-"));
   try {
     const defaultRoot = path.join(root, "workdirs");
@@ -677,7 +741,7 @@ test("project view isolates an explicit external Project of the same name and st
     write(project, "registry/.keep", "");
     write(project, "notes.md", "explicit Project");
     const config = write(root, "wpkg.config.json", JSON.stringify({ defaultRoot }));
-    const { execution, ready, output } = launchViewerCli(["project", "view", project], project, config);
+    const { execution, ready, output } = launchViewerCli(["project", "view", project, "--config", config], project);
     try {
       await ready;
       const { envelope, stderr } = output();

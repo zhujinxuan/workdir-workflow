@@ -439,7 +439,7 @@
   left: .5rem;
   box-sizing: border-box;
   width: min(23rem, calc(100vw - 1rem));
-  max-height: min(26rem, calc(100dvh - 1rem));
+  max-height: min(26rem, var(--dispatch-available-height, calc(100dvh - 1rem)));
   overflow: auto;
   padding: .65rem;
   color: var(--ink);
