@@ -8,9 +8,10 @@ const SHA256 = `sha256:${HEX}`;
 const BYTES = "managed fixture bytes\n";
 const SIZE = 22;
 const OBJECT_PATH = `/wpkg-test/wpkg-blobs/sha256/8b/3a/${HEX}`;
+const RECORD_PATH = `/wpkg-test/wpkg-blobs/locations/sha256/${HEX}.json`;
 const LOCATION = { kind: "store", store: "managed", path: `sha256/8b/3a/${HEX}` };
 
-test("reads a managed blob by full digest in a single exact GET with no workdirs", async () => {
+test("reads the exact managed key when no shared record exists and no workdirs are available", async () => {
   const fixture = startBlobRemoteFixture();
   try {
     fixture.setObject(OBJECT_PATH, BYTES);
@@ -23,7 +24,7 @@ test("reads a managed blob by full digest in a single exact GET with no workdirs
         destination: path.join(fixture.dir, "restored.bin"), attempts: [] },
     });
     expect(readFileSync(path.join(fixture.dir, "restored.bin"), "utf8")).toBe(BYTES);
-    expect(fixture.requests).toEqual([{ method: "GET", path: OBJECT_PATH }]);
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH }]);
     expect(readdirSync(fixture.dir).sort()).toEqual(["restored.bin", "wpkg.config.json"]);
   } finally {
     await fixture.close();
@@ -52,7 +53,8 @@ test("explicit verify reads RustFS again without publishing or relying on prior 
       },
     });
     expect(fixture.requests).toEqual([
-      { method: "GET", path: OBJECT_PATH }, { method: "GET", path: OBJECT_PATH },
+      { method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH },
+      { method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH },
     ]);
     expect(readdirSync(fixture.dir)).toEqual(["wpkg.config.json"]);
   } finally {
@@ -77,7 +79,8 @@ test("signed requests preserve literal key segments and do not inherit ambient s
       AWS_SESSION_TOKEN: "unrelated-aws-token", S3_SESSION_TOKEN: "unrelated-s3-token",
     });
     expect(result.exitCode).toBe(0);
-    expect(fixture.requests).toEqual([{ method: "GET", path: exactPath }]);
+    const exactRecord = RECORD_PATH.replace("/wpkg-blobs/", "/wpkg%20%23%3F%20%252e%252e/");
+    expect(fixture.requests).toEqual([{ method: "GET", path: exactRecord }, { method: "GET", path: exactPath }]);
   } finally {
     await fixture.close();
   }
@@ -101,6 +104,7 @@ test("failed blobs do not affect a separately delivered blob and can be retried 
   const fixture = startBlobRemoteFixture();
   const other = "652cbe25429713679a00e4015f44dc6df62f8fcf98c7e7c2ce909cb1d2a03919";
   const otherPath = `/wpkg-test/wpkg-blobs/sha256/65/2c/${other}`;
+  const otherRecord = `/wpkg-test/wpkg-blobs/locations/sha256/${other}.json`;
   const read = ["blob", "read", other, "--to", "second.bin"];
   try {
     fixture.setObject(OBJECT_PATH, BYTES);
@@ -134,7 +138,9 @@ test("failed blobs do not affect a separately delivered blob and can be retried 
     expect((await fixture.run(read)).exitCode).toBe(0);
 
     expect(fixture.requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
-      `GET ${OBJECT_PATH}`, `GET ${otherPath}`, `GET ${otherPath}`, `GET ${otherPath}`, `GET ${otherPath}`,
+      `GET ${RECORD_PATH}`, `GET ${OBJECT_PATH}`,
+      `GET ${otherRecord}`, `GET ${otherPath}`, `GET ${otherRecord}`, `GET ${otherPath}`,
+      `GET ${otherRecord}`, `GET ${otherPath}`, `GET ${otherRecord}`, `GET ${otherPath}`,
     ]);
     expect(readFileSync(path.join(fixture.dir, "first.bin"), "utf8")).toBe(BYTES);
     expect(readFileSync(path.join(fixture.dir, "second.bin"), "utf8")).toBe("second fixture bytes\n");
@@ -157,7 +163,7 @@ test("read never overwrites a destination created while it is fetching", async (
     expect(raced.envelope).toMatchObject({ ok: false, exitCode: 3, error: { code: "BLOB_DESTINATION_EXISTS" } });
     const alreadyExists = await fixture.run(args);
     expect(alreadyExists.envelope).toMatchObject({ ok: false, exitCode: 3, error: { code: "BLOB_DESTINATION_EXISTS" } });
-    expect(fixture.requests).toEqual([{ method: "GET", path: OBJECT_PATH }]);
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH }]);
     expect(readFileSync(destination, "utf8")).toBe("another writer");
     expect(readdirSync(fixture.dir).sort()).toEqual(["raced.bin", "wpkg.config.json"]);
   } finally {
@@ -172,7 +178,10 @@ test("offline RustFS is unavailable, not missing or verified", async () => {
     const result = await fixture.run(["blob", "verify", SHA256]);
     expect(result.envelope).toMatchObject({
       ok: false, exitCode: 3, error: { code: "BLOB_NOT_VERIFIED", details: {
-        sha256: SHA256, status: "not_verified", attempts: [{ location: LOCATION, status: "unavailable" }],
+        sha256: SHA256, status: "not_verified", attempts: [
+          { location: { path: `locations/sha256/${HEX}.json` }, status: "unavailable" },
+          { location: LOCATION, status: "unavailable" },
+        ],
       } },
     });
     expect(fixture.requests).toEqual([]);
@@ -190,7 +199,9 @@ test("an empty blob verifies and publishes as an empty new file", async () => {
     const result = await fixture.run(["blob", "read", hex, "--to", "empty.bin", "--size", "0"]);
     expect(result.envelope).toMatchObject({ ok: true, data: { status: "verified", size: 0 } });
     expect(readFileSync(path.join(fixture.dir, "empty.bin")).length).toBe(0);
-    expect(fixture.requests).toEqual([{ method: "GET", path: objectPath }]);
+    expect(fixture.requests).toEqual([
+      { method: "GET", path: `/wpkg-test/wpkg-blobs/locations/sha256/${hex}.json` }, { method: "GET", path: objectPath },
+    ]);
   } finally {
     await fixture.close();
   }
@@ -207,7 +218,7 @@ test("read refuses HTTP redirects and never fetches the replacement object", asy
     expect(result.envelope).toMatchObject({
       ok: false, exitCode: 3, error: { details: { attempts: [{ status: "unavailable" }] } },
     });
-    expect(fixture.requests).toEqual([{ method: "GET", path: OBJECT_PATH }]);
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH }]);
     expect(readdirSync(fixture.dir)).toEqual(["wpkg.config.json"]);
   } finally {
     await fixture.close();

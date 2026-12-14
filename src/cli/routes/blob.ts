@@ -1,7 +1,8 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
 import { localBlobCandidates } from "../../core/blob-local.ts";
 import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
-import { managedBlobLocation, requireBlobRemote, rustFsCandidate } from "../../core/blob-remote.ts";
+import { requireBlobRemote } from "../../core/blob-remote.ts";
+import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
@@ -202,9 +203,9 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const remote = requireBlobRemote(config.blobRemote);
         const { env } = this;
-        function* candidates() {
+        async function* candidates() {
           yield* localBlobCandidates(config, query);
-          yield rustFsCandidate(remote, env, managedBlobLocation(remote, query));
+          yield* rustFsBlobCandidates(remote, env, query);
         }
         const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,
@@ -232,7 +233,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
         this.advisories.push(verifyCosts);
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const remote = requireBlobRemote(config.blobRemote);
-        const result = await readBlobCandidates(query, [rustFsCandidate(remote, this.env, managedBlobLocation(remote, query))]);
+        const result = await readBlobCandidates(query, rustFsBlobCandidates(remote, this.env, query));
         return {
           data: result,
           humanText: `RustFS verified ${result.sha256} (${result.size} bytes) from ${describeBlobLocation(result.location)} at ${result.checkedAt}.`,

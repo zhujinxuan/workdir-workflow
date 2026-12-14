@@ -6,7 +6,7 @@ const EnvNameSchema = z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "Expected an 
 
 // S3 keys use literal slash-separated segments, not URL-decoded paths.
 const ObjectPathSchema = z.string().refine(value =>
-  !/[\\\x00-\x1f\x7f]/.test(value) && !/^[a-zA-Z]:/.test(value) &&
+  value.isWellFormed() && !/[\\\x00-\x1f\x7f]/.test(value) && !/^[a-zA-Z]:/.test(value) &&
   value.split("/").every(part => part !== "" && part !== "." && part !== ".."),
   "Expected an exact relative object path without empty or traversal segments",
 );
@@ -14,7 +14,7 @@ const ObjectPathSchema = z.string().refine(value =>
 export const StoreBlobLocationSchema = z.object({
   kind: z.literal("store"),
   store: StoreIdSchema,
-  path: ObjectPathSchema,
+  path: ObjectPathSchema.refine(value => !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value), "Expected a relative object path, not a URL"),
 }).strict();
 
 export type StoreBlobLocation = z.infer<typeof StoreBlobLocationSchema>;
