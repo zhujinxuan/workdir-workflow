@@ -1,4 +1,6 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
+import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
+import { managedBlobLocation, requireBlobRemote, rustFsCandidate } from "../../core/blob-remote.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
@@ -8,6 +10,23 @@ interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
   readonly case?: string | undefined;
 }
+
+interface BlobDigestFlags extends GlobalFlags {
+  readonly size?: string | undefined;
+}
+
+interface BlobReadFlags extends BlobDigestFlags {
+  readonly to: string;
+}
+
+const blobSizeFlag = {
+  kind: "parsed", parse: (value: string) => value, optional: true,
+  brief: "Expected size as an integer byte count",
+} as const;
+const digestPositional = {
+  kind: "tuple",
+  parameters: [{ brief: "Full SHA-256 (optionally prefixed by sha256:)", parse: (value: string) => value }],
+} as const;
 
 interface BlobRouteDeps {
   readonly runCommand: (
@@ -166,12 +185,64 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
   });
 
+  const readCommand = buildCommand<BlobReadFlags, [digest: string], WpkgContext>({
+    docs: { brief: "Read and verify a Source blob by digest, then publish it to a new local file" },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        size: blobSizeFlag,
+        to: { kind: "parsed", parse: (value: string) => value, brief: "New file to receive verified bytes (parent must exist)" },
+      },
+      positional: digestPositional,
+    },
+    async func(this: WpkgContext, flags, digest) {
+      await deps.runCommand(this, "blob read", async () => {
+        const query = parseBlobQuery(digest, flags.size);
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const remote = requireBlobRemote(config.blobRemote);
+        const result = await readBlobCandidates(query, [rustFsCandidate(remote, this.env, managedBlobLocation(remote, query))], {
+          destination: flags.to, cwd: this.cwd,
+        });
+        return {
+          data: result,
+          humanText: `Verified ${result.sha256} (${result.size} bytes) from ${describeBlobLocation(result.location)} at ${result.checkedAt}; wrote ${result.destination}.`,
+        };
+      });
+    },
+  });
+
+  const verifyCosts = "RustFS verification requires read permission and may incur request, retrieval, and egress fees.";
+  const verifyCommand = buildCommand<BlobDigestFlags, [digest: string], WpkgContext>({
+    docs: {
+      brief: "Read back and verify a Source blob from RustFS only (full read may incur request, retrieval, and egress fees)",
+    },
+    parameters: {
+      flags: { ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag },
+      positional: digestPositional,
+    },
+    async func(this: WpkgContext, flags, digest) {
+      await deps.runCommand(this, "blob verify", async () => {
+        const query = parseBlobQuery(digest, flags.size);
+        this.advisories.push(verifyCosts);
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const remote = requireBlobRemote(config.blobRemote);
+        const result = await readBlobCandidates(query, [rustFsCandidate(remote, this.env, managedBlobLocation(remote, query))]);
+        return {
+          data: result,
+          humanText: `RustFS verified ${result.sha256} (${result.size} bytes) from ${describeBlobLocation(result.location)} at ${result.checkedAt}.`,
+        };
+      });
+    },
+  });
+
   return buildRouteMap({
     routes: {
       push: pushCommand,
       pull: pullCommand,
       prune: pruneCommand,
       status: statusCommand,
+      read: readCommand,
+      verify: verifyCommand,
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
   });

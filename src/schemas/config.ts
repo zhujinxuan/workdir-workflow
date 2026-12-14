@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BlobRemoteConfigSchema } from "./blob-remote.ts";
 
 export const DEFAULT_BLOB_CACHE_BUDGET_BYTES = 10 * 1024 * 1024 * 1024;
 
@@ -45,6 +46,7 @@ export const WpkgConfigSchema = z
     repos: z.record(z.string().min(1), z.string().min(1)).optional(),
     blobCache: BlobCacheConfigSchema.optional(),
     mirrors: MirrorConfigSchema.optional(),
+    blobRemote: BlobRemoteConfigSchema.optional(),
   })
   .strict();
 

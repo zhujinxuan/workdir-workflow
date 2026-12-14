@@ -1,0 +1,171 @@
+import { lstat, mkdtemp, open, realpath, rm, type FileHandle } from "node:fs/promises";
+import path from "node:path";
+import type { StoreBlobLocation } from "../schemas/blob-remote.ts";
+import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
+import { Sha256PrefixedSchema, type Sha256Prefixed } from "../schemas/package.ts";
+import { publishArchiveNoReplace } from "./archive-publication.ts";
+import { WpkgError } from "./exit.ts";
+import { assertNotFrozenLegacy } from "./freeze.ts";
+
+export interface BlobQuery {
+  readonly sha256: Sha256Prefixed;
+  readonly size?: number;
+}
+
+export function parseBlobQuery(digest: string, sizeFlag?: string): BlobQuery {
+  const parsed = Sha256PrefixedSchema.safeParse(digest.startsWith("sha256:") ? digest : `sha256:${digest}`);
+  if (!parsed.success) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_BLOB_DIGEST", "Expected a full, 64-character lowercase SHA-256 digest (optionally prefixed by sha256:).");
+  }
+  if (sizeFlag === undefined) return { sha256: parsed.data };
+  const size = Number(sizeFlag);
+  if (!/^\d+$/.test(sizeFlag) || !Number.isSafeInteger(size)) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_BLOB_SIZE", "Expected --size to be a nonnegative integer byte count within JavaScript's safe integer range.");
+  }
+  return { sha256: parsed.data, size };
+}
+
+export type BlobLocation = StoreBlobLocation;
+export interface BlobCandidate {
+  readonly location: BlobLocation;
+  readonly open: () => Promise<ReadableStream<Uint8Array>>;
+}
+
+export class BlobSourceError extends Error {
+  constructor(readonly status: "missing" | "forbidden" | "unavailable" | "invalid_location" | "corrupt" | "read_error", reason: string) {
+    super(reason);
+  }
+}
+
+interface BlobReadFailure {
+  readonly location: BlobLocation;
+  readonly status: BlobSourceError["status"];
+  readonly reason: string;
+}
+
+export function describeBlobLocation(location: BlobLocation): string {
+  return `${location.store}:${location.path}`;
+}
+
+async function exists(filename: string): Promise<boolean> {
+  try {
+    await lstat(filename);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function destinationExists(destination: string): WpkgError {
+  return new WpkgError(EXIT_PRECONDITION, "BLOB_DESTINATION_EXISTS", `Blob destination already exists: "${destination}". Choose a new --to path.`, { destination });
+}
+
+async function prepareDestination(requested: string, cwd: string): Promise<string> {
+  const absolute = path.resolve(cwd, requested);
+  if (requested.trim() === "" || requested.includes("\0") ||
+      (process.platform === "win32" && absolute.slice(path.parse(absolute).root.length).split(path.sep)
+        .some(part => /[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(part)))) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_BLOB_DESTINATION", `Expected --to to name a valid new file: "${requested}".`);
+  }
+  assertNotFrozenLegacy([absolute], cwd);
+  if (await exists(absolute)) throw destinationExists(absolute);
+  const parent = await realpath(path.dirname(absolute));
+  for (let dir = parent;; dir = path.dirname(dir)) {
+    if (path.basename(dir) === ".wpkg-blobs" ||
+        (await exists(path.join(dir, "manifest.json")) && await exists(path.join(dir, "spec.yaml")))) {
+      throw new WpkgError(EXIT_PRECONDITION, "BLOB_DESTINATION_PROTECTED", `Cannot write into a sealed Package or Source Blob Cache: "${absolute}".`, { destination: absolute });
+    }
+    if (path.dirname(dir) === dir) break;
+  }
+  return path.join(parent, path.basename(absolute));
+}
+
+async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  try {
+    return await reader.read();
+  } catch {
+    throw new BlobSourceError("read_error", "Could not read the complete byte stream");
+  }
+}
+
+async function consumeCandidate(query: BlobQuery, candidate: BlobCandidate, stagedFile?: FileHandle): Promise<number> {
+  const reader = (await candidate.open()).getReader();
+  const hasher = new Bun.CryptoHasher("sha256");
+  let size = 0;
+  let finished = false;
+  try {
+    while (true) {
+      const chunk = await readChunk(reader);
+      if (chunk.done) {
+        finished = true;
+        break;
+      }
+      const bytes = chunk.value;
+      size += bytes.byteLength;
+      hasher.update(bytes);
+      if (stagedFile !== undefined) {
+        for (let offset = 0; offset < bytes.byteLength;) {
+          const { bytesWritten } = await stagedFile.write(bytes, offset, bytes.byteLength - offset);
+          if (bytesWritten === 0) throw new Error("Could not write staged blob bytes");
+          offset += bytesWritten;
+        }
+      }
+    }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const actual = `sha256:${hasher.digest("hex")}`;
+  if (query.size !== undefined && size !== query.size) {
+    throw new BlobSourceError("corrupt", `Size mismatch: expected ${query.size} bytes, read ${size}`);
+  }
+  if (actual !== query.sha256) {
+    throw new BlobSourceError("corrupt", `SHA-256 mismatch: expected ${query.sha256}, read ${actual}`);
+  }
+  return size;
+}
+
+/** Lazily attempt ordered candidates; only matching bytes may be published. Omit output to verify without writing. */
+export async function readBlobCandidates(
+  query: BlobQuery,
+  candidates: Iterable<BlobCandidate> | AsyncIterable<BlobCandidate>,
+  output?: { readonly destination: string; readonly cwd: string },
+) {
+  const attempts: BlobReadFailure[] = [];
+  const destination = output === undefined ? undefined : await prepareDestination(output.destination, output.cwd);
+  const stageDir = destination === undefined ? undefined : await mkdtemp(path.join(path.dirname(destination), ".wpkg-blob-read-"));
+  const staged = stageDir === undefined ? undefined : path.join(stageDir, "blob");
+  try {
+    for await (const candidate of candidates) {
+      const file = staged === undefined ? undefined : await open(staged, "w", 0o600);
+      let size: number;
+      try {
+        size = await consumeCandidate(query, candidate, file);
+      } catch (error) {
+        if (!(error instanceof BlobSourceError)) throw error;
+        attempts.push({ location: candidate.location, status: error.status, reason: error.message });
+        continue;
+      } finally {
+        await file?.close();
+      }
+      if (staged !== undefined && destination !== undefined && !publishArchiveNoReplace(staged, destination)) {
+        throw destinationExists(destination);
+      }
+      return {
+        sha256: query.sha256, status: "verified" as const, location: candidate.location,
+        checkedAt: new Date().toISOString(), size, attempts,
+        ...(destination === undefined ? {} : { destination }),
+      };
+    }
+  } finally {
+    if (stageDir !== undefined) await rm(stageDir, { recursive: true, force: true });
+  }
+  const checkedAt = new Date().toISOString();
+  const exitCode = attempts.some(attempt => attempt.status === "corrupt" || attempt.status === "read_error")
+    ? EXIT_IO_OR_CORRUPT : EXIT_PRECONDITION;
+  const reasons = attempts.map(attempt => `${describeBlobLocation(attempt.location)}: ${attempt.reason}`).join("; ");
+  throw new WpkgError(exitCode, "BLOB_NOT_VERIFIED",
+    `${query.sha256} was not verified at ${checkedAt}: ${reasons || "no eligible candidates"}.`,
+    { sha256: query.sha256, status: "not_verified", checkedAt, attempts });
+}
