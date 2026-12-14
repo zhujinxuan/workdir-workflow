@@ -39,7 +39,7 @@ import {
 import type { PackageManifest, Sha256Prefixed } from "../schemas/package.ts";
 import { assertArchiveSignature, publishOutboundArchive } from "./archive.ts";
 import { formatLocalDatePrefix } from "./case.ts";
-import { assertReplaceableSlot, installSlotGeneration, listSlotNames, readSlotSnapshot, repairSlotPointers, resolveSlotStorage, withSlotWriter } from "./current-slot.ts";
+import { assertReplaceableSlot, installSlotGeneration, listSlotNames, readSlotSnapshot, repairSlotPointers, resolveSlotStorage, withCurrentSlotPublicationLock, withSlotWriter } from "./current-slot.ts";
 import { WpkgError } from "./exit.ts";
 import { withFileLock } from "./file-lock.ts";
 import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
@@ -1046,6 +1046,7 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
   for (const repair of deliveryRepairs) items.push(repairSingleLink(repair));
 
   const options = input.env === undefined ? {} : { env: input.env };
+  const workdirsRoot = path.dirname(fs.realpathSync(projectDir));
   for (const slotDir of slots) {
     const item = withSlotWriter(slotDir, input.cwd, () => {
       const snapshot = readSlotSnapshot(slotDir);
@@ -1060,7 +1061,8 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
       const repaired = repairSingleLink({
         sourceType: "current-slot", sourceFile, linkPath, targetOutDir, pkgId: slotData.pkg_id, ...options,
       });
-      const rebuiltPointer = repairSlotPointers(slotDir, storage, options);
+      const rebuiltPointer = withCurrentSlotPublicationLock(workdirsRoot, input.cwd, () =>
+        repairSlotPointers(slotDir, storage, options));
       const action: RepairLinkItem["action"] = rebuiltPointer ? (visibleMissing ? "created" : "repaired") : repaired.action;
       return {
         ...repaired,
@@ -1382,7 +1384,9 @@ export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
         : {}),
     });
     const options = input.env === undefined ? {} : { env: input.env };
-    const link = installSlotGeneration(slotDir, previous, slotData, targetOutDir, options);
+    const workdirsRoot = path.dirname(fs.realpathSync(projectDir));
+    const link = withCurrentSlotPublicationLock(workdirsRoot, input.cwd, () =>
+      installSlotGeneration(slotDir, previous, slotData, targetOutDir, options));
     return SlotSetResultSchema.parse({
       projectDir, slot, slotDir, slotYamlPath, outLink, linkKind: link.kind, usedFallback: link.usedFallback, slotData,
     });

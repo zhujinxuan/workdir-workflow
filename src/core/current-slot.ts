@@ -129,6 +129,13 @@ export function readSlotSnapshot(slotDir: string, storage = resolveSlotStorage(s
   return { storage, slotData };
 }
 
+/** Lock ordering for Slot writers: Project, Slot, then Workdirs root for publication only. */
+export function withCurrentSlotPublicationLock<T>(workdirsRoot: string, cwd: string, run: () => T): T {
+  const lockPath = path.join(workdirsRoot, ".wpkg-current-slot-prune.lock");
+  assertNotFrozenLegacy([lockPath], cwd);
+  return withFileLock(lockPath, run);
+}
+
 export function withSlotWriter<T>(slotDir: string, cwd: string, run: () => T): T {
   const currentDir = path.dirname(slotDir);
   const registryDir = path.dirname(currentDir);

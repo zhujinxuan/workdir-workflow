@@ -12,6 +12,7 @@ import {
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blob-read.ts";
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
+import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard } from "./current-slot-blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 import { hashFileBytes, stripSha256Prefix } from "./hash.ts";
@@ -1180,10 +1181,13 @@ export interface BlobPruneResult {
   readonly budgetBytes: number;
   readonly initialBytes: number;
   readonly remainingBytes: number;
+  readonly overBudgetBytes: number;
   readonly evictedBlobs: number;
   readonly evictedBytes: number;
   readonly unlinkedHardlinks: number;
   readonly blockedUnmirroredCount: number;
+  readonly protectedBlobCount: number;
+  readonly protectedBytes: number;
   readonly dehydratedPackages: readonly string[];
   readonly advisories: readonly string[];
 }
@@ -1246,9 +1250,9 @@ interface SourceHardlinkRef {
   readonly size: number;
 }
 
-function indexSourceHardlinks(workdirsRoot: string): Map<Sha256Prefixed, SourceHardlinkRef[]> {
+function indexSourceHardlinks(caseDirs: readonly string[]): Map<Sha256Prefixed, SourceHardlinkRef[]> {
   const map = new Map<Sha256Prefixed, SourceHardlinkRef[]>();
-  for (const caseDir of listCasesInRoot(workdirsRoot)) {
+  for (const caseDir of caseDirs) {
     for (const pkg of listCaseSourcePackages(caseDir)) {
       for (const out of pkg.manifest.outputs) {
         const outFilePath = path.join(pkg.pkgDir, "out", out.path);
@@ -1343,7 +1347,21 @@ export async function pruneBlobs(options: {
     );
   }
   const allLocalBlobs = scanLocalBlobs(workdirsRoot);
-  const refsBySha = indexSourceHardlinks(workdirsRoot);
+  const protection = readCurrentSlotBlobProtection(workdirsRoot);
+  let refsBySha: Map<Sha256Prefixed, SourceHardlinkRef[]>;
+  try {
+    // If protection is already blocked, only read enough to count this scope.
+    const caseDirs = protection.state === "known"
+      ? listCasesInRoot(workdirsRoot)
+      : scopedCaseDir === undefined ? [] : [scopedCaseDir];
+    refsBySha = indexSourceHardlinks(caseDirs);
+  } catch (error) {
+    if (protection.state === "known") throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new WpkgError(EXIT_IO_OR_CORRUPT, "PRUNE_SLOT_PROTECTION_UNPROVEN",
+      `Current Slot protection could not be established: ${protection.reason} No files removed; the Case budget shortfall could not be calculated: ${reason}`,
+      { workdirsRoot, caseDir: scopedCaseDir, budgetBytes, slotProtectionReason: protection.reason });
+  }
   const isInPruneScope = (ref: SourceHardlinkRef): boolean =>
     scopedCaseDir === undefined || path.relative(ref.caseDir, scopedCaseDir) === "";
 
@@ -1357,6 +1375,16 @@ export async function pruneBlobs(options: {
       : allLocalBlobs;
 
   const initialBytes = candidateBlobs.reduce((sum, b) => sum + b.size, 0);
+  let protectedBlobCount = 0;
+  let protectedBytes = 0;
+  if (protection.state === "known") {
+    for (const blob of candidateBlobs) {
+      if (protection.protectedDigests.has(blob.sha256)) {
+        protectedBlobCount += 1;
+        protectedBytes += blob.size;
+      }
+    }
+  }
   if (initialBytes <= budgetBytes) {
     return {
       status: "within-budget",
@@ -1365,10 +1393,13 @@ export async function pruneBlobs(options: {
       budgetBytes,
       initialBytes,
       remainingBytes: initialBytes,
+      overBudgetBytes: 0,
       evictedBlobs: 0,
       evictedBytes: 0,
       unlinkedHardlinks: 0,
       blockedUnmirroredCount: 0,
+      protectedBlobCount,
+      protectedBytes,
       dehydratedPackages: [],
       advisories: [],
     };
@@ -1385,7 +1416,9 @@ export async function pruneBlobs(options: {
   }
   assertNotFrozenLegacy([...mutationPaths], options.cwd);
 
-  const independentMirrors = [...discoverHddMirrorCandidates(options.config, env, workdirsRoot)].filter((mirror) => mirror.online);
+  const independentMirrors = protection.state === "known" && protectedBlobCount !== candidateBlobs.length
+    ? [...discoverHddMirrorCandidates(options.config, env, workdirsRoot)].filter((mirror) => mirror.online)
+    : [];
   const directTarget = bindRustFsPruneTarget(options.config, workdirsRoot);
   const directFailures = new Map<"binding" | BlobSourceError["status"], string>();
 
@@ -1407,12 +1440,12 @@ export async function pruneBlobs(options: {
   let blockedUnmirroredCount = 0;
   let retainedSharedCount = 0;
   let retainedDriftedCount = 0;
+  let slotProtectionBlocked = protection.state === "unknown" ? protection.reason : undefined;
   const dehydratedPkgDirs = new Set<string>();
 
   for (const blob of candidateBlobs) {
-    if (remainingBytes <= budgetBytes) {
-      break;
-    }
+    if (remainingBytes <= budgetBytes || protection.state === "unknown") break;
+    if (protection.protectedDigests.has(blob.sha256)) continue;
 
     const refs = refsBySha.get(blob.sha256) ?? [];
     const targetRefs = refs.filter(isInPruneScope);
@@ -1483,55 +1516,66 @@ export async function pruneBlobs(options: {
       retainedDriftedCount += 1;
       continue;
     }
-    for (const { ref, stat } of materialized) {
-      const current = hasCanonicalLayout(ref.caseDir, ref.outFilePath)
-        ? fs.lstatSync(ref.outFilePath, { bigint: true, throwIfNoEntry: false })
-        : undefined;
-      if (current === undefined || !current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino ||
-          current.size !== stat.size || current.mtimeNs !== stat.mtimeNs) {
-        drifted = true;
-        continue;
+    // All local unlinks for this digest share one fresh protection check and
+    // remain under the publication lock. Never await a mirror read here.
+    const guard = withCurrentSlotBlobPruneGuard(workdirsRoot, options.cwd, blob.sha256, () => {
+      for (const { ref, stat } of materialized) {
+        const current = hasCanonicalLayout(ref.caseDir, ref.outFilePath)
+          ? fs.lstatSync(ref.outFilePath, { bigint: true, throwIfNoEntry: false })
+          : undefined;
+        if (current === undefined || !current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino ||
+            current.size !== stat.size || current.mtimeNs !== stat.mtimeNs) {
+          drifted = true;
+          continue;
+        }
+        unlinkReadOnlySafe(ref.outFilePath);
+        unlinkedHardlinks += 1;
+        dehydratedPkgDirs.add(ref.pkgDir);
       }
-      unlinkReadOnlySafe(ref.outFilePath);
-      unlinkedHardlinks += 1;
-      dehydratedPkgDirs.add(ref.pkgDir);
-    }
-    if (drifted) {
-      retainedDriftedCount += 1;
-      continue;
-    }
+      if (drifted) {
+        retainedDriftedCount += 1;
+        return;
+      }
 
-    const otherCaseStillUsesBlob = refs.some((ref) =>
-      !isInPruneScope(ref) && (!hasCanonicalLayout(ref.caseDir, ref.outFilePath) || fs.existsSync(ref.outFilePath)),
-    );
-    const currentCacheStat = fs.lstatSync(blob.blobPath, { bigint: true, throwIfNoEntry: false });
-    if (otherCaseStillUsesBlob || (currentCacheStat !== undefined && currentCacheStat.nlink > 1n)) {
-      retainedSharedCount += 1;
-      continue;
-    }
-    if (currentCacheStat === undefined) {
-      continue;
-    }
-    if (!hasCanonicalLayout(workdirsRoot, blob.blobPath) || !currentCacheStat.isFile() ||
-        currentCacheStat.ino !== cacheStat.ino || currentCacheStat.dev !== cacheStat.dev ||
-        currentCacheStat.size !== cacheStat.size || currentCacheStat.mtimeNs !== cacheStat.mtimeNs) {
-      retainedDriftedCount += 1;
-      continue;
-    }
-    unlinkReadOnlySafe(blob.blobPath);
+      const otherCaseStillUsesBlob = refs.some((ref) =>
+        !isInPruneScope(ref) && (!hasCanonicalLayout(ref.caseDir, ref.outFilePath) || fs.existsSync(ref.outFilePath)),
+      );
+      const currentCacheStat = fs.lstatSync(blob.blobPath, { bigint: true, throwIfNoEntry: false });
+      if (otherCaseStillUsesBlob || (currentCacheStat !== undefined && currentCacheStat.nlink > 1n)) {
+        retainedSharedCount += 1;
+        return;
+      }
+      if (currentCacheStat === undefined) return;
+      if (!hasCanonicalLayout(workdirsRoot, blob.blobPath) || !currentCacheStat.isFile() ||
+          currentCacheStat.ino !== cacheStat.ino || currentCacheStat.dev !== cacheStat.dev ||
+          currentCacheStat.size !== cacheStat.size || currentCacheStat.mtimeNs !== cacheStat.mtimeNs) {
+        retainedDriftedCount += 1;
+        return;
+      }
+      unlinkReadOnlySafe(blob.blobPath);
 
-    evictedBlobs += 1;
-    evictedBytes += blob.size;
-    remainingBytes -= blob.size;
+      evictedBlobs += 1;
+      evictedBytes += blob.size;
+      remainingBytes -= blob.size;
+    });
+    if (guard.state === "unknown") {
+      slotProtectionBlocked = guard.reason;
+      break;
+    }
+    if (guard.state === "protected") {
+      protectedBlobCount += 1;
+      protectedBytes += blob.size;
+    }
   }
 
   const unverifiedReason = ["No independent mirror verified SHA-256 and size.", ...directFailures.values()].join(" ");
   const overBudgetBytes = Math.max(0, remainingBytes - budgetBytes);
-  if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0) {
+  if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0 && slotProtectionBlocked === undefined) {
     throw new WpkgError(
       EXIT_PRECONDITION,
       "PRUNE_UNMIRRORED_REFUSED",
-      `Refused to evict ${blockedUnmirroredCount} blob(s). ${unverifiedReason} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over the ${budgetBytes} byte budget).`,
+      `Refused to evict ${blockedUnmirroredCount} blob(s). ${unverifiedReason} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over the ${budgetBytes} byte budget).` +
+        (protectedBlobCount === 0 ? "" : ` Current Slots protected ${protectedBlobCount} cache blob(s) (${protectedBytes} bytes).`),
       {
         workdirsRoot,
         budgetBytes,
@@ -1539,6 +1583,8 @@ export async function pruneBlobs(options: {
         remainingBytes,
         overBudgetBytes,
         blockedUnmirroredCount,
+        protectedBlobCount,
+        protectedBytes,
         onlineMirrors: independentMirrors.map((m) => m.label),
       },
     );
@@ -1546,6 +1592,12 @@ export async function pruneBlobs(options: {
 
   const advisories: string[] = [];
   const status = remainingBytes <= budgetBytes ? "pruned" : "partial";
+  if (protectedBlobCount !== 0) {
+    advisories.push(`Current Slots protected ${protectedBlobCount} cache blob(s) (${protectedBytes} bytes); ${overBudgetBytes} bytes over budget.`);
+  }
+  if (slotProtectionBlocked !== undefined) {
+    advisories.push(`Prune stopped because Current Slot protection could not be established: ${slotProtectionBlocked} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over budget).`);
+  }
   if (blockedUnmirroredCount > 0) {
     advisories.push(
       `Skipped ${blockedUnmirroredCount} blob(s). ${unverifiedReason} ${remainingBytes} bytes remain (${overBudgetBytes} bytes over the ${budgetBytes} byte budget).`,
@@ -1571,10 +1623,13 @@ export async function pruneBlobs(options: {
     budgetBytes,
     initialBytes,
     remainingBytes,
+    overBudgetBytes,
     evictedBlobs,
     evictedBytes,
     unlinkedHardlinks,
     blockedUnmirroredCount,
+    protectedBlobCount,
+    protectedBytes,
     dehydratedPackages: Array.from(dehydratedPkgDirs).sort(),
     advisories,
   };

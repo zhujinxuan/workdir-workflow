@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import type { z } from "zod";
+import { BlobPruneResultSchema } from "../src/schemas/blob.ts";
 import { BundleManifestSchema } from "../src/schemas/bundle.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema, type CliEnvelope } from "../src/schemas/cli.ts";
@@ -21,7 +22,7 @@ type IngestResult = z.infer<typeof IngestResultSchema>;
 interface BundleFixture {
   readonly call: (...tokens: string[]) => CliEnvelope;
   readonly callAt: (cwd: string, ...tokens: string[]) => CliEnvelope;
-  readonly newCase: (slug: string) => string;
+  readonly newCase: (slug: string, project?: string) => string;
   readonly ingest: (caseDir: string, slug: string, filename: string, contents: string) => IngestResult;
   readonly seal: (options: { caseDir: string; role: "build" | "verify"; pkgId: string; output: string; content: string }) => SealResult;
   readonly projectDir: string;
@@ -53,7 +54,7 @@ function createFixture(root: string, mirrored: boolean): BundleFixture {
     return envelope;
   }
   const call = (...tokens: string[]) => callAt(root, ...tokens);
-  const newCase = (slug: string) => CaseNewResultSchema.parse(call("case", "new", slug, "--project", "demo").data).caseDir;
+  const newCase = (slug: string, project = "demo") => CaseNewResultSchema.parse(call("case", "new", slug, "--project", project).data).caseDir;
   function ingest(caseDir: string, slug: string, filename: string, contents: string) {
     const file = path.join(root, filename);
     fs.writeFileSync(file, contents);
@@ -122,6 +123,81 @@ test("slot bundle seals only a manifest in Thin mode and Closure-Copies its inpu
   expect(f.call("case", "doctor", "--case", target).ok).toBe(true);
   expect(f.call("project", "doctor", "--project", "demo").ok).toBe(true);
 }));
+
+test("the active Baseline Bundle protects all upstream Source bytes across Projects and Cases", () => fixture(f => {
+  const mapping = f.newCase("mapping");
+  const review = f.newCase("review");
+  const baseline = f.newCase("baseline");
+  const elsewhere = f.newCase("elsewhere", "other-project");
+  const raw = f.ingest(mapping, "raw", "survey.csv", "survey bytes");
+  const area = f.seal({ caseDir: mapping, role: "build", pkgId: raw.pkgId, output: "area.gpkg", content: "map bytes" });
+  const notes = f.ingest(review, "notes", "notes.txt", "internal notes");
+  const shared = f.ingest(elsewhere, "other-input", "different-path.csv", "survey bytes");
+  const ordinary = f.ingest(elsewhere, "scratch-input", "scratch.csv", "unused bytes");
+  expect(shared.pkgId).not.toBe(raw.pkgId);
+  expect(f.call("project", "slot", "bundle", "--case", baseline, "--slug", "current-baseline",
+    "--member", `area=${area.pkgId}`, "--member", `notes=${notes.pkgId}`,
+    "--slot", "official", "--note", "Accepted baseline").ok).toBe(true);
+  // The Bundle carries an immutable ID. Its member can also resolve from the original Case.
+  fs.renameSync(path.join(baseline, "store", area.dirName), path.join(baseline, "retained-build-copy"));
+
+  const prune = (...scope: string[]) =>
+    BlobPruneResultSchema.parse(f.call("blob", "prune", "--budget", "0B", ...scope).data);
+  expect(prune("--case", elsewhere)).toMatchObject({
+    status: "partial", evictedBlobs: 1, unlinkedHardlinks: 1, remainingBytes: 12,
+    protectedBlobCount: 1, protectedBytes: 12, overBudgetBytes: 12,
+  });
+  expect(fs.existsSync(path.join(ordinary.storeDir, "out", "scratch.csv"))).toBe(false);
+  const global = prune();
+  expect(global).toMatchObject({
+    status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, remainingBytes: 26,
+    protectedBlobCount: 2, protectedBytes: 26, overBudgetBytes: 26,
+  });
+  expect(global.advisories.join(" ")).toContain("Current Slot");
+  for (const [pkgDir, file, bytes] of [
+    [raw.storeDir, "survey.csv", "survey bytes"],
+    [path.join(baseline, "store", raw.dirName), "survey.csv", "survey bytes"],
+    [shared.storeDir, "different-path.csv", "survey bytes"],
+    [notes.storeDir, "notes.txt", "internal notes"],
+    [path.join(baseline, "store", notes.dirName), "notes.txt", "internal notes"],
+  ] as const) {
+    expect(fs.readFileSync(path.join(pkgDir, "out", file), "utf8")).toBe(bytes);
+    const hex = createHash("sha256").update(bytes).digest("hex");
+    expect(fs.readFileSync(path.join(path.dirname(f.projectDir), ".wpkg-blobs", "sha256",
+      hex.slice(0, 2), hex.slice(2, 4), hex), "utf8")).toBe(bytes);
+  }
+}, true));
+
+test.each(["missing", "ambiguous", "corrupt", "invalid-manifest"])("prune fails closed for a %s active Input Package", (problem) => fixture(f => {
+  const caseDir = f.newCase("mapping");
+  const unrelatedCase = f.newCase("scratch", "elsewhere");
+  const raw = f.ingest(caseDir, "raw", "survey.csv", "survey bytes");
+  const unrelated = f.ingest(unrelatedCase, "unused", "unused.csv", "unrelated bytes");
+  const area = f.seal({ caseDir, role: "build", pkgId: raw.pkgId, output: "area.gpkg", content: "map bytes" });
+  expect(f.call("project", "slot", "set", "official", area.pkgId, "--project", "demo", "--note", "Approved").ok).toBe(true);
+  const manifestPath = path.join(raw.storeDir, "manifest.json");
+  if (problem === "missing") fs.renameSync(manifestPath, path.join(raw.storeDir, "missing.json"));
+  else if (problem === "ambiguous") {
+    const duplicate = path.join(caseDir, "store", `duplicate-${raw.pkgId.slice(7, 15)}`);
+    fs.mkdirSync(duplicate);
+    fs.writeFileSync(path.join(duplicate, "manifest.json"), JSON.stringify({
+      ...raw.manifest, meta: { ...raw.manifest.meta, slug: "duplicate" },
+    }));
+  } else if (problem === "invalid-manifest") {
+    fs.writeFileSync(manifestPath, "{");
+  } else {
+    fs.writeFileSync(manifestPath, JSON.stringify({
+      ...raw.manifest, outputs: unrelated.manifest.outputs,
+    }));
+  }
+  for (const scope of [[], ["--case", unrelatedCase]]) {
+    const outcome = BlobPruneResultSchema.parse(f.call("blob", "prune", "--budget", "0B", ...scope).data);
+    expect(outcome).toMatchObject({ status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0 });
+    expect(outcome.overBudgetBytes).toBe(scope.length === 0 ? 27 : 15);
+    expect(outcome.advisories.join(" ")).toContain("Current Slot protection could not be established");
+    expect(fs.readFileSync(path.join(unrelated.storeDir, "out", "unused.csv"), "utf8")).toBe("unrelated bytes");
+  }
+}, true));
 
 test("slot bundle Copy mode restores a dehydrated Source and installs nested outputs in a Current Slot", () => fixture(f => {
   const source = f.newCase("mapping");

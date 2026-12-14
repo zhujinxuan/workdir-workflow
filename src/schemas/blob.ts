@@ -84,10 +84,13 @@ export const BlobPruneResultSchema = z.object({
   budgetBytes: CountSchema,
   initialBytes: CountSchema,
   remainingBytes: CountSchema,
+  overBudgetBytes: CountSchema,
   evictedBlobs: CountSchema,
   evictedBytes: CountSchema,
   unlinkedHardlinks: CountSchema,
   blockedUnmirroredCount: CountSchema,
+  protectedBlobCount: CountSchema,
+  protectedBytes: CountSchema,
   dehydratedPackages: z.array(NonEmptyStringSchema),
   advisories: z.array(NonEmptyStringSchema),
 }).strict();

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { rehydratePackageIfNeeded } from "../src/core/blobs.ts";
+import { SlotSetResultSchema } from "../src/schemas/delivery.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../src/schemas/blob.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
@@ -96,7 +97,7 @@ function blobFixture(online: boolean) {
       remote: path.join(mirror, blobRel),
     };
   };
-  return { tmp, workdirsRoot, cacheRoot, mirror, hdd, caseDir, run, ingest };
+  return { tmp, workdirsRoot, cacheRoot, mirror, hdd, caseDir, config, run, ingest };
 }
 
 function makeFrozenTree(parent: string): string {
@@ -771,6 +772,96 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     expect(fs.statSync(cache).mode & 0o222).toBe(0);
     expect(retainedAfter.nlink).toBe(retainedBefore.nlink - 1n);
   });
+
+  test("only the published Current Slot generation protects Source bytes, and a lost selection does not fall back", () => {
+    const { run, ingest } = blobFixture(true);
+    const previous = ingest("previous", "previous.txt", "old official");
+    const current = ingest("current", "current.txt", "new official");
+    const select = (pkg: typeof current) => SlotSetResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(run(
+      ["project", "slot", "set", "official", pkg.pkgId, "--project", "kangping", "--note", "Approved"],
+    ).stdout)).data);
+    const first = select(previous);
+    const formerGeneration = fs.realpathSync(first.slotDir);
+    const active = select(current);
+    expect(fs.existsSync(path.join(formerGeneration, "slot.yaml"))).toBe(true);
+    const prune = () => BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(
+      JSON.parse(run(["blob", "prune", "--budget", "0B"]).stdout),
+    ).data);
+    expect(prune()).toMatchObject({
+      status: "partial", evictedBlobs: 1, unlinkedHardlinks: 1,
+      protectedBlobCount: 1, protectedBytes: 12, overBudgetBytes: 12,
+    });
+    expect(fs.existsSync(previous.local)).toBe(false);
+    expect(fs.existsSync(previous.out)).toBe(false);
+
+    const activePointer = path.resolve(path.dirname(active.slotDir), fs.readlinkSync(active.slotDir));
+    if (process.platform === "win32") fs.rmdirSync(activePointer);
+    else fs.unlinkSync(activePointer);
+    const outcome = prune();
+    expect(outcome).toMatchObject({
+      status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0,
+      protectedBlobCount: 0, overBudgetBytes: 12,
+    });
+    expect(outcome.advisories.join(" ")).toContain("No exact published Current Slot selection");
+    expect(fs.readFileSync(current.local, "utf8")).toBe("new official");
+    expect(fs.readFileSync(current.out, "utf8")).toBe("new official");
+    expect(fs.existsSync(activePointer)).toBe(false);
+    expect(fs.existsSync(active.slotYamlPath)).toBe(false);
+  });
+
+  test.each(["mirror-proof", "actual-unlink"])("a concurrent Current Slot promotion at %s is serialized with prune", (boundary) => {
+    const { tmp, config, hdd, run, ingest } = blobFixture(true);
+    const source = ingest("publish-race", "race.txt", "keep when official");
+    if (hdd === undefined) throw new Error("Expected the isolated removable mirror fixture.");
+    const witness = path.join(tmp, "promotion.json");
+    const command = [process.execPath, CLI_ENTRY, "project", "slot", "set", "official", source.pkgId,
+      "--project", "kangping", "--note", "Concurrent promotion", "--config", config, "--json"];
+    fs.appendFileSync(hdd.options.preload, `
+      import fs from "node:fs";
+      const promote = () => {
+        const child = Bun.spawnSync(${JSON.stringify(command)}, { cwd: ${JSON.stringify(tmp)}, stdout: "pipe", stderr: "pipe" });
+        fs.writeFileSync(${JSON.stringify(witness)}, child.stdout);
+      };
+      if (${JSON.stringify(boundary)} === "mirror-proof") {
+        const open = fs.openSync, close = fs.closeSync;
+        let mirrorFd;
+        fs.openSync = (file, ...args) => {
+          const fd = open(file, ...args);
+          if (file === ${JSON.stringify(source.remote)}) mirrorFd = fd;
+          return fd;
+        };
+        fs.closeSync = (fd) => {
+          close(fd);
+          if (fd === mirrorFd) {
+            mirrorFd = undefined;
+            promote();
+          }
+        };
+      } else {
+        const lstat = fs.lstatSync;
+        let checks = 0;
+        fs.lstatSync = (file, options) => {
+          if (file === ${JSON.stringify(source.out)} && options?.bigint && ++checks === 2) promote();
+          return lstat(file, options);
+        };
+      }
+    `);
+    const pruned = run(["blob", "prune", "--budget", "0B"]);
+    expect(pruned.exitCode).toBe(0);
+    const outcome = BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(pruned.stdout)).data);
+    const promotion = CliEnvelopeSchema.parse(JSON.parse(fs.readFileSync(witness, "utf8")));
+    if (boundary === "mirror-proof") {
+      expect(promotion.ok).toBe(true);
+      expect(outcome).toMatchObject({ status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, protectedBlobCount: 1 });
+      expect(fs.readFileSync(source.local, "utf8")).toBe("keep when official");
+      expect(fs.readFileSync(source.out, "utf8")).toBe("keep when official");
+    } else {
+      expect(promotion.error?.code).toBe("WRITE_LOCK_BUSY");
+      expect(outcome).toMatchObject({ status: "pruned", evictedBlobs: 1, unlinkedHardlinks: 1 });
+      expect(fs.existsSync(source.local)).toBe(false);
+      expect(fs.existsSync(source.out)).toBe(false);
+    }
+  }, 15_000);
 
   test.each(["cache-root", "root-link", "shard-link", "blob-hardlink"])(
     "a %s mirror alias cannot claim sync or authorize pruning the only local copy",
