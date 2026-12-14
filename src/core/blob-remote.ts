@@ -1,5 +1,5 @@
 import { AwsClient } from "aws4fetch";
-import { StoreBlobLocationSchema, type BlobRemoteConfig, type StoreBlobLocation } from "../schemas/blob-remote.ts";
+import { RustFsEndpointSchema, StoreBlobLocationSchema, type BlobRemoteConfig, type StoreBlobLocation } from "../schemas/blob-remote.ts";
 import { EXIT_PRECONDITION } from "../schemas/exit-code.ts";
 import { BlobSourceError, type BlobCandidate, type BlobQuery } from "./blob-read.ts";
 import { WpkgError } from "./exit.ts";
@@ -37,13 +37,25 @@ export function resolveRustFsCredentials(config: BlobRemoteConfig, env: Env) {
   return { accessKeyId, secretAccessKey, ...(sessionToken === undefined ? {} : { sessionToken }) };
 }
 
+export function resolveRustFsEndpoint(config: BlobRemoteConfig, env: Env): string {
+  if (config.endpoint !== undefined) return config.endpoint;
+  const endpoint = config.endpointEnv === undefined ? undefined : env[config.endpointEnv];
+  if (endpoint === undefined || endpoint === "") {
+    throw new BlobSourceError("unavailable", "Required RustFS endpoint environment variable is not set");
+  }
+  if (!RustFsEndpointSchema.safeParse(endpoint).success) {
+    throw new BlobSourceError("unavailable", "RustFS endpoint environment variable must contain an HTTP(S) origin");
+  }
+  return endpoint;
+}
+
 /** Sign an exact path-style S3 request using only the configured credentials. */
 export async function signRustFsObject(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation, init: RequestInit): Promise<Request> {
   const { key, bucket } = resolveRustFsObject(config, location);
   const credentials = resolveRustFsCredentials(config, env);
   const encodedKey = encodeURIComponent(key).replace(/%2F/g, "/")
     .replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
-  const url = new URL(`/${bucket}/${encodedKey}`, config.endpoint);
+  const url = new URL(`/${bucket}/${encodedKey}`, resolveRustFsEndpoint(config, env));
   const signer = new AwsClient({ ...credentials, region: config.region, service: "s3", retries: 0 });
   return signer.sign(url, { ...init, redirect: "error" });
 }

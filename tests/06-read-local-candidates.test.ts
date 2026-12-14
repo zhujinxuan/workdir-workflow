@@ -133,6 +133,169 @@ test("a byte-exact RustFS VFS hit cannot authorize root or Case prune when the r
   }
 });
 
+async function ingestPruneSource(fixture: {
+  dir: string;
+  config: { defaultRoot: string };
+  run: (args: readonly string[]) => Promise<{ exitCode: number | null; envelope: { data?: unknown } }>;
+}) {
+  const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
+  expect(created.exitCode).toBe(0);
+  const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
+  const input = putFile(fixture.dir, "input.bin", BYTES);
+  const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+  expect(ingested.exitCode).toBe(0);
+  const { storeDir } = IngestResultSchema.parse(ingested.envelope.data);
+  return {
+    caseDir,
+    output: path.join(storeDir, "out", "input.bin"),
+    cached: path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH),
+  };
+}
+
+test("prune can prove the managed bytes at a bucket subprefix independently of the mount process", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const mount = path.join(fixture.dir, "rustfs-vfs");
+    const rustfsRoot = path.join(mount, "wpkg-blobs");
+    const { endpoint, ...remote } = fixture.config.blobRemote;
+    const objectPath = `/wpkg-test/site-a/wpkg-blobs/${BLOB_PATH}`;
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      mirrors: { rustfsRoot },
+      blobRemote: {
+        ...remote,
+        endpointEnv: "WPKG_TEST_S3_ENDPOINT",
+        stores: { ...remote.stores, managed: { bucket: "wpkg-test", prefix: "site-a/wpkg-blobs" } },
+        mountBinding: { root: mount, bucket: "wpkg-test", prefix: "site-a" },
+      },
+    }));
+    const { caseDir, cached, output } = await ingestPruneSource(fixture);
+    fixture.setObject(objectPath, BYTES);
+    const audit = auditLocal(fixture.dir, mount, fixture.configPath);
+    const args = ["blob", "prune", "--budget", "0B", "--case", caseDir];
+    const unset = await audit.run(args, { WPKG_TEST_S3_ENDPOINT: undefined });
+    expect(unset).toMatchObject({ ok: false, exitCode: 3, error: {
+      code: "PRUNE_UNMIRRORED_REFUSED", message: expect.stringContaining("endpoint environment variable is not set"),
+    } });
+    expect(fixture.requests).toEqual([]);
+    expect(readFileSync(output, "utf8")).toBe(BYTES);
+
+    const pruned = await audit.run(args, { WPKG_TEST_S3_ENDPOINT: endpoint });
+    expect(pruned).toMatchObject({ ok: true, data: {
+      status: "pruned", remainingBytes: 0, evictedBlobs: 1, unlinkedHardlinks: 1,
+    } });
+    expect(existsSync(cached)).toBe(false);
+    expect(existsSync(output)).toBe(false);
+    expect(existsSync(mount)).toBe(false);
+    expect(audit.events()).toEqual([]);
+    expect(fixture.requests).toEqual([{ method: "HEAD", path: objectPath }, { method: "GET", path: objectPath }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("prune rechecks the freeze boundary after the direct read", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const rustfsRoot = path.join(fixture.dir, "rustfs-vfs");
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      mirrors: { rustfsRoot },
+      blobRemote: {
+        ...fixture.config.blobRemote,
+        mountBinding: { root: rustfsRoot, bucket: "wpkg-test", prefix: "wpkg-blobs" },
+      },
+    }));
+    const { caseDir, cached, output } = await ingestPruneSource(fixture);
+    const objectPath = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
+    fixture.objects.set(objectPath, request => {
+      if (request.method === "HEAD") return new Response(null);
+      putFile(caseDir, "workdir-dag.yaml", "format: 4\n");
+      return new Response(BYTES);
+    });
+    const pruned = await fixture.run(["blob", "prune", "--budget", "0B", "--case", caseDir]);
+    expect(pruned.envelope).toMatchObject({ ok: false, exitCode: 2, error: { code: "FROZEN_V1_V4_WORKTREE" } });
+    expect(readFileSync(output, "utf8")).toBe(BYTES);
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(fixture.requests).toEqual([{ method: "HEAD", path: objectPath }, { method: "GET", path: objectPath }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("prune refuses other stores and distinguishes missing, unknown, and corrupt exact objects", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const mount = path.join(fixture.dir, "rustfs-vfs");
+    const rustfsRoot = path.join(mount, "wpkg-blobs");
+    const mounted = putFile(rustfsRoot, BLOB_PATH, BYTES);
+    const sentinel = putFile(mount, ".keep", "");
+    const config = {
+      ...fixture.config,
+      mirrors: { rustfsRoot, rustfsKeepPath: sentinel },
+      blobRemote: {
+        ...fixture.config.blobRemote,
+        order: ["mirrors", "cache", "shared", "managed", "locations"],
+        mountBinding: { root: mount, bucket: "wpkg-test" },
+      },
+    };
+    const configure = (mountBinding: { root: string; bucket: string; prefix?: string }) =>
+      writeFileSync(fixture.configPath, JSON.stringify({ ...config, blobRemote: { ...config.blobRemote, mountBinding } }));
+    configure(config.blobRemote.mountBinding);
+    const { cached, output } = await ingestPruneSource(fixture);
+    const objectPath = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
+    fixture.setObject(objectPath, BYTES);
+    fixture.setObject(`/other-bucket/wpkg-blobs/${BLOB_PATH}`, BYTES);
+    fixture.setObject(`/wpkg-test/other-prefix/wpkg-blobs/${BLOB_PATH}`, BYTES);
+    fixture.setObject(`/wpkg-test/wpkg-blobs/locations/sha256/${HEX}.json`, JSON.stringify({
+      size: 22,
+      locations: [{ kind: "store", store: "fsp-archive", path: "photo.bin" }],
+    }));
+    fixture.setObject("/wpkg-test/test-archive/photo.bin", BYTES);
+    const expectRefused = async (reason: RegExp) => {
+      const pruned = await fixture.run(["blob", "prune", "--budget", "0B"]);
+      expect(pruned.envelope).toMatchObject({ ok: false, exitCode: 3, error: {
+        code: "PRUNE_UNMIRRORED_REFUSED", message: expect.stringMatching(reason),
+        details: { remainingBytes: 22, blockedUnmirroredCount: 1 },
+      } });
+      for (const file of [output, cached, mounted]) expect(readFileSync(file, "utf8")).toBe(BYTES);
+    };
+
+    configure({ root: mount, bucket: "other-bucket" });
+    await expectRefused(/binding conflicts/);
+    configure({ root: mount, bucket: "wpkg-test", prefix: "other-prefix" });
+    await expectRefused(/binding conflicts/);
+    configure({ root: path.join(fixture.dir, "not-the-mount"), bucket: "wpkg-test" });
+    await expectRefused(/binding cannot resolve/);
+    const read = await fixture.run(["blob", "read", HEX, "--to", "from-conflicting-mount.bin"]);
+    expect(read.envelope).toMatchObject({ ok: true, data: { location: { kind: "mirror", mirror: "rustfs" } } });
+    expect(fixture.requests).toEqual([]);
+
+    configure(config.blobRemote.mountBinding);
+    fixture.objects.delete(objectPath);
+    await expectRefused(/\(missing\).*404/);
+    fixture.objects.set(objectPath, () => new Response(null, { status: 403 }));
+    await expectRefused(/\(forbidden\).*403/);
+    fixture.objects.set(objectPath, () => new Response(null, { status: 503 }));
+    await expectRefused(/\(unavailable\).*503/);
+    fixture.setObject(objectPath, "damaged fixture bytes\n");
+    await expectRefused(/SHA-256 mismatch/);
+    fixture.setObject(objectPath, BYTES.slice(1));
+    await expectRefused(/Size mismatch/);
+    expect(fixture.requests).toEqual([
+      { method: "HEAD", path: objectPath },
+      { method: "HEAD", path: objectPath },
+      { method: "HEAD", path: objectPath },
+      { method: "HEAD", path: objectPath }, { method: "GET", path: objectPath },
+      { method: "HEAD", path: objectPath }, { method: "GET", path: objectPath },
+    ]);
+    await fixture.disconnect();
+    await expectRefused(/\(unavailable\).*Could not reach RustFS/);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("reads the RustFS mount after an independent HDD authorizes dehydration", async () => {
   const fixture = startBlobRemoteFixture();
   try {
@@ -141,6 +304,10 @@ test("reads the RustFS mount after an independent HDD authorizes dehydration", a
     const sentinel = putFile(mirror, ".keep", "");
     writeFileSync(fixture.configPath, JSON.stringify({
       ...fixture.config, mirrors: { ...hdd.mirrors, rustfsRoot: mirror, rustfsKeepPath: sentinel }, blobCache: { budgetBytes: 1 },
+      blobRemote: {
+        ...fixture.config.blobRemote,
+        mountBinding: { root: mirror, bucket: "wpkg-test", prefix: "wpkg-blobs" },
+      },
     }));
     const input = putFile(fixture.dir, "input.bin", BYTES);
     const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
@@ -254,11 +421,11 @@ function auditLocal(dir: string, root: string, configPath: string, denied?: stri
     }
   `);
   return {
-    async run(args: readonly string[]) {
+    async run(args: readonly string[], envOverrides: Record<string, string | undefined> = {}) {
       const child = Bun.spawn([process.execPath, "--preload", preload, ENTRY, ...args, "--json", "--config", configPath], {
         cwd: dir,
         env: { ...process.env, WPKG_CONFIG: undefined, WPKG_TEST_S3_ACCESS: "test-access", WPKG_TEST_S3_SECRET: "test-secret",
-          WPKG_MIRROR_SCAN_DIRS: "" },
+          WPKG_MIRROR_SCAN_DIRS: "", ...envOverrides },
         stdout: "pipe", stderr: "pipe",
       });
       const [exitCode, stdout, stderr] = await Promise.all([

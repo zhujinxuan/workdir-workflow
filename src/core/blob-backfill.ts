@@ -4,7 +4,7 @@ import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION } from "../schemas/exit-code.ts";
 import { localBlobCandidates } from "./blob-local.ts";
 import { inspectManagedBlob } from "./blob-preview.ts";
 import { BlobNotVerifiedError, describeBlobLocation, readBlobCandidates, withVerifiedBlobSnapshot, type BlobQuery } from "./blob-read.ts";
-import { requireBlobRemote, resolveRustFsCredentials, resolveRustFsObject, rustFsCandidate } from "./blob-remote.ts";
+import { requireBlobRemote, resolveRustFsCredentials, resolveRustFsEndpoint, resolveRustFsObject, rustFsCandidate } from "./blob-remote.ts";
 import { withBlobWriteLock } from "./blob-write-lock.ts";
 import { WpkgError } from "./exit.ts";
 
@@ -34,7 +34,7 @@ async function uploadSnapshot(executable: string, remote: BlobRemoteConfig, env:
   // A single conditional PUT is required. Multipart completion would not carry the creation precondition.
   const args = [executable, "rcat", `:s3:${bucket}/${key}`, "--size", String(size),
     "--config", NO_RCLONE_CONFIG,
-    "--s3-provider", "Other", "--s3-endpoint", remote.endpoint, "--s3-region", remote.region,
+    "--s3-provider", "Other", "--s3-endpoint", resolveRustFsEndpoint(remote, env), "--s3-region", remote.region,
     "--s3-force-path-style", "--s3-encoding", "None", "--s3-no-check-bucket", "--s3-no-head", "--s3-no-head-object",
     "--s3-use-multipart-uploads=false", "--s3-use-presigned-request=false", "--header-upload", "If-None-Match: *",
     // rcat versions that check an upload can delete it on mismatch. Keep verification in wpkg.

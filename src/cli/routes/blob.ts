@@ -138,9 +138,9 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       },
     },
     async func(this: WpkgContext, flags: BlobPruneFlags) {
-      await deps.runCommand(this, "blob prune", () => {
+      await deps.runCommand(this, "blob prune", async () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const result = pruneBlobs({
+        const result = await pruneBlobs({
           config,
           cwd: this.cwd,
           env: this.env,
