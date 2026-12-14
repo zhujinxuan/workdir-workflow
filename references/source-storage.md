@@ -60,6 +60,14 @@ Use the registering machine's hostname and the OS-reported `windows-volume-guid`
 
 For a fixed directory, set `blobRemote.roots` to a mapping such as `{"imports":"D:/imports"}` and use `{"kind":"host","host":"asus","root":"imports","path":"pano.jpg"}` in the same list. A host name restricts local use; it never initiates a remote connection. Neither local location type is published to RustFS.
 
+### Write permissions and concurrency
+
+Register archived photos **before** considering backfill. An unregistered photo cannot be identified from its SHA-256 alone. Registration refuses a digest already present at the managed content address.
+
+In addition to each action's permissions below, both writers need conditional create and delete access under the managed `locks/sha256/` prefix. No delete access to blobs, records or the archive is needed. Writers take a temporary lock for the digest, recheck the other object's state, and release only their own lock. A busy lock blocks the write. Reads, previews and ordinary ingestion do not acquire locks.
+
+If a writer crashes, there is no automatic takeover. Before an operator removes a stale lock, confirm that no writer on any machine is still working on that digest, check the record and managed object, and identify the exact stale lock. Never delete content to clear a conflict.
+
 ### Register an existing `fsp` photo
 
 On the sending machine, bind the actual RustFS backend to its logical archive store, e.g. set `blobRemote.fspBackends` to `{"rustfs":"fsp-archive"}`. Keep the archive separate from the managed root. Do not map an external disk backend to RustFS. Use the exact `backend` and `rel_path` from `fsp`, never a path guessed from dates or short hashes.
@@ -71,7 +79,7 @@ bun-wpkg blob register --backend "$backend" --rel-path "$rel_path" \
 
 Pass each known digest; omit only unknown ones. Registration reads the original once to compute SHA-256 and size and check the supplied digests. To also ingest a local Source from that download, add `--ingest "$slug" --case "$case_dir"`. Plain `pkg ingest` does not register anything.
 
-Registration requires archive and location-record read access and explicit permission to create a JSON record under the managed `locations/sha256/` prefix. Matching records are reused; conflicting records aren't overwritten. The receiver only needs the shared stores and read access. The record is a lookup hint, **not** another copy or proof the original remains available.
+Registration requires archive and location-record read access, a metadata check on the managed content address and permission to create a JSON record under the managed `locations/sha256/` prefix. Matching records are reused; conflicting records aren't overwritten. The receiver only needs the shared stores and read access. The record is a lookup hint, **not** another copy or proof the original remains available.
 
 ### Preview or backfill an ordinary blob
 

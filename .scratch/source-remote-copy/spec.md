@@ -1,6 +1,6 @@
 # Source Blob 的定位、补传与核验
 
-状态：访谈已确认，尚未实施。依据：[确认 Source 远端副本与恢复约定](issues/02-replica-grilling.md#answer)。
+状态：已在 `feat/source-remote-copy` 实施并通过隔离验收。依据：[确认 Source 远端副本与恢复约定](issues/02-replica-grilling.md#answer)、[并发写入约定](issues/10-serialize-remote-writes.md)。操作见 [Source 存储指南](../../references/source-storage.md#retrieve-one-source-blob)。
 
 给定一个 Source 文件的完整 SHA-256 和共享存储配置，即使没有原机器的缓存、Manifest 或 `fsp` 数据库，也能在 RustFS 上找到并核验已有字节。已归档的全景照片只读原件，不在同一套 RustFS 上再存一份。
 
