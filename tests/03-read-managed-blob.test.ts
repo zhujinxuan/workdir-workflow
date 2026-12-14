@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
@@ -28,6 +28,34 @@ test("reads the exact managed key when no shared record exists and no workdirs a
     expect(readFileSync(path.join(fixture.dir, "restored.bin"), "utf8")).toBe(BYTES);
     expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH }]);
     expect(readdirSync(fixture.dir).sort()).toEqual(["restored.bin", "wpkg.config.json"]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("only a delivered read records use, and an unsafe cache path cannot redirect the database", async () => {
+  const fixture = startBlobRemoteFixture();
+  const root = fixture.config.defaultRoot;
+  const cache = path.join(root, ".wpkg-blobs");
+  const db = path.join(cache, "policy.sqlite");
+  const outside = path.join(fixture.dir, "outside");
+  try {
+    mkdirSync(root);
+    fixture.setObject(OBJECT_PATH, BYTES);
+    expect((await fixture.run(["blob", "verify", SHA256])).exitCode).toBe(0);
+    expect(existsSync(cache)).toBe(false);
+    expect((await fixture.run(["blob", "read", SHA256, "--to", "first.bin", "--size", "1"])).exitCode).toBe(4);
+    expect(existsSync(cache)).toBe(false);
+    mkdirSync(outside);
+    symlinkSync(outside, cache, "junction");
+    expect((await fixture.run(["blob", "read", SHA256, "--to", "first.bin"])).exitCode).toBe(0);
+    expect(readdirSync(outside)).toEqual([]);
+    expect(readFileSync(path.join(fixture.dir, "first.bin"), "utf8")).toBe(BYTES);
+    if (process.platform === "win32") rmdirSync(cache);
+    else unlinkSync(cache);
+    expect((await fixture.run(["blob", "read", SHA256, "--to", "second.bin"])).exitCode).toBe(0);
+    expect(readFileSync(db).subarray(0, 16).toString()).toBe("SQLite format 3\0");
+    expect(readdirSync(cache)).toEqual(["policy.sqlite"]);
   } finally {
     await fixture.close();
   }

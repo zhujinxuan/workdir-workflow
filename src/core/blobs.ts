@@ -10,6 +10,7 @@ import {
   type WpkgConfig,
 } from "../schemas/config.ts";
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
+import { BLOBS_DIR_NAME } from "./blob-policy.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blob-read.ts";
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
 import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard } from "./current-slot-blobs.ts";
@@ -29,8 +30,6 @@ import {
   resolvePkgRef,
 } from "./store-ref.ts";
 import { discoverSystemVolumes, type SystemVolumeMount } from "./system-volumes.ts";
-
-export const BLOBS_DIR_NAME = ".wpkg-blobs";
 
 export interface MirrorDescriptor {
   readonly kind: "rustfs" | "hdd";
