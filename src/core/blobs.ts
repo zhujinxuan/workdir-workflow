@@ -252,6 +252,27 @@ export function storeBlobFromFile(
   }
 }
 
+/** Fill a private cache snapshot once, then publish it at the digest verified while writing it. */
+export async function storeVerifiedBlobSnapshot<T extends Pick<TreeEntry, "sha256" | "size">>(
+  workdirsRoot: string,
+  fillSnapshot: (snapshot: string) => Promise<T>,
+): Promise<{ readonly verified: T; readonly alreadyExisted: boolean }> {
+  const cacheRoot = getBlobStoreRoot(workdirsRoot);
+  assertCacheWritePaths(workdirsRoot, [cacheRoot]);
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  const stagingDir = fs.mkdtempSync(path.join(cacheRoot, ".staging-"));
+  try {
+    const snapshot = path.join(stagingDir, "blob");
+    const verified = await fillSnapshot(snapshot);
+    const blobPath = getBlobPath(workdirsRoot, verified.sha256);
+    assertCacheWritePaths(workdirsRoot, [blobPath]);
+    const { alreadyExisted } = publishBlobSnapshot(snapshot, blobPath, verified);
+    return { verified, alreadyExisted };
+  } finally {
+    removeBlobSnapshot(stagingDir);
+  }
+}
+
 export function storeSourceBlobBatch(
   workdirsRoot: string,
   files: readonly { readonly srcPath: string; readonly relPath: string }[],

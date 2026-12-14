@@ -12,6 +12,7 @@
     "wpkg": "bun src/cli/wpkg.ts"
   },
   "dependencies": {
+    "@noble/hashes": "^2.0.1",
     "@stricli/core": "^1.3.0",
     "@tmcw/togeojson": "^7.1.4",
     "@xmldom/xmldom": "^0.9.12",

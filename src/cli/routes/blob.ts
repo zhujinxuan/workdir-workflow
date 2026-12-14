@@ -9,6 +9,7 @@ import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
 import { BLOB_SOURCE_ORDER } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
+import { buildBlobRegisterCommand } from "./blob-register.ts";
 import { previewBlob } from "./blob-preview.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
@@ -297,6 +298,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       status: statusCommand,
       read: readCommand,
       verify: verifyCommand,
+      register: buildBlobRegisterCommand(deps.runCommand),
       preview: previewCommand,
       backfill: backfillCommand,
     },

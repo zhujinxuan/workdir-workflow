@@ -42,6 +42,7 @@ export const BlobRemoteConfigSchema = z.object({
     bucket: z.string().regex(/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/, "Expected a RustFS bucket name"),
     prefix: ObjectPathSchema.optional(),
   }).strict()),
+  fspBackends: z.record(z.string().min(1), StoreIdSchema).optional(),
   roots: z.record(z.string().min(1), z.string().min(1)).optional(),
   locations: z.record(z.string().regex(/^[0-9a-f]{64}$/),
     z.array(z.discriminatedUnion("kind", [HostBlobLocationSchema, VolumeBlobLocationSchema]))).optional(),
@@ -50,6 +51,22 @@ export const BlobRemoteConfigSchema = z.object({
     .refine(order => new Set(order).size === BLOB_SOURCE_ORDER.length, "List each blob source exactly once").optional(),
 }).strict().refine(config => Object.hasOwn(config.stores, config.managedStore), {
   path: ["managedStore"], message: "Must name a configured RustFS store",
+}).superRefine((config, ctx) => {
+  const managed = config.stores[config.managedStore];
+  if (managed === undefined) return;
+  for (const [backend, storeId] of Object.entries(config.fspBackends ?? {})) {
+    const store = Object.hasOwn(config.stores, storeId) ? config.stores[storeId] : undefined;
+    const a = managed.prefix;
+    const b = store?.prefix;
+    const overlapsManaged = store?.bucket === managed.bucket &&
+      (a === undefined || b === undefined || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
+    if (store === undefined || overlapsManaged) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom, path: ["fspBackends", backend],
+        message: "Must name a configured RustFS archive store disjoint from the managed store",
+      });
+    }
+  }
 });
 
 export type BlobRemoteConfig = z.infer<typeof BlobRemoteConfigSchema>;

@@ -5,6 +5,7 @@
     "": {
       "name": "workdir-workflow",
       "dependencies": {
+        "@noble/hashes": "^2.0.1",
         "@stricli/core": "^1.3.0",
         "@tmcw/togeojson": "^7.1.4",
         "@xmldom/xmldom": "^0.9.12",
@@ -28,6 +29,8 @@
     },
   },
   "packages": {
+    "@noble/hashes": ["@noble/hashes@2.5.0", "https://registry.npmmirror.com/@noble/hashes/-/hashes-2.5.0.tgz", {}, "sha512-SJV8dKyHXdSX3YveupF9LGoP5fzCZVsB0uC9m30zc0b3/K6yElQq4VKAaCnw06yr2/sznoE7FrBBFRVtiUi7nA=="],
+
     "@stricli/core": ["@stricli/core@1.3.0", "https://registry.npmmirror.com/@stricli/core/-/core-1.3.0.tgz", {}, "sha512-LnBe2HntygaLDU5trtjiC3J4C/YkmIZuM0XB52IF4qaLqJH09kgD1fnZiS2gaYUnt0nAN2a+1b4PSOBcfPrN4Q=="],
 
     "@tmcw/togeojson": ["@tmcw/togeojson@7.1.4", "https://registry.npmmirror.com/@tmcw/togeojson/-/togeojson-7.1.4.tgz", {}, "sha512-plPYr+qhVPoRPy7HwbptxPm8r4meK4KzdfLjJXGTxOONir/gIp9oFs5IqSaJLTmpT1/SUD3LLBGBMdg3S540pg=="],
