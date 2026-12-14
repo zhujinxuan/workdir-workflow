@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
+import { BlobPruneResultSchema } from "../src/schemas/blob.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
@@ -144,9 +145,10 @@ async function ingestPruneSource(fixture: {
   const input = putFile(fixture.dir, "input.bin", BYTES);
   const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
   expect(ingested.exitCode).toBe(0);
-  const { storeDir } = IngestResultSchema.parse(ingested.envelope.data);
+  const { pkgId, storeDir } = IngestResultSchema.parse(ingested.envelope.data);
   return {
     caseDir,
+    pkgId,
     output: path.join(storeDir, "out", "input.bin"),
     cached: path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH),
   };
@@ -222,6 +224,48 @@ test("prune rechecks the freeze boundary after the direct read", async () => {
     await fixture.close();
   }
 });
+
+test("a Current Slot published during the direct RustFS GET protects the verified Source from prune", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const rustfsRoot = path.join(fixture.dir, "rustfs-vfs");
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      mirrors: { rustfsRoot },
+      blobRemote: {
+        ...fixture.config.blobRemote,
+        mountBinding: { root: rustfsRoot, bucket: "wpkg-test", prefix: "wpkg-blobs" },
+      },
+    }));
+    const { pkgId, cached, output } = await ingestPruneSource(fixture);
+    const objectPath = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
+    fixture.objects.set(objectPath, async request => {
+      if (request.method === "HEAD") return new Response(null);
+      // The direct read cannot finish until a separate CLI has published the Slot.
+      const promoted = await fixture.run(["project", "slot", "set", "official", pkgId,
+        "--project", "isolated", "--note", "Approved while direct verification was pending"]);
+      expect(promoted.envelope.ok).toBe(true);
+      return new Response(BYTES);
+    });
+
+    const pruned = await fixture.run(["blob", "prune", "--budget", "0B"]);
+    expect(pruned.exitCode).toBe(0);
+    expect(BlobPruneResultSchema.parse(pruned.envelope.data)).toMatchObject({
+      status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, blockedUnmirroredCount: 0,
+      protectedBlobCount: 1, protectedBytes: 22, overBudgetBytes: 22,
+    });
+    expect(readFileSync(output, "utf8")).toBe(BYTES);
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(existsSync(rustfsRoot)).toBe(false);
+    expect(fixture.requests).toEqual([{ method: "HEAD", path: objectPath }, { method: "GET", path: objectPath }]);
+
+    const pinned = await fixture.run(["blob", "prune", "--budget", "0B"]);
+    expect(BlobPruneResultSchema.parse(pinned.envelope.data)).toMatchObject({ protectedBlobCount: 1, evictedBlobs: 0 });
+    expect(fixture.requests).toHaveLength(2);
+  } finally {
+    await fixture.close();
+  }
+}, 15_000);
 
 test("prune refuses other stores and distinguishes missing, unknown, and corrupt exact objects", async () => {
   const fixture = startBlobRemoteFixture();
