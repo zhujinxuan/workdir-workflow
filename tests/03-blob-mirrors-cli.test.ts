@@ -903,11 +903,10 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
           }
         };
       } else {
-        const lstat = fs.lstatSync;
-        let checks = 0;
-        fs.lstatSync = (file, options) => {
-          if (file === ${JSON.stringify(source.out)} && options?.bigint && ++checks === 2) promote();
-          return lstat(file, options);
+        const unlink = fs.unlinkSync;
+        fs.unlinkSync = (file) => {
+          if (file === ${JSON.stringify(source.out)}) promote();
+          return unlink(file);
         };
       }
     `);

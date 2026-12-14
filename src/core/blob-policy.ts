@@ -78,7 +78,7 @@ export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): 
       fs.closeSync(file);
     }
   }
-  if (mode === "write") assertNotFrozenLegacy([filename], cache);
+  if (mode === "write") assertNotFrozenLegacy([cache], cache);
   const db = new Database(filename, constants.SQLITE_OPEN_NOFOLLOW | (mode === "read"
     ? constants.SQLITE_OPEN_READONLY
     : constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE));

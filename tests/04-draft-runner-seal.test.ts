@@ -74,7 +74,7 @@ afterEach(() => {
   }
 });
 
-test("an executing Draft protects its Source bytes and a successful run records each digest only once", async () => {
+test.each(["complete", "interrupt"])("a live Draft protects Source bytes without pinning them after %s", async (finish) => {
   const tmp = makeTempDir();
   const root = path.join(tmp, "workdirs");
   const config = writeTempConfig(tmp, { defaultRoot: root });
@@ -105,7 +105,7 @@ test("an executing Draft protects its Source bytes and a successful run records 
     import path from "node:path";
     const ctx = await Bun.file(process.env.V5_CONTEXT).json();
     const first = await Bun.file(ctx.inputs.first.resolved_path).text();
-    await fetch(${JSON.stringify(server.url.href)});
+    if (!(await fetch(${JSON.stringify(server.url.href)})).ok) process.exit(8);
     const second = await Bun.file(ctx.inputs.second.resolved_path).text();
     await Bun.write(path.join(ctx.out_dir, "read.txt"), first + second);
   `);
@@ -120,17 +120,26 @@ test("an executing Draft protects its Source bytes and a successful run records 
     expect(pruned.exitCode).toBe(0);
     expect(parseEnvelope(pruned.stdout).data).toMatchObject({ status: "partial", activeBlobCount: 1, evictedBlobs: 0 });
     expect(fs.readFileSync(path.join(ingested.storeDir, "out", "source.txt"), "utf8")).toBe("Draft consumption fixture\n");
+    const sha256 = ingested.manifest.outputs[0]!.sha256;
+    if (finish === "interrupt") {
+      child.kill("SIGKILL");
+      await child.exited;
+      release(new Response("interrupted", { status: 409 }));
+      expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject({
+        activeBlobCount: 0, candidates: [{ sha256, usesInLast30Days: 0, lastUsedSource: "mtime" }],
+      });
+      return;
+    }
     release(new Response("continue"));
     expect(await child.exited).toBe(0);
     expect(fs.readFileSync(path.join(created.draftDir, "out", "read.txt"), "utf8")).toBe("Draft consumption fixture\n".repeat(2));
-    const sha256 = ingested.manifest.outputs[0]!.sha256;
     const once = { activeBlobCount: 0, candidates: [{ sha256, usesInLast30Days: 1, lastUsedSource: "usage" }] };
     expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject(once);
-    fs.writeFileSync(script, `Bun.file(${JSON.stringify(path.join(ingested.storeDir, "out", "source.txt"))}).text(); process.exit(8);`);
+    fs.writeFileSync(script, `await Bun.file(${JSON.stringify(path.join(ingested.storeDir, "out", "source.txt"))}).text(); process.exit(8);`);
     expect(run(runArgs).exitCode).not.toBe(0);
     expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject(once);
   } finally {
-    release(new Response("cleanup"));
+    release(new Response("cleanup", { status: 409 }));
     child.kill("SIGKILL");
     await server.stop(true);
     await child.exited;

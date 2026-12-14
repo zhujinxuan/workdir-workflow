@@ -116,6 +116,8 @@ export interface SealDraftInput {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly configPath?: string;
   readonly beforePublish?: (candidate: PackageManifest, finalStoreDir: string) => void;
+  /** For built-in metadata Recipes that declare Input Slots but do not read their bytes. */
+  readonly sourceUse?: "manifest-only";
 }
 
 export interface ResolvedDraft {
@@ -1621,6 +1623,6 @@ export function sealDraft(input: SealDraftInput): SealResult {
     cacheHit: cachePath !== undefined,
     ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
-  if (recipeRan) recordDraftSourceUse(pf);
+  if (recipeRan && input.sourceUse !== "manifest-only") recordDraftSourceUse(pf);
   return result;
 }

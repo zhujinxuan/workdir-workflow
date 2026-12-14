@@ -135,6 +135,8 @@ const errorDetails: DetailSchemas = {
     blockedUnmirroredCount: CountSchema,
     protectedBlobCount: CountSchema,
     protectedBytes: CountSchema,
+    activeBlobCount: CountSchema,
+    activeBytes: CountSchema,
     onlineMirrors: z.array(NonEmptyStringSchema),
   }).strict(),
   PRUNE_SLOT_PROTECTION_UNPROVEN: z.object({

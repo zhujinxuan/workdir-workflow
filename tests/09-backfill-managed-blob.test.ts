@@ -175,6 +175,10 @@ test("a backfill enqueued during prune read-back protects both cache and sealed 
     await Promise.race([reading.promise, pruning.then(result => { throw new Error(`Prune did not reach direct GET: ${result.stdout}`); })]);
     expect((await fixture.run([...BACKFILL_ARGS, "--enqueue", "--size", "22"], env)).envelope)
       .toMatchObject({ ok: true, data: { state: "pending" } });
+    expect((await fixture.run(["blob", "prune", "--plan", "--budget", "0B"], env)).envelope)
+      .toMatchObject({ ok: true, data: {
+        initialBytes: 22, pendingBlobCount: 1, pendingBytes: 22, candidates: [], potentialReadbackBytes: 0,
+      } });
     release.resolve();
     expect((await pruning).envelope).toMatchObject({ ok: true, data: {
       status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, remainingBytes: 22,

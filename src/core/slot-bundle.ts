@@ -176,6 +176,7 @@ export function createSlotBundle(input: CreateSlotBundleInput) {
       fs.writeFileSync(path.join(draft.draftDir, "scripts", "bundle.js"), bundleRecipe(bundle));
       return sealDraft({
         draftRef: draft.draftId, caseOption: caseDir, cwd: input.cwd, configPath: input.configPath, env: input.env,
+        ...(input.copy ? {} : { sourceUse: "manifest-only" }),
         ...(beforePublish === undefined ? {} : { beforePublish }),
       });
     } catch (error) {

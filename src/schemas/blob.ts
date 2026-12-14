@@ -108,6 +108,8 @@ export const BlobPrunePlanSchema = z.object({
   protectedBytes: CountSchema,
   activeBlobCount: CountSchema,
   activeBytes: CountSchema,
+  pendingBlobCount: CountSchema,
+  pendingBytes: CountSchema,
   usageHistory: z.enum(["none", "available", "unavailable"]),
   candidates: z.array(z.object({
     sha256: Sha256PrefixedSchema,
