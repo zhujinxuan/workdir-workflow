@@ -460,7 +460,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
         else blobFiles.push(p);
       }
     };
-    walkBlobs(path.join(workdirsRoot, ".wpkg-blobs"));
+    walkBlobs(path.join(workdirsRoot, ".wpkg-blobs", "sha256"));
     expect(blobFiles).toEqual([blobPath]);
   });
 
