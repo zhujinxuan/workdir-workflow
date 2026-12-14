@@ -1,6 +1,7 @@
 import { lstat, mkdtemp, open, realpath, rm, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type { StoreBlobLocation } from "../schemas/blob-remote.ts";
+import type { VolumeBlobLocation } from "../schemas/blob-volume.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import { Sha256PrefixedSchema, type Sha256Prefixed } from "../schemas/package.ts";
 import { publishArchiveNoReplace } from "./archive-publication.ts";
@@ -25,7 +26,7 @@ export function parseBlobQuery(digest: string, sizeFlag?: string): BlobQuery {
   return { sha256: parsed.data, size };
 }
 
-export type BlobLocation = StoreBlobLocation;
+export type BlobLocation = StoreBlobLocation | VolumeBlobLocation;
 export interface BlobCandidate {
   readonly location: BlobLocation;
   readonly open: () => Promise<ReadableStream<Uint8Array>>;
@@ -44,6 +45,9 @@ interface BlobReadFailure {
 }
 
 export function describeBlobLocation(location: BlobLocation): string {
+  if (location.kind === "volume") {
+    return `${location.host}:${location.volume.kind}:${location.volume.id}:${location.path}`;
+  }
   return `${location.store}:${location.path}`;
 }
 

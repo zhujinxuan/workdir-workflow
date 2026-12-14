@@ -1,4 +1,5 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
+import { localBlobCandidates } from "../../core/blob-local.ts";
 import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { managedBlobLocation, requireBlobRemote, rustFsCandidate } from "../../core/blob-remote.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
@@ -200,7 +201,12 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
         const query = parseBlobQuery(digest, flags.size);
         const { config } = loadWpkgConfig(this.configPath, this.env);
         const remote = requireBlobRemote(config.blobRemote);
-        const result = await readBlobCandidates(query, [rustFsCandidate(remote, this.env, managedBlobLocation(remote, query))], {
+        const { env } = this;
+        function* candidates() {
+          yield* localBlobCandidates(config, query);
+          yield rustFsCandidate(remote, env, managedBlobLocation(remote, query));
+        }
+        const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,
         });
         return {
