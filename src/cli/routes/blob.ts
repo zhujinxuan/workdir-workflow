@@ -1,12 +1,15 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
+import { localBlobCandidates } from "../../core/blob-local.ts";
 import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { requireBlobRemote } from "../../core/blob-remote.ts";
 import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
+import { BLOB_SOURCE_ORDER } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 import { buildBlobRegisterCommand } from "./blob-register.ts";
+import { previewBlob } from "./blob-preview.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
@@ -201,8 +204,24 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       await deps.runCommand(this, "blob read", async () => {
         const query = parseBlobQuery(digest, flags.size);
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const remote = requireBlobRemote(config.blobRemote);
-        const result = await readBlobCandidates(query, rustFsBlobCandidates(remote, this.env, query), {
+        const { cwd, env } = this;
+        const remote = config.blobRemote;
+        async function* candidates() {
+          for (const source of remote?.order ?? BLOB_SOURCE_ORDER) {
+            switch (source) {
+              case "shared":
+              case "managed":
+                if (remote !== undefined) yield* rustFsBlobCandidates(remote, env, query, source);
+                break;
+              case "cache":
+              case "locations":
+              case "mirrors":
+                yield* localBlobCandidates(config, query, cwd, env, source);
+                break;
+            }
+          }
+        }
+        const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,
         });
         return {
@@ -237,6 +256,17 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
   });
 
+  const previewCommand = buildCommand<BlobDigestFlags, [digest: string], WpkgContext>({
+    docs: { brief: "Preview Source blob candidates and managed backfill without reading blob contents or writing" },
+    parameters: {
+      flags: { ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag },
+      positional: digestPositional,
+    },
+    async func(this: WpkgContext, flags, digest) {
+      await deps.runCommand(this, "blob preview", () => previewBlob(this, digest, flags.size));
+    },
+  });
+
   return buildRouteMap({
     routes: {
       push: pushCommand,
@@ -246,6 +276,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       read: readCommand,
       verify: verifyCommand,
       register: buildBlobRegisterCommand(deps.runCommand),
+      preview: previewCommand,
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
   });

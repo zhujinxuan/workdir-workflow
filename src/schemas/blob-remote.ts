@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { HostBlobLocationSchema } from "./blob-host.ts";
+import { VolumeBindingSchema, VolumeBlobLocationSchema } from "./blob-volume.ts";
 
 const StoreIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "Expected a RustFS store id");
 const EnvNameSchema = z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "Expected an environment variable name");
@@ -24,6 +26,9 @@ const RustFsEndpointSchema = z.string().url().refine(value => {
     url.pathname === "/" && !url.username && !url.password && !/[?#\\]/.test(value);
 }, "Expected an HTTP(S) origin, without credentials, path, query or fragment");
 
+export const BLOB_SOURCE_ORDER = ["cache", "locations", "mirrors", "shared", "managed"] as const;
+export type BlobSource = (typeof BLOB_SOURCE_ORDER)[number];
+
 export const BlobRemoteConfigSchema = z.object({
   endpoint: RustFsEndpointSchema,
   region: z.string().regex(/^[a-zA-Z0-9-]+$/).default("us-east-1"),
@@ -38,6 +43,12 @@ export const BlobRemoteConfigSchema = z.object({
     prefix: ObjectPathSchema.optional(),
   }).strict()),
   fspBackends: z.record(z.string().min(1), StoreIdSchema).optional(),
+  roots: z.record(z.string().min(1), z.string().min(1)).optional(),
+  locations: z.record(z.string().regex(/^[0-9a-f]{64}$/),
+    z.array(z.discriminatedUnion("kind", [HostBlobLocationSchema, VolumeBlobLocationSchema]))).optional(),
+  volumeBindings: z.array(VolumeBindingSchema).optional(),
+  order: z.array(z.enum(BLOB_SOURCE_ORDER)).length(BLOB_SOURCE_ORDER.length)
+    .refine(order => new Set(order).size === BLOB_SOURCE_ORDER.length, "List each blob source exactly once").optional(),
 }).strict().refine(config => Object.hasOwn(config.stores, config.managedStore), {
   path: ["managedStore"], message: "Must name a configured RustFS store",
 }).superRefine((config, ctx) => {
