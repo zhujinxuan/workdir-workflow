@@ -12,6 +12,7 @@ import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgCo
 
 const CLI_ENTRY = fileURLToPath(new URL("../wpkg.ts", import.meta.url));
 const EXPECTED_ROOT_ENV = "WPKG_BLOB_WORK_EXPECTED_ROOT";
+const EXPECTED_TASK_ENV = "WPKG_BLOB_WORK_EXPECTED_PRUNE_TASK";
 
 type Env = Readonly<Record<string, string | undefined>>;
 interface BlobWorkFlags extends GlobalFlags {
@@ -20,10 +21,11 @@ interface BlobWorkFlags extends GlobalFlags {
 }
 
 /** Launch one drain without inheriting foreground handles or waiting for worker I/O. */
-export function startBlobWorkInBackground(configPath: string, root: string, cwd: string, env: Env) {
+export function startBlobWorkInBackground(configPath: string, root: string, cwd: string, env: Env, onlyTask?: string) {
   const { promise, resolve, reject } = Promise.withResolvers<{ state: "started"; pid: number }>();
   const child = spawn(process.execPath, [CLI_ENTRY, "blob", "work", "--config", configPath], {
-    cwd, env: { ...env, [EXPECTED_ROOT_ENV]: root }, detached: true, stdio: "ignore", windowsHide: true,
+    cwd, env: { ...env, [EXPECTED_ROOT_ENV]: root, [EXPECTED_TASK_ENV]: onlyTask },
+    detached: true, stdio: "ignore", windowsHide: true,
   });
   child.once("error", reject);
   child.once("spawn", () => {
@@ -61,7 +63,7 @@ export function buildBlobWorkCommand(
           const data = await startBlobWorkInBackground(configPath, root, this.cwd, this.env);
           return { data, humanText: `Started a one-shot blob worker (PID ${data.pid}).` };
         }
-        const data = await drainBlobWork(root, blobWorkHandlers(config, this.env, this.cwd, root), flags.retry);
+        const data = await drainBlobWork(root, blobWorkHandlers(config, this.env, this.cwd, root), flags.retry, this.env[EXPECTED_TASK_ENV]);
         if (data.state === "busy") return { data, humanText: "A worker is already active for this Workdirs root." };
         const lines = data.tasks.map(task => `  ${task.taskId} ${task.kind} ${task.sha256 ?? task.key}: ${task.state}${task.error === null ? "" : ` (${task.error.code}: ${task.error.message})`}`);
         return { data, humanText: [`Blob work drained (${data.tasks.length} task(s)).`, ...lines].join("\n") };

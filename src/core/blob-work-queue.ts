@@ -4,6 +4,7 @@ import { z } from "zod";
 import { BlobWorkIntentSchema, BlobWorkTargetSchema, BlobWorkTaskSchema } from "../schemas/blob-work.ts";
 import { EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import { Sha256PrefixedSchema, type Sha256Prefixed } from "../schemas/package.ts";
+import { omitRetiredBlobFromUsage } from "./blob-cache-usage.ts";
 import { BLOBS_DIR_NAME, openBlobPolicyDb } from "./blob-policy.ts";
 import { WpkgError } from "./exit.ts";
 import { tryAcquireFileLock } from "./file-lock.ts";
@@ -14,13 +15,16 @@ export type BlobWorkIntent = z.infer<typeof BlobWorkIntentSchema>;
 export type BlobWorkTask = z.infer<typeof BlobWorkTaskSchema>;
 
 type BlobWorkFinish = { readonly state: "verified" | "registered" | "completed"; readonly result?: unknown };
-export type BlobWorkHandler = (task: BlobWorkTask, noteUpload: (result: unknown) => void) => Promise<BlobWorkFinish>;
+type WorkCheckpoint = (result: unknown, payload?: unknown) => void;
+export type BlobWorkHandler = (task: BlobWorkTask, noteUpload: (result: unknown) => void, checkpoint: WorkCheckpoint) => Promise<BlobWorkFinish>;
 
 const INCOMPLETE = "state IN ('pending', 'running', 'failed', 'conflict', 'uploaded_unverified')";
 const RUNNABLE = "(state = 'pending' OR (state = 'uploaded_unverified' AND error IS NULL))";
+export const PRUNE_WORK_KIND = "prune";
 const PROTECTS_SOURCE = `kind = 'backfill' AND ${INCOMPLETE}`;
-const COLUMNS = `id AS taskId, kind, work_key AS key, target, sha256, size, payload,
+const OBSERVATION_COLUMNS = `id AS taskId, kind, work_key AS key, target, sha256, size,
   state, queued_at AS queuedAt, updated_at AS updatedAt, attempts, result, error`;
+const COLUMNS = `${OBSERVATION_COLUMNS}, payload`;
 
 function hasWorkTable(db: Database): boolean {
   return db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blob_work'").get() !== null;
@@ -60,7 +64,7 @@ export function enqueueBlobWork(root: string, input: BlobWorkIntent) {
     `);
     const target = JSON.stringify(intent.target);
     const existing = db.query(`SELECT ${COLUMNS} FROM blob_work
-      WHERE kind = ? AND work_key = ? AND target = ? AND ${INCOMPLETE}`).get(intent.kind, intent.key, target);
+      WHERE kind = ? AND work_key = ? AND target = ? AND ${intent.kind === PRUNE_WORK_KIND ? "1" : INCOMPLETE}`).get(intent.kind, intent.key, target);
     if (existing !== null) {
       const task = decodeTask(existing);
       if (intent.size !== null && task.size !== null && intent.size !== task.size) {
@@ -90,7 +94,22 @@ export function listBlobWork(root: string): BlobWorkTask[] {
   const db = openBlobPolicyDb(root, "read");
   if (db === null) return [];
   try {
-    return hasWorkTable(db) ? db.query(`SELECT ${COLUMNS} FROM blob_work ORDER BY queued_at, id`).all().map(decodeTask) : [];
+    // Status observes progress, not the potentially large authorized candidate snapshot.
+    return hasWorkTable(db) ? db.query(`SELECT ${OBSERVATION_COLUMNS}, 'null' AS payload FROM blob_work ORDER BY queued_at, id`).all().map(decodeTask) : [];
+  } finally {
+    db.close();
+  }
+}
+
+export function latestPruneWork(root: string) {
+  const db = openBlobPolicyDb(root, "read");
+  if (db === null) return null;
+  try {
+    return hasWorkTable(db)
+      ? db.query<Pick<BlobWorkTask, "taskId" | "state">, [string]>(
+        "SELECT id AS taskId, state FROM blob_work WHERE kind = ? ORDER BY rowid DESC LIMIT 1",
+      ).get(PRUNE_WORK_KIND)
+      : null;
   } finally {
     db.close();
   }
@@ -113,10 +132,10 @@ export function readBlobWorkProtectedDigests(root: string): ReadonlySet<Sha256Pr
 }
 
 /** Linearize local unlinks with accepting new work, even if the queue did not exist before verification. */
-export function withBlobWorkPruneGuard(root: string, sha256: Sha256Prefixed, unlink: () => void): boolean {
+export function withBlobWorkPruneGuard(root: string, sha256: Sha256Prefixed, unlink: () => true | undefined): boolean {
   return writeWorkDb(root, db => db.transaction(() => {
     if (hasWorkTable(db) && db.query(`SELECT 1 FROM blob_work WHERE sha256 = ? AND ${PROTECTS_SOURCE} LIMIT 1`).get(sha256) !== null) return false;
-    unlink();
+    if (unlink()) omitRetiredBlobFromUsage(db, sha256);
     return true;
   }).immediate());
 }
@@ -125,7 +144,7 @@ function retryWork(db: Database, taskId: string, handlers: Readonly<Record<strin
   const row = db.query(`SELECT ${COLUMNS} FROM blob_work WHERE id = ?`).get(taskId);
   if (row === null) throw unknownTask(taskId);
   const task = decodeTask(row);
-  if (!Object.hasOwn(handlers, task.kind) || task.state === "verified" || task.state === "registered" || task.state === "completed") {
+  if (task.kind === PRUNE_WORK_KIND || !Object.hasOwn(handlers, task.kind) || task.state === "verified" || task.state === "registered" || task.state === "completed") {
     throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_NOT_RETRYABLE", `Work ${taskId} cannot be retried (${task.state}).`, { taskId });
   }
   db.query("UPDATE blob_work SET state = 'pending', updated_at = ? WHERE id = ?").run(new Date().toISOString(), taskId);
@@ -137,7 +156,7 @@ function unknownTask(taskId: string) {
 
 /** A kernel-owned lock lets only one worker run per root, without keeping a SQLite transaction
  * open across network operations. On interruption the OS releases it and checkpoints survive. */
-export async function drainBlobWork(root: string, handlers: Readonly<Record<string, BlobWorkHandler>>, retry?: string) {
+export async function drainBlobWork(root: string, handlers: Readonly<Record<string, BlobWorkHandler>>, retry?: string, onlyTask?: string) {
   const tasks: BlobWorkTask[] = [];
   if (retry !== undefined && !z.string().uuid().safeParse(retry).success) {
     throw new WpkgError(EXIT_USAGE_OR_FREEZE, "BLOB_WORK_INVALID_ID", "Expected a task ID from a blob work receipt.");
@@ -162,6 +181,16 @@ export async function drainBlobWork(root: string, handlers: Readonly<Record<stri
       release();
     }
   };
+  const finishTask = (store: (db: Database) => BlobWorkTask) => writeWorkDb(root, db => {
+    if (onlyTask === undefined) return store(db);
+    return db.transaction(() => {
+      const finished = store(db);
+      // A later confirmation must not observe a terminal round while this
+      // scoped worker still owns the root lock and can no longer claim work.
+      stopWorker();
+      return finished;
+    }).immediate();
+  });
   try {
     const hasTasks = writeWorkDb(root, db => db.transaction(() => {
       if (!hasWorkTable(db)) {
@@ -169,7 +198,12 @@ export async function drainBlobWork(root: string, handlers: Readonly<Record<stri
         stopWorker();
         return false;
       }
-      db.query("UPDATE blob_work SET state = 'pending', updated_at = ? WHERE state = 'running'").run(new Date().toISOString());
+      if (onlyTask === undefined) {
+        db.query("UPDATE blob_work SET state = 'pending', updated_at = ? WHERE state = 'running'").run(new Date().toISOString());
+      } else {
+        db.query("UPDATE blob_work SET state = 'pending', updated_at = ? WHERE state = 'running' AND id = ? AND kind = ?")
+          .run(new Date().toISOString(), onlyTask, PRUNE_WORK_KIND);
+      }
       if (retry !== undefined) retryWork(db, retry, handlers);
       return true;
     }).immediate());
@@ -182,8 +216,10 @@ export async function drainBlobWork(root: string, handlers: Readonly<Record<stri
       const task = writeWorkDb(root, db => db.transaction(() => {
         // A retry authorizes only the named failed task to run again. Other
         // already-pending work is still drained by this worker afterwards.
-        const row = firstTask === undefined ? db.query(claimSql).get(...kinds)
-          : db.query(`SELECT ${COLUMNS} FROM blob_work WHERE id = ?`).get(firstTask);
+        const row = onlyTask !== undefined
+          ? db.query(`SELECT ${COLUMNS} FROM blob_work WHERE id = ? AND kind = ? AND ${RUNNABLE}`).get(onlyTask, PRUNE_WORK_KIND)
+          : firstTask === undefined ? db.query(claimSql).get(...kinds)
+            : db.query(`SELECT ${COLUMNS} FROM blob_work WHERE id = ?`).get(firstTask);
         firstTask = undefined;
         if (row === null) {
           // Release ownership before committing the empty-queue observation.
@@ -198,26 +234,32 @@ export async function drainBlobWork(root: string, handlers: Readonly<Record<stri
         return task;
       }).immediate());
       if (task === undefined) return { state: "drained" as const, tasks };
-      let uploaded = task.result !== null;
+      let uploaded = task.kind === "backfill" && task.result !== null;
       let finish: BlobWorkFinish;
       try {
         finish = await handlers[task.kind]!(task, result => {
           writeWorkDb(root, db => db.query(`UPDATE blob_work SET state = 'uploaded_unverified', result = ?, error = NULL,
             updated_at = ? WHERE id = ?`).run(JSON.stringify(result), new Date().toISOString(), task.taskId));
           uploaded = true;
+        }, (result, payload) => {
+          writeWorkDb(root, db => db.query(`UPDATE blob_work SET result = ?, payload = coalesce(?, payload),
+            updated_at = ? WHERE id = ?`).run(JSON.stringify(result), payload === undefined ? null : JSON.stringify(payload),
+            new Date().toISOString(), task.taskId));
         });
       } catch (error) {
         const checkedAt = new Date().toISOString();
         const failure = error instanceof WpkgError ? { code: error.code, message: error.message, checkedAt }
           : { code: "BLOB_WORK_FAILED", message: "Blob work stopped before completion.", checkedAt };
         const state = failure.code === "BLOB_BACKFILL_CONFLICT" ? "conflict" : uploaded ? "uploaded_unverified" : "failed";
-        tasks.push(writeWorkDb(root, db => decodeTask(db.query(`UPDATE blob_work SET state = ?, error = ?, updated_at = ?
+        tasks.push(finishTask(db => decodeTask(db.query(`UPDATE blob_work SET state = ?, error = ?, updated_at = ?
           WHERE id = ? RETURNING ${COLUMNS}`).get(state, JSON.stringify(failure), checkedAt, task.taskId))));
+        if (onlyTask !== undefined) return { state: "drained" as const, tasks };
         continue;
       }
-      tasks.push(writeWorkDb(root, db => decodeTask(db.query(`UPDATE blob_work SET state = ?, result = ?, error = NULL,
-        updated_at = ? WHERE id = ? RETURNING ${COLUMNS}`).get(finish.state, finish.result === undefined ? null : JSON.stringify(finish.result),
-        new Date().toISOString(), task.taskId))));
+      tasks.push(finishTask(db => decodeTask(db.query(`UPDATE blob_work SET state = ?, result = ?, error = NULL,
+        updated_at = ?, payload = CASE WHEN kind = 'prune' THEN 'null' ELSE payload END WHERE id = ? RETURNING ${COLUMNS}`)
+        .get(finish.state, finish.result === undefined ? null : JSON.stringify(finish.result), new Date().toISOString(), task.taskId))));
+      if (onlyTask !== undefined) return { state: "drained" as const, tasks };
     }
   } finally {
     stopWorker();

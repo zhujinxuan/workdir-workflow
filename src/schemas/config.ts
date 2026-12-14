@@ -34,9 +34,14 @@ export type MirrorConfig = z.infer<typeof MirrorConfigSchema>;
 
 export const BlobCacheConfigSchema = z
   .object({
-    budgetBytes: z.number().int().positive().optional(),
+    budgetBytes: z.number().int().positive().safe().optional(),
+    lowWaterBytes: z.number().int().nonnegative().safe().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ budgetBytes, lowWaterBytes }) => lowWaterBytes === undefined || lowWaterBytes < (budgetBytes ?? DEFAULT_BLOB_CACHE_BUDGET_BYTES),
+    { path: ["lowWaterBytes"], message: "Low water must be below blobCache.budgetBytes" },
+  );
 
 export type BlobCacheConfig = z.infer<typeof BlobCacheConfigSchema>;
 

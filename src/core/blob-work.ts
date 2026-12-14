@@ -6,8 +6,9 @@ import { EXIT_PRECONDITION } from "../schemas/exit-code.ts";
 import { backfillManagedBlob } from "./blob-backfill.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates, verifyBlobCandidates, type BlobQuery } from "./blob-read.ts";
 import { managedBlobLocation, requireBlobRemote, resolveRustFsEndpoint, rustFsCandidate } from "./blob-remote.ts";
-import { enqueueBlobWork, type BlobWorkHandler, type BlobWorkTarget } from "./blob-work-queue.ts";
-import { resolveWorkdirsRoot, storeVerifiedBlobSnapshot } from "./blobs.ts";
+import { ConfirmedPruneIntent, PruneRoundProgress, pruneFileIdentity } from "./blob-prune-round.ts";
+import { enqueueBlobWork, latestPruneWork, PRUNE_WORK_KIND, type BlobWorkHandler, type BlobWorkTarget } from "./blob-work-queue.ts";
+import { bindRustFsPruneTarget, blobCacheWatermarks, pruneBlobs, resolveWorkdirsRoot, scanLocalBlobs, storeVerifiedBlobSnapshot } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 
@@ -47,6 +48,47 @@ export function enqueueBlobPrefetch(root: string, config: WpkgConfig, env: Env, 
     kind: "prefetch", key: query.sha256, sha256: query.sha256, size: query.size ?? null,
     target: rustFsBlobWorkTarget(remote, env, store ?? remote.managedStore),
   });
+}
+
+function pruneReadbackTarget(config: WpkgConfig, env: Env, root: string): BlobWorkTarget | null {
+  const direct = bindRustFsPruneTarget(config, root);
+  if ("reason" in direct) return null;
+  try {
+    return rustFsBlobWorkTarget(direct.remote, env, direct.remote.managedStore);
+  } catch (error) {
+    if (error instanceof WpkgError && error.code === "BLOB_WORK_TARGET_NOT_CONFIGURED") return null;
+    throw error;
+  }
+}
+
+export function confirmBlobPrune(root: string, config: WpkgConfig, env: Env, cwd: string) {
+  const latest = latestPruneWork(root);
+  if (latest !== null && (latest.state === "pending" || latest.state === "running")) {
+    return { ...latest, workdirsRoot: root, received: true as const, reused: true };
+  }
+  const watermarks = blobCacheWatermarks(config);
+  const blobs = scanLocalBlobs(root);
+  const localBytes = blobs.reduce((sum, blob) => sum + blob.size, 0);
+  if (localBytes < watermarks.highWaterBytes) {
+    return { state: "below-high-water" as const, workdirsRoot: root, localBytes, ...watermarks };
+  }
+  const rootStat = fs.lstatSync(root, { bigint: true });
+  assertNotFrozenLegacy([root], cwd);
+  const intent = ConfirmedPruneIntent.parse({
+    ...watermarks, rootIdentity: pruneFileIdentity(rootStat), readbackTarget: pruneReadbackTarget(config, env, root),
+    hddIds: (config.mirrors?.removableHdds ?? []).map(hdd => hdd.mirror_uuid.trim().toLowerCase()),
+    // The worker may shrink this set, but bytes appearing after confirmation
+    // are not in the user's authorization even if the worker starts later.
+    candidates: blobs.flatMap(blob => {
+      const stat = fs.lstatSync(blob.blobPath, { bigint: true, throwIfNoEntry: false });
+      return stat?.isFile() && stat.size === BigInt(blob.size)
+        ? [{ sha256: blob.sha256, size: blob.size, identity: pruneFileIdentity(stat) }] : [];
+    }),
+  });
+  const receipt = enqueueBlobWork(root, {
+    kind: PRUNE_WORK_KIND, key: latest?.taskId ?? "first", target: null, sha256: null, size: null, payload: intent,
+  });
+  return { ...receipt, workdirsRoot: root };
 }
 
 export function blobWorkHandlers(
@@ -102,5 +144,25 @@ export function blobWorkHandlers(
     );
     return { state: "verified", result: { ...verified, alreadyExisted } };
   };
-  return { backfill, prefetch };
+  const prune: BlobWorkHandler = async (task, _noteUpload, checkpoint) => {
+    const intent = ConfirmedPruneIntent.parse(task.payload);
+    const progress = task.result === null ? null : PruneRoundProgress.parse(task.result);
+    const stat = fs.lstatSync(workdirsRoot, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isDirectory() || pruneFileIdentity(stat) !== intent.rootIdentity) {
+      throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_ROOT_CHANGED", "The original Workdirs root no longer matches this confirmed prune round.");
+    }
+    const target = pruneReadbackTarget(config, env, workdirsRoot);
+    const expected = intent.readbackTarget;
+    const result = await pruneBlobs({
+      config, cwd, env, budget: `${intent.lowWaterBytes}B`,
+      round: {
+        taskId: task.taskId, intent, progress,
+        checkpoint: (next, candidates) => checkpoint(next, candidates === undefined ? undefined : { ...intent, candidates }),
+        readbackStillMatches: expected !== null && target !== null &&
+          target.origin === expected.origin && target.bucket === expected.bucket && target.prefix === expected.prefix,
+      },
+    });
+    return { state: "completed", result: { ...result, checkedAt: new Date().toISOString() } };
+  };
+  return { backfill, prefetch, [PRUNE_WORK_KIND]: prune };
 }

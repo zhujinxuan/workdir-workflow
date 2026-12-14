@@ -7,6 +7,7 @@ import {
   run,
   type StricliProcess,
 } from "@stricli/core";
+import { takeBlobCacheGrowthAdvisories } from "../core/blobs.ts";
 import { loadWpkgConfig } from "../core/config.ts";
 import { WpkgError, writeErrorOutput, writeSuccessOutput, type OutputStreams } from "../core/exit.ts";
 import { assertNotFrozenLegacy } from "../core/freeze.ts";
@@ -47,6 +48,7 @@ async function runWpkgCommand(
   ctx.commandName = commandName;
   try {
     const result = await fn();
+    ctx.advisories.push(...takeBlobCacheGrowthAdvisories(() => loadWpkgConfig(ctx.configPath, ctx.env).config));
     writeSuccessOutput(ctx.realStreams, {
       json: ctx.json,
       command: commandName,

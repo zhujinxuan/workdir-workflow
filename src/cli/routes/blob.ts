@@ -2,24 +2,28 @@ import { buildCommand, buildRouteMap } from "@stricli/core";
 import { backfillManagedBlob } from "../../core/blob-backfill.ts";
 import { acquireBlobUseLease } from "../../core/blob-in-use.ts";
 import { localBlobCandidates } from "../../core/blob-local.ts";
+import { PruneRoundProgress } from "../../core/blob-prune-round.ts";
 import { BlobSourceError, describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { requireBlobRemote } from "../../core/blob-remote.ts";
 import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { recordBlobUse } from "../../core/blob-usage.ts";
-import { enqueueBlobBackfill, enqueueBlobPrefetch } from "../../core/blob-work.ts";
-import { getBlobStatus, planBlobPrune, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
+import { confirmBlobPrune, enqueueBlobBackfill, enqueueBlobPrefetch } from "../../core/blob-work.ts";
+import { blobCacheWatermarks, getBlobStatus, planBlobPrune, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
-import { BlobPrunePlanSchema, BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
+import { WpkgError } from "../../core/exit.ts";
+import { EXIT_USAGE_OR_FREEZE } from "../../schemas/exit-code.ts";
+import { BlobPrunePlanSchema, BlobPruneResultSchema, BlobPruneWorkResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
 import { BLOB_SOURCE_ORDER, isRustFsBlobSource, StoreBlobLocationSchema } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 import { buildBlobRegisterCommand } from "./blob-register.ts";
 import { previewBlob } from "./blob-preview.ts";
-import { buildBlobWorkCommand } from "./blob-work.ts";
+import { buildBlobWorkCommand, startBlobWorkInBackground } from "./blob-work.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
   readonly case?: string | undefined;
   readonly plan?: boolean;
+  readonly confirm?: boolean;
 }
 
 interface BlobDigestFlags extends GlobalFlags {
@@ -107,8 +111,14 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
           config,
           cwd: this.cwd,
         });
+        const { watermark } = status;
         const humanText = [
           `Blob Cache (${status.workdirsRoot}): ${status.localBytes} / ${status.budgetBytes} bytes (${status.utilizationPercent}%), ${status.localBlobCount} blob(s)`,
+          `Cache watermarks: high ${watermark.highWaterBytes}, low ${watermark.lowWaterBytes} bytes`,
+          ...(watermark.estimate === null ? [] : [
+            `High-water reached: ${watermark.estimate.protectedBytes} protected bytes, up to ${watermark.estimate.potentialReclaimBytes} bytes reclaimable, up to ${watermark.estimate.potentialReadbackBytes} remote bytes to verify. Use wpkg blob prune --confirm to authorize one background round.`,
+            ...watermark.estimate.advisories,
+          ]),
           `Local observation at ${status.observedAt}: ${status.dehydratedPackageCount} dehydrated package(s) (${status.dehydratedFileCount} file(s))`,
           `Configured mirrors: ${status.configuredMirrorCount} (reachability and sync not checked)`,
           ...status.mirrors.map(m => `  - ${m.kind}:${m.label}`),
@@ -118,6 +128,19 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
             const failure = task.error === null ? "" : `; ${task.error.code}: ${task.error.message} (${task.error.checkedAt})`;
             const retry = task.retryable ? `; retry with wpkg blob work --retry ${task.taskId}` : "";
             const result = task.result;
+            if (task.kind === "prune") {
+              const prefix = `  - ${task.taskId} prune: ${task.state} (${task.updatedAt})`;
+              const finished = BlobPruneWorkResultSchema.safeParse(result);
+              if (finished.success) {
+                const round = finished.data;
+                return [`${prefix}; ${round.status}, ${round.evictedBytes} bytes released, ${round.remainingBytes} remain (${round.overBudgetBytes} above target)`,
+                  ...round.advisories.map(reason => `    ${reason}`)].join("\n");
+              }
+              const progress = PruneRoundProgress.safeParse(result);
+              return progress.success
+                ? `${prefix}; ${progress.data.status}, ${progress.data.cursor}/${progress.data.candidateCount} candidates considered, ${progress.data.evictedBytes} bytes released${failure}`
+                : `${prefix}${failure}`;
+            }
             const location = typeof result === "object" && result !== null && "location" in result
               ? StoreBlobLocationSchema.safeParse(result.location) : undefined;
             const source = task.kind === "prefetch" && location?.success ? ` from ${describeBlobLocation(location.data)}` : "";
@@ -136,16 +159,17 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
 
   const pruneCommand = buildCommand<BlobPruneFlags, [], WpkgContext>({
     docs: {
-      brief: "Prune cold, independently verified Source blobs over budget",
+      brief: "Plan cache reclamation, confirm a background round, or manually prune to an explicit budget",
     },
     parameters: {
       flags: {
         ...SHARED_GLOBAL_FLAGS,
         plan: { kind: "boolean", brief: "Show a read-only local plan without testing mirrors or reclaiming bytes", optional: true },
+        confirm: { kind: "boolean", brief: "Authorize one root-wide background round to the configured low-water mark", optional: true },
         budget: {
           kind: "parsed",
           parse: (val: string) => val,
-          brief: "Target cache byte budget (e.g. 10GB, 500MB, 1024B; defaults to config)",
+          brief: "Explicit manual eviction target (e.g. 10GB, 500MB, 1024B); combine with --plan to preview",
           optional: true,
         },
         case: {
@@ -162,7 +186,28 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
     async func(this: WpkgContext, flags: BlobPruneFlags) {
       await deps.runCommand(this, "blob prune", async () => {
-        const { config } = loadWpkgConfig(this.configPath, this.env);
+        if (flags.confirm && (flags.plan || flags.budget !== undefined || flags.case !== undefined)) {
+          throw new WpkgError(EXIT_USAGE_OR_FREEZE, "BLOB_PRUNE_FLAG_CONFLICT",
+            "--confirm is root-wide and uses the configured watermarks; do not combine it with --plan, --budget, or --case.");
+        }
+        const { config, configPath } = loadWpkgConfig(this.configPath, this.env);
+        if (flags.confirm) {
+          const root = resolveWorkdirsRoot(config, this.cwd);
+          const receipt = confirmBlobPrune(root, config, this.env, this.cwd);
+          if (!("taskId" in receipt)) {
+            return { data: receipt, humanText: `No prune round started: ${receipt.localBytes} bytes are below the ${receipt.highWaterBytes} byte high-water mark.` };
+          }
+          try {
+            const worker = await startBlobWorkInBackground(configPath, root, this.cwd, this.env, receipt.taskId);
+            return {
+              data: { ...receipt, worker },
+              humanText: `${receipt.reused ? "Reusing" : "Confirmed"} prune round ${receipt.taskId} for ${root}. Use wpkg blob status to see progress.`,
+            };
+          } catch {
+            this.advisories.push("The round was saved but its worker could not start. Resume it with wpkg blob work from the original Workdirs root.");
+            return { data: { ...receipt, worker: null }, humanText: `Saved prune round ${receipt.taskId} for ${root}.` };
+          }
+        }
         const options = {
           config,
           cwd: this.cwd,
@@ -170,8 +215,8 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
           ...(flags.budget !== undefined ? { budget: flags.budget } : {}),
           ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
         };
-        if (flags.plan) {
-          const plan = planBlobPrune(options);
+        if (flags.plan || flags.budget === undefined) {
+          const plan = planBlobPrune({ ...options, budget: flags.budget ?? `${blobCacheWatermarks(config).lowWaterBytes}B` });
           this.advisories.push(...plan.advisories);
           return {
             data: BlobPrunePlanSchema.parse(plan),

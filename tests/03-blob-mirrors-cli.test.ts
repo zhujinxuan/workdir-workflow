@@ -166,6 +166,9 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
 
     expect(BlobCacheConfigSchema.parse({ budgetBytes: 1024 }).budgetBytes).toBe(1024);
     expect(() => BlobCacheConfigSchema.parse({ budgetBytes: -1 })).toThrow();
+    expect(BlobCacheConfigSchema.parse({ budgetBytes: 8, lowWaterBytes: 0 }).lowWaterBytes).toBe(0);
+    expect(() => BlobCacheConfigSchema.parse({ budgetBytes: 8, lowWaterBytes: 8 })).toThrow();
+    expect(() => BlobCacheConfigSchema.parse({ lowWaterBytes: -1 })).toThrow();
   });
 
   test("ingest succeeds offline, then syncs only to an independent HDD without changing Package Identity", () => {
@@ -525,6 +528,9 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
       preload,
       env: { ...hdd!.options.env, TEST_CACHE_CLOCK: String(Date.parse(clock)), TEST_FORBID_NETWORK: forbidNetwork ? "yes" : undefined },
     });
+    const beforePlan = fs.readdirSync(cacheRoot).sort();
+    const policyPath = path.join(cacheRoot, "policy.sqlite");
+    const policyBefore = fs.readFileSync(policyPath);
     const first = run(["blob", "prune", "--plan"], at("2026-12-14T00:00:00.000Z", true));
     expect(first.exitCode).toBe(0);
     expect(CliEnvelopeSchema.parse(JSON.parse(first.stdout)).data).toMatchObject({
@@ -532,7 +538,8 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
         sha256: findDigest(sample), usesInLast30Days: 0, lastUsedSource: "mtime", frequencyRank: 2.5, recencyRank: 2.5, score: 5,
       })),
     });
-    expect(fs.readdirSync(cacheRoot)).toEqual(["sha256"]);
+    expect(fs.readdirSync(cacheRoot).sort()).toEqual(beforePlan);
+    expect(fs.readFileSync(policyPath)).toEqual(policyBefore);
     const read = (sample: typeof a, to: string, when: string) => {
       expect(run(["blob", "read", findDigest(sample), "--to", to], at(when)).exitCode).toBe(0);
     };
@@ -744,8 +751,8 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     fs.utimesSync(oldBlob, new Date("2023-01-01T00:00:00Z"), new Date("2023-01-01T00:00:00Z"));
     fs.utimesSync(newBlob, new Date("2020-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
 
-    // Prune with config budget (150B): total is 250B -> must skip unmirroredBlob (50B), evict oldBlob (100B) leaving 150B <= 150B, keep newBlob (100B)!
-    const pruneRes = runWpkg(["blob", "prune", "--json", "--config", configPath], hdd.options);
+    // Manually use the same configured high-water amount: skip unmirroredBlob (50B), evict oldBlob (100B), keep newBlob (100B).
+    const pruneRes = runWpkg(["blob", "prune", "--budget", "150B", "--json", "--config", configPath], hdd.options);
     expect(pruneRes.exitCode).toBe(0);
     const pruneData = BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(pruneRes.stdout)).data);
     expect(pruneData.evictedBlobs).toBe(1);

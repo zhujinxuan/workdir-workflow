@@ -118,6 +118,39 @@ function blobRel(bytes: string): string {
   return path.join("sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
 }
 
+test("unique cache growth reaching high water only advises; local status estimates a round to low water", () => {
+  const f = fixture(10);
+  const input = path.join(f.tmp, "bytes.txt");
+  fs.writeFileSync(input, "123456");
+  expect(f.ingest("first", input).commandAdvisories.join("\n")).not.toContain("high-water");
+  expect(f.ingest("duplicate", input).commandAdvisories.join("\n")).not.toContain("high-water");
+  fs.writeFileSync(input, "7890");
+  const last = f.ingest("last", input);
+  expect(last.commandAdvisories.join("\n")).toContain("high-water");
+  expect(last.commandAdvisories.join("\n")).toContain("blob prune --confirm");
+  expect(f.run(["blob", "status"]).data).toMatchObject({
+    localBytes: 10, localBlobCount: 2, work: [],
+    watermark: {
+      highWaterBytes: 10, lowWaterBytes: 5, reached: true,
+      estimate: { protectedBytes: 0, potentialReclaimBytes: expect.any(Number), potentialReadbackBytes: 0 },
+    },
+  });
+  expect(f.storageEvents()).toEqual([]);
+  expect(fs.readFileSync(path.join(last.storeDir, "out", "bytes.txt"), "utf8")).toBe("7890");
+});
+
+test("first growth counts a pre-existing untracked cache before giving a high-water notice", () => {
+  const f = fixture(10);
+  const existing = path.join(f.workdirsRoot, ".wpkg-blobs", blobRel("123456"));
+  fs.mkdirSync(path.dirname(existing), { recursive: true });
+  fs.writeFileSync(existing, "123456");
+  const input = path.join(f.tmp, "four.txt");
+  fs.writeFileSync(input, "four");
+  const growth = f.ingest("first", input);
+  expect(growth.commandAdvisories.join("\n")).toContain("10 bytes (high 10, target 5)");
+  expect(f.storageEvents()).toEqual([]);
+});
+
 test("--local-only ingests an ordinary Source without contacting an online mirror", () => {
   const f = fixture();
   const input = path.join(f.tmp, "wind.csv");
@@ -224,7 +257,7 @@ test("two archived Source paths share one cached blob and an over-budget prune r
 
   const status = BlobStatusResultSchema.parse(f.run(["blob", "status"]).data);
   expect(status).toMatchObject({ budgetBytes: 1, overBudget: true, localBlobCount: 1, onlineMirrorCount: null });
-  const prune = f.run(["blob", "prune"], { exitCode: 3 });
+  const prune = f.run(["blob", "prune", "--budget", "1B"], { exitCode: 3 });
   expect(prune.error).toMatchObject({
     code: "PRUNE_UNMIRRORED_REFUSED",
     details: { budgetBytes: 1, initialBytes: bytes.length, blockedUnmirroredCount: 1 },

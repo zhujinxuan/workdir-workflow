@@ -48,6 +48,17 @@ export const BlobStatusResultSchema = z.object({
   dehydratedPackages: z.array(DehydratedPackageSummarySchema),
   mirrors: z.array(BlobMirrorDescriptorSchema.extend({ online: z.null() })),
   observedAt: z.string().datetime(),
+  watermark: z.object({
+    highWaterBytes: CountSchema,
+    lowWaterBytes: CountSchema,
+    reached: z.boolean(),
+    estimate: z.object({
+      protectedBytes: CountSchema,
+      potentialReclaimBytes: CountSchema,
+      potentialReadbackBytes: CountSchema,
+      advisories: z.array(NonEmptyStringSchema),
+    }).strict().nullable(),
+  }).strict(),
   work: z.array(BlobWorkObservationSchema),
 }).strict();
 
@@ -81,7 +92,7 @@ export const BlobPullResultSchema = RehydrateCountsSchema.extend({
 });
 
 export const BlobPruneResultSchema = z.object({
-  status: z.enum(["within-budget", "pruned", "partial"]),
+  status: z.enum(["within-budget", "below-high-water", "pruned", "partial"]),
   workdirsRoot: NonEmptyStringSchema,
   caseDir: NonEmptyStringSchema.optional(),
   budgetBytes: CountSchema,
@@ -99,6 +110,8 @@ export const BlobPruneResultSchema = z.object({
   dehydratedPackages: z.array(NonEmptyStringSchema),
   advisories: z.array(NonEmptyStringSchema),
 }).strict();
+
+export const BlobPruneWorkResultSchema = BlobPruneResultSchema.extend({ checkedAt: z.string().datetime() });
 
 export const BlobPrunePlanSchema = z.object({
   workdirsRoot: NonEmptyStringSchema,

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { BlobStatusResultSchema } from "../src/schemas/blob.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
@@ -77,7 +78,7 @@ afterEach(() => {
 test.each(["complete", "interrupt"])("a live Draft protects Source bytes without pinning them after %s", async (finish) => {
   const tmp = makeTempDir();
   const root = path.join(tmp, "workdirs");
-  const config = writeTempConfig(tmp, { defaultRoot: root });
+  const config = writeTempConfig(tmp, { defaultRoot: root, blobCache: { budgetBytes: 1, lowWaterBytes: 0 } });
   const caseDir = setupCase(tmp, "kangping", "active-source", config);
   const source = path.join(tmp, "source.txt");
   fs.writeFileSync(source, "Draft consumption fixture\n");
@@ -119,6 +120,19 @@ test.each(["complete", "interrupt"])("a live Draft protects Source bytes without
     const pruned = run(planArgs);
     expect(pruned.exitCode).toBe(0);
     expect(parseEnvelope(pruned.stdout).data).toMatchObject({ status: "partial", activeBlobCount: 1, evictedBlobs: 0 });
+    const confirmed = run(["blob", "prune", "--confirm"]);
+    expect(confirmed.exitCode).toBe(0);
+    const deadline = Date.now() + 8_000;
+    for (;;) {
+      const status = parseEnvelope(run(["blob", "status"]).stdout);
+      const { work } = BlobStatusResultSchema.parse(status.data);
+      const prune = work.find(task => task.kind === "prune");
+      if (prune?.state === "completed") {
+        expect(prune.result).toMatchObject({ status: "partial", activeBlobCount: 1, evictedBlobs: 0 });
+        break;
+      }
+      if (Date.now() > deadline || prune?.state === "failed") throw new Error(`Unexpected active-Draft prune result: ${JSON.stringify(prune)}`);
+    }
     expect(fs.readFileSync(path.join(ingested.storeDir, "out", "source.txt"), "utf8")).toBe("Draft consumption fixture\n");
     const sha256 = ingested.manifest.outputs[0]!.sha256;
     if (finish === "interrupt") {

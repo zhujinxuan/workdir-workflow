@@ -360,7 +360,7 @@ test("reads the RustFS mount after an independent HDD authorizes dehydration", a
     const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
     hdd.seed(IngestResultSchema.parse(ingested.envelope.data));
     const mirrored = putFile(mirror, BLOB_PATH, BYTES);
-    const pruned = await fixture.run(["blob", "prune", "--case", caseDir], hdd.options.env, hdd.options.preload);
+    const pruned = await fixture.run(["blob", "prune", "--case", caseDir, "--budget", "1B"], hdd.options.env, hdd.options.preload);
     expect(pruned.envelope).toMatchObject({ ok: true, data: {
       remainingBytes: 0, evictedBlobs: 1, unlinkedHardlinks: 1,
     } });
@@ -564,7 +564,7 @@ test("local hits never verify offline RustFS or authorize an over-budget prune",
     } });
     expect(audit.events().filter(event => event !== "inspect workdir-dag.yaml")).toEqual([]);
 
-    const prune = await fixture.run(["blob", "prune"]);
+    const prune = await fixture.run(["blob", "prune", "--budget", "1B"]);
     expect(prune.envelope).toMatchObject({ ok: false, exitCode: 3, error: {
       code: "PRUNE_UNMIRRORED_REFUSED", details: { budgetBytes: 1, initialBytes: 22, blockedUnmirroredCount: 1 },
     } });
