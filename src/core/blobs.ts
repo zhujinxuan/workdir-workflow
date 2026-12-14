@@ -10,6 +10,8 @@ import {
   type WpkgConfig,
 } from "../schemas/config.ts";
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
+import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blob-read.ts";
+import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
 import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard } from "./current-slot-blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
@@ -597,8 +599,16 @@ export function* discoverMirrorCandidates(
     keepPath,
   };
 
-  // Priority 2: removable HDDs matched via OS volume mounts + .wpkg-mirror.json
-  const hdds = config.mirrors.removableHdds ?? [];
+  yield* discoverHddMirrorCandidates(config, env, workdirsRoot);
+}
+
+/** HDD admission is independent of the RustFS mount and its availability. */
+function* discoverHddMirrorCandidates(
+  config: WpkgConfig,
+  env: Readonly<Record<string, string | undefined>>,
+  workdirsRoot: string,
+): Generator<MirrorDescriptor> {
+  const hdds = config.mirrors?.removableHdds ?? [];
   if (hdds.length > 0) {
     const candidateMounts = getCandidateMountRoots(env);
     for (const hdd of hdds) {
@@ -1239,13 +1249,59 @@ function matchesBlob(filePath: string, expected: Pick<TreeEntry, "sha256" | "siz
   return actual.size === expected.size && actual.sha256 === expected.sha256;
 }
 
-export function pruneBlobs(options: {
+function absoluteBindingPath(input: string): string | undefined {
+  if (input.includes("\0") || /(?:^|[\\/])\.{1,2}(?:[\\/]|$)/.test(input)) return undefined;
+  const expanded = expandHomePath(input);
+  if (!path.isAbsolute(expanded) || (process.platform === "win32" && path.parse(expanded).root.length === 1)) {
+    return undefined;
+  }
+  return path.resolve(expanded);
+}
+
+/** Check the declared mapping lexically. The mount may block or be entirely offline. */
+function bindRustFsPruneTarget(config: WpkgConfig, workdirsRoot: string) {
+  const remote = config.blobRemote;
+  const binding = remote?.mountBinding;
+  if (remote === undefined || binding === undefined) {
+    return { reason: "A RustFS VFS mount hit does not prove an independent copy; no direct mount binding is configured." } as const;
+  }
+  const mountRoot = absoluteBindingPath(binding.root);
+  const contentRoot = config.mirrors?.rustfsRoot === undefined ? undefined : absoluteBindingPath(config.mirrors.rustfsRoot);
+  const relative = mountRoot === undefined || contentRoot === undefined ? undefined : relativeWithin(mountRoot, contentRoot);
+  if (relative === undefined || contentRoot === undefined) {
+    return { reason: "RustFS mount binding cannot resolve mirrors.rustfsRoot under its declared absolute mount root." } as const;
+  }
+  const cacheRoot = getBlobStoreRoot(workdirsRoot);
+  if (pathContains(contentRoot, cacheRoot) || pathContains(cacheRoot, contentRoot)) {
+    return { reason: "RustFS mount binding overlaps the local Source Blob Cache." } as const;
+  }
+  const relativeKey = relative.split(path.sep).join("/");
+  const prefix = [binding.prefix, relativeKey].filter(Boolean).join("/");
+  const managed = remote.stores[remote.managedStore];
+  if (managed === undefined || binding.bucket !== managed.bucket || prefix !== (managed.prefix ?? "")) {
+    return { reason: "RustFS mount binding conflicts with the managed store bucket or prefix." } as const;
+  }
+  return { remote } as const;
+}
+
+/** HEAD classifies the exact key; only this attempt's full direct GET can prove its bytes. */
+async function confirmRustFsPruneTarget(
+  remote: NonNullable<WpkgConfig["blobRemote"]>,
+  env: Readonly<Record<string, string | undefined>>,
+  blob: LocalBlobEntry,
+) {
+  const location = managedBlobLocation(remote, blob);
+  await requestRustFsObject(remote, env, location, "HEAD");
+  await readBlobCandidates(blob, [rustFsCandidate(remote, env, location)]);
+}
+
+export async function pruneBlobs(options: {
   readonly config: WpkgConfig;
   readonly cwd: string;
   readonly budget?: string;
   readonly caseOption?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
-}): BlobPruneResult {
+}): Promise<BlobPruneResult> {
   const env = options.env ?? process.env;
   const budgetBytes =
     options.budget !== undefined
@@ -1339,12 +1395,11 @@ export function pruneBlobs(options: {
   }
   assertNotFrozenLegacy([...mutationPaths], options.cwd);
 
-  const mirrors = protection.state === "known" && protectedBlobCount !== candidateBlobs.length
-    ? discoverMirrors(options.config, env, workdirsRoot)
+  const independentMirrors = protection.state === "known" && protectedBlobCount !== candidateBlobs.length
+    ? [...discoverHddMirrorCandidates(options.config, env, workdirsRoot)].filter((mirror) => mirror.online)
     : [];
-  const onlineMirrors = mirrors.filter((m) => m.online);
-  // RustFS's VFS cache can satisfy a read before the backing object exists.
-  const independentMirrors = onlineMirrors.filter((m) => m.kind === "hdd");
+  const directTarget = bindRustFsPruneTarget(options.config, workdirsRoot);
+  const directFailures = new Map<"binding" | BlobSourceError["status"], string>();
 
   // Oldest atime first, then mtime, then hex tiebreaker
   candidateBlobs.sort((a, b) => {
@@ -1386,8 +1441,30 @@ export function pruneBlobs(options: {
         .map((ref) => ref.outFilePath),
     );
     if (verifiedMirror === undefined) {
-      blockedUnmirroredCount += 1;
-      continue;
+      if ("reason" in directTarget) {
+        directFailures.set("binding", directTarget.reason);
+        blockedUnmirroredCount += 1;
+        continue;
+      }
+      try {
+        await confirmRustFsPruneTarget(directTarget.remote, env, blob);
+      } catch (error) {
+        const failure = error instanceof BlobNotVerifiedError ? error.attempts[0]
+          : error instanceof BlobSourceError ? { status: error.status, reason: error.message } : undefined;
+        if (failure === undefined) throw error;
+        if (!directFailures.has(failure.status)) {
+          directFailures.set(failure.status, `Direct RustFS confirmation failed (${failure.status}): ${failure.reason}.`);
+        }
+        blockedUnmirroredCount += 1;
+        continue;
+      }
+      // The network wait did not hold local locks. Do not use pre-GET path checks for mutation.
+      if (!hasCanonicalLayout(workdirsRoot, blob.blobPath) ||
+          targetRefs.some((ref) => !hasCanonicalLayout(ref.caseDir, ref.outFilePath))) {
+        retainedDriftedCount += 1;
+        continue;
+      }
+      assertNotFrozenLegacy([blob.blobPath, ...targetRefs.map((ref) => ref.outFilePath)], options.cwd);
     }
 
     const cacheStat = fs.lstatSync(blob.blobPath, { bigint: true, throwIfNoEntry: false });
@@ -1470,9 +1547,7 @@ export function pruneBlobs(options: {
     }
   }
 
-  const unverifiedReason = onlineMirrors.some((m) => m.kind === "rustfs")
-    ? "A RustFS VFS mount hit does not prove an independent copy, and no online independent mirror verified SHA-256 and size."
-    : "No online independent mirror verified SHA-256 and size.";
+  const unverifiedReason = ["No independent mirror verified SHA-256 and size.", ...directFailures.values()].join(" ");
   const overBudgetBytes = Math.max(0, remainingBytes - budgetBytes);
   if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0 && slotProtectionBlocked === undefined) {
     throw new WpkgError(
@@ -1489,7 +1564,7 @@ export function pruneBlobs(options: {
         blockedUnmirroredCount,
         protectedBlobCount,
         protectedBytes,
-        onlineMirrors: onlineMirrors.map((m) => m.label),
+        onlineMirrors: independentMirrors.map((m) => m.label),
       },
     );
   }
