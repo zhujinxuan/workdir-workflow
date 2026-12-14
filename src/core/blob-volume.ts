@@ -1,7 +1,7 @@
 import { hostname } from "node:os";
 import path from "node:path";
 import type { VolumeBinding, VolumeBlobLocation, VolumeIdentifier } from "../schemas/blob-volume.ts";
-import { BlobSourceError, type BlobCandidate } from "./blob-read.ts";
+import { BlobSourceError, type BlobByteReader, type BlobCandidate } from "./blob-read.ts";
 import { discoverSystemVolumes, type SystemVolumeMount } from "./system-volumes.ts";
 
 function sameVolume(a: SystemVolumeMount["volume"], b: VolumeIdentifier): boolean {
@@ -11,7 +11,7 @@ function sameVolume(a: SystemVolumeMount["volume"], b: VolumeIdentifier): boolea
 export function volumeBlobCandidate(
   location: VolumeBlobLocation,
   bindings: readonly VolumeBinding[] | undefined,
-  openLocalBlob: (root: string, relativePath: string) => Promise<ReadableStream<Uint8Array>>,
+  openLocalBlob: (root: string, relativePath: string) => Promise<BlobByteReader>,
 ): BlobCandidate {
   return {
     location,

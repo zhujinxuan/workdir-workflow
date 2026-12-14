@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { BLOB_SOURCE_ORDER, type BlobSource } from "../schemas/blob-remote.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import { hostBlobCandidate } from "./blob-host.ts";
-import { BlobSourceError, type BlobCandidate, type BlobQuery } from "./blob-read.ts";
+import { BlobSourceError, type BlobByteReader, type BlobCandidate, type BlobQuery } from "./blob-read.ts";
 import { volumeBlobCandidate } from "./blob-volume.ts";
 import { discoverMirrorCandidates, expandHomePath, getBlobPath, getBlobStoreRoot, getMirrorBlobPath, resolveWorkdirsRoot } from "./blobs.ts";
 import { relativeWithin } from "./path-containment.ts";
@@ -18,7 +18,7 @@ export function isLocalBlobPath(value: string): boolean {
 }
 
 /** Open a regular file beneath the configured root, and stream that same handle. */
-export async function openLocalBlob(root: string, relativePath: string, sameDeviceAs?: string): Promise<ReadableStream<Uint8Array>> {
+async function openLocalBlob(root: string, relativePath: string, sameDeviceAs?: string): Promise<BlobByteReader> {
   if (!isLocalBlobPath(relativePath)) {
     throw new BlobSourceError("invalid_location", "Expected an exact relative path without traversal or special path segments");
   }
@@ -41,7 +41,7 @@ export async function openLocalBlob(root: string, relativePath: string, sameDevi
       if (sameDeviceAs !== undefined && actual.dev !== (await fs.stat(sameDeviceAs, { bigint: true })).dev) {
         throw new BlobSourceError("invalid_location", "Blob path is not on its configured volume");
       }
-      return Readable.toWeb(file.createReadStream());
+      return Readable.toWeb(file.createReadStream()).getReader();
     } catch (error) {
       await file.close();
       throw error;

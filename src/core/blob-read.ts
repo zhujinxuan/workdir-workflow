@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, open, realpath, rm, type FileHandle } from "node:fs/promises";
+import fs, { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import type { HostBlobLocation } from "../schemas/blob-host.ts";
@@ -31,10 +31,13 @@ export function parseBlobQuery(digest: string, sizeFlag?: string): BlobQuery {
 export type BlobLocation = StoreBlobLocation | HostBlobLocation | VolumeBlobLocation |
   { readonly kind: "cache"; readonly path: string } |
   { readonly kind: "mirror"; readonly mirror: string; readonly path: string };
+/** The default byte reader is shared by fetch bodies and Node's file stream adapter. */
+export type BlobByteReader = Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock">;
+
 export interface BlobCandidate {
   readonly location: BlobLocation;
   readonly size?: number;
-  readonly open: () => Promise<ReadableStream<Uint8Array>>;
+  readonly open: () => Promise<BlobByteReader>;
 }
 
 export class BlobSourceError extends Error {
@@ -105,7 +108,7 @@ async function prepareDestination(requested: string, cwd: string): Promise<strin
   return path.join(parent, path.basename(absolute));
 }
 
-async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>) {
+async function readChunk(reader: BlobByteReader) {
   try {
     return await reader.read();
   } catch {
@@ -113,8 +116,17 @@ async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>) {
   }
 }
 
+/** Append a whole chunk to a staged blob, including when the filesystem short-writes. */
+export async function writeBlobChunk(file: FileHandle, bytes: Uint8Array): Promise<void> {
+  for (let offset = 0; offset < bytes.byteLength;) {
+    const { bytesWritten } = await file.write(bytes, offset, bytes.byteLength - offset);
+    if (bytesWritten === 0) throw new Error("Could not write staged blob bytes");
+    offset += bytesWritten;
+  }
+}
+
 async function consumeCandidate(query: BlobQuery, candidate: BlobCandidate, stagedFile?: FileHandle): Promise<number> {
-  const reader = (await candidate.open()).getReader();
+  const reader = await candidate.open();
   const hasher = new Bun.CryptoHasher("sha256");
   let size = 0;
   let finished = false;
@@ -128,13 +140,7 @@ async function consumeCandidate(query: BlobQuery, candidate: BlobCandidate, stag
       const bytes = chunk.value;
       size += bytes.byteLength;
       hasher.update(bytes);
-      if (stagedFile !== undefined) {
-        for (let offset = 0; offset < bytes.byteLength;) {
-          const { bytesWritten } = await stagedFile.write(bytes, offset, bytes.byteLength - offset);
-          if (bytesWritten === 0) throw new Error("Could not write staged blob bytes");
-          offset += bytesWritten;
-        }
-      }
+      if (stagedFile !== undefined) await writeBlobChunk(stagedFile, bytes);
     }
   } finally {
     if (!finished) await reader.cancel().catch(() => {});
@@ -192,7 +198,9 @@ export async function withVerifiedBlobSnapshot<T>(
   candidates: Iterable<BlobCandidate>,
   use: (staged: string, result: VerifiedBlobCandidate) => Promise<T>,
 ): Promise<T> {
-  const stageDir = await mkdtemp(path.join(tmpdir(), "wpkg-blob-backfill-"));
+  const scratchRoot = await realpath(tmpdir());
+  assertNotFrozenLegacy([], scratchRoot);
+  const stageDir = await fs.mkdtemp(path.join(scratchRoot, "wpkg-blob-backfill-"));
   const staged = path.join(stageDir, "blob");
   try {
     const result = await findVerifiedBlobCandidate(query, candidates, staged);
@@ -209,7 +217,7 @@ export async function readBlobCandidates(
   output?: { readonly destination: string; readonly cwd: string },
 ) {
   const destination = output === undefined ? undefined : await prepareDestination(output.destination, output.cwd);
-  const stageDir = destination === undefined ? undefined : await mkdtemp(path.join(path.dirname(destination), ".wpkg-blob-read-"));
+  const stageDir = destination === undefined ? undefined : await fs.mkdtemp(path.join(path.dirname(destination), ".wpkg-blob-read-"));
   const staged = stageDir === undefined ? undefined : path.join(stageDir, "blob");
   try {
     const result = await findVerifiedBlobCandidate(query, candidates, staged);

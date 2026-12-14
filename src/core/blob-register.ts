@@ -5,8 +5,8 @@ import { StoreBlobLocationSchema, type BlobRemoteConfig, type StoreBlobLocation 
 import type { SharedBlobRecord } from "../schemas/blob-shared.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import type { Sha256Prefixed } from "../schemas/package.ts";
-import { BlobSourceError, describeBlobLocation, parseBlobQuery } from "./blob-read.ts";
-import { rustFsCandidate, signRustFsObject } from "./blob-remote.ts";
+import { BlobSourceError, describeBlobLocation, parseBlobQuery, writeBlobChunk } from "./blob-read.ts";
+import { openRustFsBlob, signRustFsObject } from "./blob-remote.ts";
 import { lookupSharedBlobRecord, sharedBlobRecordLocation, type SharedBlobRecordLookup } from "./blob-shared.ts";
 import { WpkgError } from "./exit.ts";
 import { ingestVerifiedSource, type IngestSourceResult } from "./store.ts";
@@ -45,29 +45,22 @@ async function readFspPhoto(
   config: BlobRemoteConfig,
   env: Env,
   location: StoreBlobLocation,
-  options: FspPhotoOptions,
+  options: { readonly sha256: Sha256Prefixed | undefined; readonly blake3: string | undefined },
   snapshot?: string,
 ): Promise<FspPhotoVerification> {
-  const expectedSha256 = options.sha256 === undefined ? undefined : parseBlobQuery(options.sha256).sha256;
-  if (options.blake3 !== undefined && !/^[0-9a-f]{64}$/.test(options.blake3)) {
-    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_FSP_BLAKE3", "Expected a full, 64-character lowercase fsp BLAKE3 digest.");
-  }
+  const expectedSha256 = options.sha256;
   const file = snapshot === undefined ? undefined : await open(snapshot, "wx");
   const sha = new Bun.CryptoHasher("sha256");
   const b3 = options.blake3 === undefined ? undefined : blake3.create();
   let size = 0;
   try {
-    for await (const bytes of await rustFsCandidate(config, env, location).open()) {
+    for await (const bytes of await openRustFsBlob(config, env, location)) {
       sha.update(bytes);
       b3?.update(bytes);
       size += bytes.byteLength;
       if (file !== undefined) {
         try {
-          for (let offset = 0; offset < bytes.byteLength;) {
-            const { bytesWritten } = await file.write(bytes, offset, bytes.byteLength - offset);
-            if (bytesWritten === 0) throw new Error("No bytes written");
-            offset += bytesWritten;
-          }
+          await writeBlobChunk(file, bytes);
         } catch {
           throw new WpkgError(EXIT_IO_OR_CORRUPT, "FSP_PHOTO_STAGE_FAILED", "Could not stage the archive photo in the local Source Blob Cache.");
         }
@@ -159,15 +152,20 @@ async function publishVerifiedLocation(
 
 export async function registerFspPhoto(config: BlobRemoteConfig, env: Env, options: FspPhotoOptions) {
   const location = resolveFspPhoto(config, options);
+  const expectedSha256 = options.sha256 === undefined ? undefined : parseBlobQuery(options.sha256).sha256;
+  if (options.blake3 !== undefined && !/^[0-9a-f]{64}$/.test(options.blake3)) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_FSP_BLAKE3", "Expected a full, 64-character lowercase fsp BLAKE3 digest.");
+  }
+  const expected = { sha256: expectedSha256, blake3: options.blake3 };
   let verified: FspPhotoVerification;
   let ingest: IngestSourceResult | undefined;
   if (options.ingest === undefined) {
-    verified = await readFspPhoto(config, env, location, options);
+    verified = await readFspPhoto(config, env, location, expected);
   } else {
     const outputName = location.path.slice(location.path.lastIndexOf("/") + 1);
     ({ verified, ingest } = await ingestVerifiedSource(
       options.ingest, outputName, `rustfs:${describeBlobLocation(location)}`,
-      snapshot => readFspPhoto(config, env, location, options, snapshot),
+      snapshot => readFspPhoto(config, env, location, expected, snapshot), expectedSha256,
     ));
   }
   try {

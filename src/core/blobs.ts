@@ -256,9 +256,10 @@ export function storeBlobFromFile(
 export async function storeVerifiedBlobSnapshot<T extends Pick<TreeEntry, "sha256" | "size">>(
   workdirsRoot: string,
   fillSnapshot: (snapshot: string) => Promise<T>,
+  expectedSha256: Sha256Prefixed | undefined,
 ): Promise<{ readonly verified: T; readonly alreadyExisted: boolean }> {
   const cacheRoot = getBlobStoreRoot(workdirsRoot);
-  assertCacheWritePaths(workdirsRoot, [cacheRoot]);
+  assertCacheWritePaths(workdirsRoot, expectedSha256 === undefined ? [cacheRoot] : [cacheRoot, getBlobPath(workdirsRoot, expectedSha256)]);
   fs.mkdirSync(cacheRoot, { recursive: true });
   const stagingDir = fs.mkdtempSync(path.join(cacheRoot, ".staging-"));
   try {

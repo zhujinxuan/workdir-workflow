@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { BlobStatusResultSchema } from "../src/schemas/blob.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
-import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { CliEnvelopeSchema, type WpkgExitCode } from "../src/schemas/cli.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 
 const CLI_ENTRY = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
@@ -85,7 +85,7 @@ function fixture(budgetBytes?: number) {
     });
   `);
 
-  function run(args: readonly string[], { denyWrites = true, exitCode = 0 } = {}) {
+  function run(args: readonly string[], { denyWrites = true, exitCode = 0 }: { denyWrites?: boolean; exitCode?: WpkgExitCode } = {}) {
     const proc = Bun.spawnSync([process.execPath, "--preload", preload, CLI_ENTRY, ...args, "--config", config, "--json"], {
       cwd: tmp,
       env: { ...process.env, WPKG_MIRROR_SCAN_DIRS: "", WPKG_TEST_DENY_MIRROR_WRITES: denyWrites ? "1" : "0" },

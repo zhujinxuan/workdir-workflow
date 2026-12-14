@@ -215,7 +215,7 @@ function auditLocal(dir: string, root: string, configPath: string, denied?: stri
       ]);
       expect(stderr).toBe("");
       const envelope = CliEnvelopeSchema.parse(JSON.parse(stdout));
-      expect(envelope.exitCode).toBe(exitCode);
+      expect(exitCode).toBe(envelope.exitCode);
       return envelope;
     },
     events() {

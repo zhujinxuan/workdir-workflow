@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
@@ -10,7 +10,8 @@ const BLOB_PATH = `sha256/8b/3a/${HEX}`;
 const RECORD_PATH = `/wpkg-test/wpkg-blobs/locations/sha256/${HEX}.json`;
 const TARGET_PATH = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
 const TARGET = { kind: "store", store: "managed", path: BLOB_PATH };
-const INSPECTION = [{ method: "GET", path: RECORD_PATH }, { method: "HEAD", path: TARGET_PATH }];
+const LOOKUP_RECORD = { method: "GET", path: RECORD_PATH };
+const INSPECTION = [LOOKUP_RECORD, { method: "HEAD", path: TARGET_PATH }];
 const UPLOAD = { method: "PUT", path: TARGET_PATH };
 const READ_BACK = { method: "GET", path: TARGET_PATH };
 
@@ -69,7 +70,7 @@ test("backfills a missing managed blob from an online legacy mirror without clai
 
     const verification = await fixture.run(["blob", "verify", SHA256]);
     expect(verification.envelope).toMatchObject({ ok: true, data: { status: "verified", location: TARGET } });
-    expect(fixture.requests).toEqual([...INSPECTION, ...INSPECTION, UPLOAD, INSPECTION[0], READ_BACK]);
+    expect(fixture.requests).toEqual([...INSPECTION, ...INSPECTION, UPLOAD, LOOKUP_RECORD, READ_BACK]);
   } finally {
     await fixture.close();
   }
@@ -155,7 +156,7 @@ test.each(["already present", "newly registered"] as const)(
         recordLocation: { store: "managed", path: `locations/sha256/${HEX}.json` },
       } });
       expect(fixture.requests).toEqual([
-        ...(timing === "newly registered" ? INSPECTION : []), INSPECTION[0],
+        ...(timing === "newly registered" ? INSPECTION : []), LOOKUP_RECORD,
       ]);
       expect(fixture.objects.size).toBe(1);
     } finally {
@@ -192,7 +193,7 @@ test.each(["record", "managed HEAD", "rechecked HEAD", "managed read"] as const)
     const fixture = writableFixture();
     try {
       setupMirror(fixture);
-      const calls = denied === "record" ? [INSPECTION[0]] : [...INSPECTION];
+      const calls = denied === "record" ? [LOOKUP_RECORD] : [...INSPECTION];
       const deny = () => new Response("redacted-by-client", { status: 403 });
       if (denied === "rechecked HEAD") {
         let checks = 0;
@@ -281,6 +282,31 @@ test("requires rclone with conditional PUT support before trying to upload", asy
       details: { sha256: SHA256, location: TARGET, status: "rclone_unsupported" },
     } });
     expect(fixture.requests).toEqual(INSPECTION);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("refuses a frozen system temporary directory before creating a backfill snapshot", async () => {
+  const fixture = writableFixture();
+  try {
+    const source = setupMirror(fixture);
+    const frozen = path.join(fixture.dir, "frozen");
+    putFile(frozen, "workdir-dag.yaml", "format: 4\n");
+    putFile(fixture.dir, "guard-temp.mjs", `
+      import fs from "node:fs/promises";
+      import os from "node:os";
+      import path from "node:path";
+      if (path.relative(${JSON.stringify(frozen)}, os.tmpdir()) !== "") throw new Error("Temporary root override did not reach backfill");
+      fs.mkdtemp = () => { throw new Error("Attempted to create scratch under the frozen temporary root"); };
+    `);
+    const result = await fixture.run(["blob", "backfill", SHA256], {
+      TEMP: frozen, TMP: frozen, TMPDIR: frozen, BUN_OPTIONS: "--preload ./guard-temp.mjs",
+    });
+    expect(result.envelope).toMatchObject({ ok: false, exitCode: 2, error: { code: "FROZEN_V1_V4_WORKTREE" } });
+    expect(fixture.requests).toEqual(INSPECTION);
+    expect(readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
+    expect(readFileSync(source, "utf8")).toBe(BYTES);
   } finally {
     await fixture.close();
   }

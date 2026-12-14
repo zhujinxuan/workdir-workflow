@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
@@ -81,18 +81,19 @@ function fixture() {
     dir, receiveDir, requests, objects, sender, senderConfig,
     getFailures,
     createDuringNextPut(record: string) { concurrentRecord = record; },
-    async run(command: readonly string[], receiver = false) {
+    async run(command: readonly string[], receiver = false, env: Record<string, string> = {}) {
       const cwd = receiver ? receiveDir : dir;
       const proc = Bun.spawn([process.execPath, ENTRY, ...command, "--config", path.join(cwd, "wpkg.config.json"), "--json"], {
         cwd,
         env: {
           ...process.env, WPKG_MIRROR_SCAN_DIRS: "", WPKG_TEST_S3_ACCESS: receiver ? "test-receiver" : "test-sender", WPKG_TEST_S3_SECRET: "test-secret",
+          ...env,
         },
         stdout: "pipe", stderr: "pipe",
       });
       const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       const result = CliEnvelopeSchema.parse(JSON.parse(stdout));
-      expect(result.exitCode, `${stdout}\n${stderr}`).toBe(code);
+      expect(code, `${stdout}\n${stderr}`).toBe(result.exitCode);
       return result;
     },
     async close() {
@@ -159,6 +160,53 @@ test("register --ingest seals a local Source using the same verified archive str
     });
     expect(readFileSync(manifestPath, "utf8")).toBe(before);
     expect(f.requests.slice(3)).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`]);
+  } finally {
+    await f.close();
+  }
+});
+
+test.skipIf(process.platform !== "win32")("a Windows-invalid archive basename is a usage error before any archive read", async () => {
+  const f = fixture();
+  try {
+    const { caseDir } = CaseNewResultSchema.parse((await f.run(["case", "new", "archive", "--project", "photos"])).data);
+    const relPath = "drone-pano/photo?.jpg";
+    expect(await f.run(["blob", "register", "--backend", "rustfs", "--rel-path", relPath, "--ingest", "pano", "--case", caseDir])).toMatchObject({
+      ok: false, exitCode: 2, error: { code: "INVALID_SOURCE_PATH", details: { fromPath: `rustfs:fsp-archive:${relPath}` } },
+    });
+    expect(f.requests).toEqual([]);
+    expect(readdirSync(path.join(caseDir, "store"))).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a frozen cache destination for a known digest is refused before creating registration scratch", async () => {
+  const f = fixture();
+  try {
+    const { caseDir } = CaseNewResultSchema.parse((await f.run(["case", "new", "archive", "--project", "photos"])).data);
+    const frozen = path.join(f.dir, "frozen");
+    mkdirSync(frozen);
+    writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
+    const cache = path.join(f.sender.defaultRoot, ".wpkg-blobs");
+    mkdirSync(path.join(cache, "sha256"), { recursive: true });
+    symlinkSync(frozen, path.join(cache, "sha256", "ba"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(path.join(f.dir, "guard-cache.mjs"), `
+      import fs from "node:fs";
+      import path from "node:path";
+      const mkdtemp = fs.mkdtempSync;
+      fs.mkdtempSync = (prefix, ...args) => {
+        if (path.relative(${JSON.stringify(cache)}, path.dirname(prefix)) === "") {
+          throw new Error("Attempted to stage registration before checking the known destination");
+        }
+        return mkdtemp(prefix, ...args);
+      };
+    `);
+    expect(await f.run([...args, "--ingest", "pano", "--case", caseDir, "--sha256", HEX], false, {
+      BUN_OPTIONS: "--preload ./guard-cache.mjs",
+    })).toMatchObject({ ok: false, exitCode: 2, error: { code: "FROZEN_V1_V4_WORKTREE" } });
+    expect(f.requests).toEqual([]);
+    expect(readdirSync(path.join(caseDir, "store"))).toEqual([]);
+    expect(readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
   } finally {
     await f.close();
   }

@@ -1,11 +1,11 @@
 import { hostname } from "node:os";
 import type { HostBlobLocation } from "../schemas/blob-host.ts";
-import { BlobSourceError, type BlobCandidate } from "./blob-read.ts";
+import { BlobSourceError, type BlobByteReader, type BlobCandidate } from "./blob-read.ts";
 
 export function hostBlobCandidate(
   location: HostBlobLocation,
   roots: Readonly<Record<string, string>> | undefined,
-  openLocalBlob: (root: string, relativePath: string) => Promise<ReadableStream<Uint8Array>>,
+  openLocalBlob: (root: string, relativePath: string) => Promise<BlobByteReader>,
 ): BlobCandidate {
   return {
     location,

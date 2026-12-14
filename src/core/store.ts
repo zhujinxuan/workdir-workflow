@@ -275,13 +275,14 @@ export async function ingestVerifiedSource<T extends Pick<TreeEntry, "sha256" | 
   outputName: string,
   source: string,
   fillSnapshot: (snapshot: string) => Promise<T>,
+  expectedSha256: Sha256Prefixed | undefined,
 ) {
   if (!outputName || outputName === "." || outputName === ".." || /[\\/\x00-\x1f\x7f]/.test(outputName) ||
       (process.platform === "win32" && (/[<>:"|?*]|[ .]$/.test(outputName) || /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(outputName)))) {
-    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_SOURCE_PATH", "The archive object's basename cannot be used as a local Source filename.");
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_SOURCE_PATH", "The archive object's basename cannot be used as a local Source filename.", { fromPath: source });
   }
   const target = resolveSourceIngestTarget(input);
-  const { verified, alreadyExisted } = await storeVerifiedBlobSnapshot(target.workdirsRoot, fillSnapshot);
+  const { verified, alreadyExisted } = await storeVerifiedBlobSnapshot(target.workdirsRoot, fillSnapshot, expectedSha256);
   const ingest = finishSourceIngest(target, source, input.title, {
     sourceTree: [{ path: outputName, sha256: verified.sha256, size: verified.size }],
     newBlobCount: alreadyExisted ? 0 : 1,

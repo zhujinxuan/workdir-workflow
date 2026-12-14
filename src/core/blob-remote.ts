@@ -66,13 +66,12 @@ export async function requestRustFsObject(config: BlobRemoteConfig, env: Env, lo
   throw new BlobSourceError("unavailable", `RustFS did not return the object (HTTP ${status})`);
 }
 
+export async function openRustFsBlob(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation): Promise<ReadableStream<Uint8Array>> {
+  const response = await requestRustFsObject(config, env, location, "GET");
+  if (response.body === null) throw new BlobSourceError("read_error", "RustFS did not return a byte stream");
+  return response.body;
+}
+
 export function rustFsCandidate(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation): BlobCandidate {
-  return {
-    location,
-    async open() {
-      const response = await requestRustFsObject(config, env, location, "GET");
-      if (response.body === null) throw new BlobSourceError("read_error", "RustFS did not return a byte stream");
-      return response.body;
-    },
-  };
+  return { location, async open() { return (await openRustFsBlob(config, env, location)).getReader(); } };
 }

@@ -200,7 +200,7 @@ test("lists cache, mirror, host and shared candidates in configured preference o
   }
 });
 
-test.each([["8b3ab623"], [SHA256, "--size", "-1"]])("rejects invalid preview arguments before contacting RustFS: %j", async (...args) => {
+test.each([{ args: ["8b3ab623"] }, { args: [SHA256, "--size", "-1"] }])("rejects invalid preview arguments before contacting RustFS: %j", async ({ args }) => {
   const fixture = startBlobRemoteFixture();
   try {
     const result = await fixture.run(["blob", "preview", ...args]);

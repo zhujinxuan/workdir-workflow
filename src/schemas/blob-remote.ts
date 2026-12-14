@@ -29,6 +29,10 @@ const RustFsEndpointSchema = z.string().url().refine(value => {
 export const BLOB_SOURCE_ORDER = ["cache", "locations", "mirrors", "shared", "managed"] as const;
 export type BlobSource = (typeof BLOB_SOURCE_ORDER)[number];
 
+export function isRustFsBlobSource(source: BlobSource): source is "shared" | "managed" {
+  return source === "shared" || source === "managed";
+}
+
 export const BlobRemoteConfigSchema = z.object({
   endpoint: RustFsEndpointSchema,
   region: z.string().regex(/^[a-zA-Z0-9-]+$/).default("us-east-1"),
@@ -56,10 +60,11 @@ export const BlobRemoteConfigSchema = z.object({
   if (managed === undefined) return;
   for (const [backend, storeId] of Object.entries(config.fspBackends ?? {})) {
     const store = Object.hasOwn(config.stores, storeId) ? config.stores[storeId] : undefined;
-    const a = managed.prefix;
-    const b = store?.prefix;
+    const managedPrefix = managed.prefix;
+    const archivePrefix = store?.prefix;
     const overlapsManaged = store?.bucket === managed.bucket &&
-      (a === undefined || b === undefined || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
+      (managedPrefix === undefined || archivePrefix === undefined || managedPrefix === archivePrefix ||
+        managedPrefix.startsWith(`${archivePrefix}/`) || archivePrefix.startsWith(`${managedPrefix}/`));
     if (store === undefined || overlapsManaged) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom, path: ["fspBackends", backend],

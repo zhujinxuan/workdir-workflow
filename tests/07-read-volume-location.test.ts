@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { constants, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
-import type { CliEnvelope } from "../src/schemas/cli.ts";
+import { z } from "zod";
+import { CliEnvelopeSchema, type CliEnvelope } from "../src/schemas/cli.ts";
 import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
 const ENTRY = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
@@ -72,7 +73,7 @@ function volumeFixture() {
     });
     const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     if (!stdout) throw new Error(stderr);
-    return { exitCode, envelope: JSON.parse(stdout) as CliEnvelope };
+    return { exitCode, envelope: CliEnvelopeSchema.parse(JSON.parse(stdout)) };
   }
   return { ...remote, configure, mount, mountTable, log, run };
 }
@@ -91,16 +92,13 @@ function openedSourcePaths(log: string, root: string) {
   });
 }
 
+const AttemptDiagnostics = z.object({
+  attempts: z.array(z.object({ location: z.object({ kind: z.string() }).passthrough() }).passthrough()),
+});
+
 function attemptsOfKind(envelope: CliEnvelope, kind: string) {
   const value = envelope.ok ? envelope.data : envelope.error.details;
-  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.attempts)) {
-    throw new Error("Expected per-candidate diagnostics");
-  }
-  return value.attempts.filter(attempt => {
-    if (!attempt || typeof attempt !== "object" || Array.isArray(attempt)) return false;
-    const location = attempt.location;
-    return location && typeof location === "object" && !Array.isArray(location) && location.kind === kind;
-  });
+  return AttemptDiagnostics.parse(value).attempts.filter(attempt => attempt.location.kind === kind);
 }
 
 onSupportedOs("read follows the registered system volume after a remap instead of reading the old mount", async () => {
