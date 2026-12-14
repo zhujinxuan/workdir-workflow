@@ -77,7 +77,6 @@ For a fixed directory, set `blobRemote.roots` to a mapping such as `{"imports":"
 
 **Before switching an existing mount to the new policy:** stop all older writers to the managed prefix, allow pending VFS uploads to finish, resolve write-back errors, and check affected objects directly at the intended bucket and prefix. Don't force-unmount or delete the cache to clear a backlog. A new lock cannot coordinate with an old client that ignores it. Leave the managed prefix read-only through the mount; this does not change how `fsp` manages its own separate archive.
 
-
 Register archived photos **before** considering backfill. An unregistered photo cannot be identified from its SHA-256 alone. Registration refuses a digest already present at the managed content address.
 
 In addition to each action's permissions below, both writers need conditional create and delete access under the managed `locks/sha256/` prefix. No delete access to blobs, records or the archive is needed. Writers take a temporary lock for the digest, recheck the other object's state, and release only their own lock. A busy lock blocks the write. Reads, previews and ordinary ingestion do not acquire locks.
@@ -109,3 +108,27 @@ bun-wpkg blob backfill "$sha256"
 `backfill` is a separate write authorization. It checks the target afresh, verifies a source such as the cache or an online older mirror, and uses **rclone 1.72+** on `PATH` to conditionally create the missing managed object. Allow read access and conditional writes only to the managed content prefix. Registered photos are excluded even if the originals are missing. Do not use a mirror push as a substitute.
 
 An upload receipt means **uploaded, not read back**. Use `read` when you need the bytes or `verify` for an explicit remote check. Retry only the failed digest: existing content is checked, not blindly uploaded again. A conflict requires investigation; backfill never repairs or deletes either copy. These operations do not publish a Package or change the rules for `pull`, automatic restoration or `prune`.
+
+## Queue a transfer on a slow connection
+
+```bash
+bun-wpkg blob backfill "$sha256" --enqueue --json
+bun-wpkg blob work --background
+bun-wpkg blob status --json
+```
+
+Enqueue records local intent, not remote availability. Keep the returned `taskId`. Enqueue more than one digest before launching the worker if convenient. `work --background` starts a one-shot drain and returns without waiting for the network. A PID is not a completion receipt. `work` without that flag runs the drain in the foreground.
+
+`blob status` consults only the machine's cache and queue. It shows the observation time, progress, last outcome and retryability, not current remote reachability. In JSON the unprobed mirror `online` flags, `onlineMirrorCount` and `unsyncedBlobCount` are `null`, not zero. For an immediate online check use `blob preview` or `blob verify`.
+
+To fetch missing bytes in advance, use `bun-wpkg blob prefetch "$sha256" [--store <id>] [--size <bytes>]`, then run the worker. The default target is the managed store. A verified download populates the local cache, not Package outputs. Use `blob pull` to materialize a Dehydrated Source. Enqueue and prefetch do not count as use.
+
+After a crash or restart, run `blob work` again using the same Workdirs root and storage config. Use `blob work --retry <taskId>` to explicitly retry a failed task in a foreground drain. Jobs are local, not part of a Package or a cross-machine handoff. Restore the original endpoint, bucket and prefix before retrying a job; changing the destination requires new authorization. Don't remove the local policy database or the bytes needed for pending work to clear an error.
+
+## Plan local cache reclamation
+
+`bun-wpkg blob prune --plan --json` explains the order without contacting remote storage or removing anything. Use `--case` to narrow the scope or `--budget` for a specific target. The estimate is an upper bound: final verification or a newly active Slot may block removal. `blob prune --budget <size>` is an **immediate manual request**, not a preview.
+
+Protected Slot closures, running consumers and inputs required by pending backfills are excluded before ranking. Each unique digest gets two ranks: fewest successful uses in the past 30 days and oldest last successful use. Lower sums go first. Equal values get their average rank; an equal sum favors the older digest, then the lower hex digest. Without history the count is zero and the cache file's modification time stands in for last use.
+
+Usage is local to this Workdirs root. A successful explicit blob read or a successful Draft execution using a declared Source input counts once per digest per operation. Scans, verification, background prefetch, Doctor and Viewer don't count. This is not a record of every application opening the file.
