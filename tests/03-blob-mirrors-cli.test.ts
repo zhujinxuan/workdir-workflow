@@ -74,16 +74,12 @@ function blobFixture(online: boolean) {
   const tmp = makeTempDir();
   const workdirsRoot = path.join(tmp, "workdirs");
   const cacheRoot = path.join(workdirsRoot, ".wpkg-blobs");
-  const hdd = online ? createRemovableMirrorFixture(tmp) : undefined;
-  const mirror = hdd?.mountRoot ?? path.join(tmp, "mirror");
-  const keep = path.join(tmp, ".keep");
-  const config = writeTempConfig(tmp, {
-    defaultRoot: workdirsRoot,
-    mirrors: hdd?.mirrors ?? { rustfsRoot: mirror, rustfsKeepPath: keep },
-  });
+  const hdd = createRemovableMirrorFixture(tmp);
+  const mirror = hdd.mountRoot;
+  const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: hdd.mirrors });
   const caseDir = setupCase(tmp, "kangping", "blob-fixture", config);
   const run = (args: readonly string[], options?: Parameters<typeof runWpkg>[1]) =>
-    runWpkg([...args, "--json", "--config", config], { cwd: tmp, ...hdd?.options, ...options });
+    runWpkg([...args, "--json", "--config", config], { cwd: tmp, ...(online ? hdd.options : {}), ...options });
   const ingest = (slug: string, rel: string, content: string) => {
     const source = path.join(tmp, slug);
     const file = path.join(source, rel);
@@ -101,7 +97,7 @@ function blobFixture(online: boolean) {
       remote: path.join(mirror, blobRel),
     };
   };
-  return { tmp, workdirsRoot, cacheRoot, mirror, keep, caseDir, config, hdd, run, ingest };
+  return { tmp, workdirsRoot, cacheRoot, mirror, hdd, caseDir, config, run, ingest };
 }
 
 function makeFrozenTree(parent: string): string {
@@ -172,29 +168,19 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(() => BlobCacheConfigSchema.parse({ budgetBytes: -1 })).toThrow();
   });
 
-  test("ingest succeeds offline with advisory, then online ingest pushes to simulated rustfs + UUID HDD idempotently without mutating manifest.json", () => {
+  test("ingest succeeds offline, then syncs only to an independent HDD without changing Package Identity", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const rustfsMount = path.join(tmp, "rustfs-mounted");
     const rustfsRoot = path.join(rustfsMount, "wpkg-blobs");
-    const hddMount = path.join(tmp, "hdd-volume-a");
+    const hdd = createRemovableMirrorFixture(tmp);
+    const hddMount = hdd.mountRoot;
     fs.mkdirSync(workdirsRoot, { recursive: true });
     fs.mkdirSync(rustfsMount, { recursive: true });
-    fs.mkdirSync(hddMount, { recursive: true });
-
-    const hddUuid = "11111111-2222-3333-4444-555555555555";
-    fs.writeFileSync(
-      path.join(hddMount, ".wpkg-mirror.json"),
-      JSON.stringify({ schema: "wpkg-mirror/v5", mirror_uuid: hddUuid, label: "Survey HDD" }),
-      "utf8",
-    );
 
     const configPath = writeTempConfig(tmp, {
       defaultRoot: workdirsRoot,
-      mirrors: {
-        rustfsRoot,
-        removableHdds: [{ mirror_uuid: hddUuid, label: "Survey HDD" }],
-      },
+      mirrors: { ...hdd.mirrors, rustfsRoot },
     });
 
     const caseA = setupCase(tmp, "kangping", "offline-ingest", configPath);
@@ -204,7 +190,7 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     fs.mkdirSync(path.dirname(rawFile), { recursive: true });
     fs.writeFileSync(rawFile, "ts,ws\n2026-01-01T00:00:00Z,8.1\n", "utf8");
 
-    // 1. Offline ingest (no .keep on rustfs, WPKG_MIRROR_SCAN_DIRS empty)
+    // 1. Ingest without a discovered HDD.
     const offlineRes = runWpkg(
       ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseA, "--json", "--config", configPath],
       { cwd: tmp, env: { WPKG_MIRROR_SCAN_DIRS: "" } },
@@ -221,12 +207,18 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(fs.existsSync(path.join(hddMount, mirrorRel))).toBe(false);
     const offlineManifestRaw = fs.readFileSync(path.join(offlineData.storeDir, "manifest.json"), "utf8");
 
-    // 2. Online ingest (create .keep for rustfs + expose hddMount via WPKG_MIRROR_SCAN_DIRS)
+    // 2. Online ingest finds the HDD but ignores the mounted RustFS mirror.
     fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
-    const hddOnline = mountOptions(tmp, [{ mountRoot: hddMount, uuid: hddUuid }]);
+    const localOnly = runWpkg(
+      ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseA, "--local-only", "--json", "--config", configPath],
+      hdd.options,
+    );
+    expect(localOnly.exitCode).toBe(0);
+    expect(IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(localOnly.stdout)).data).mirrorSync).toBeUndefined();
+    expect(fs.existsSync(path.join(hddMount, mirrorRel))).toBe(false);
     const onlineRes = runWpkg(
       ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseB, "--json", "--config", configPath],
-      hddOnline,
+      hdd.options,
     );
     expect(onlineRes.exitCode).toBe(0);
     const onlineEnv = CliEnvelopeSchema.parse(JSON.parse(onlineRes.stdout));
@@ -236,9 +228,9 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(onlineData.pkgId).toBe(offlineData.pkgId);
     const rustfsBlobPath = path.join(rustfsRoot, mirrorRel);
     const hddBlobPath = path.join(hddMount, mirrorRel);
-    expect(fs.existsSync(rustfsBlobPath)).toBe(true);
+    expect(fs.existsSync(rustfsBlobPath)).toBe(false);
     expect(fs.existsSync(hddBlobPath)).toBe(true);
-    expect(fs.readFileSync(rustfsBlobPath, "utf8")).toBe("ts,ws\n2026-01-01T00:00:00Z,8.1\n");
+    expect(onlineData.mirrorSync).toMatchObject({ onlineMirrorCount: 1, copiedCount: 1 });
     expect(fs.readFileSync(hddBlobPath, "utf8")).toBe("ts,ws\n2026-01-01T00:00:00Z,8.1\n");
 
     // manifest.json pkg_id and identity are identical and never mutated with mirror metadata
@@ -252,14 +244,17 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
 
     // 3. Idempotent skip when re-ingesting with existing mirror blob (mtime preserved)
     const oldTime = new Date("2022-05-01T00:00:00Z");
-    fs.utimesSync(rustfsBlobPath, oldTime, oldTime);
-    const caseC = setupCase(tmp, "kangping", "idempotent-ingest", configPath);
+    fs.utimesSync(hddBlobPath, oldTime, oldTime);
     const res3 = runWpkg(
-      ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseC, "--json", "--config", configPath],
-      hddOnline,
+      ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseA, "--json", "--config", configPath],
+      hdd.options,
     );
     expect(res3.exitCode).toBe(0);
-    expect(Math.abs(fs.statSync(rustfsBlobPath).mtimeMs - oldTime.getTime())).toBeLessThan(2000);
+    const reused = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(res3.stdout)).data);
+    expect(reused).toMatchObject({ status: "reused", pkgId: offlineData.pkgId, mirrorSync: { copiedCount: 0, skippedCount: 1 } });
+    expect(Math.abs(fs.statSync(hddBlobPath).mtimeMs - oldTime.getTime())).toBeLessThan(2000);
+    expect(fs.readFileSync(path.join(offlineData.storeDir, "manifest.json"), "utf8")).toBe(offlineManifestRaw);
+    expect(fs.existsSync(rustfsBlobPath)).toBe(false);
   });
 
   test("a removable mirror requires matching OS UUID and marker, not a candidate path or cloned marker", () => {
@@ -410,16 +405,20 @@ describe("wpkg blob status and wpkg blob push", () => {
     expect(stPartial.mirrors.find((m) => m.kind === "hdd")?.online).toBe(true);
     expect(stPartial.mirrors.find((m) => m.kind === "rustfs")?.online).toBe(false);
 
-    // Bring rustfs online too and run global push -> copies kp to rustfs + dy to both rustfs and hdd
+    // Bring RustFS online too. Global push still writes only to the HDD.
     fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
     const pushAllRes = runWpkg(["blob", "push", "--json", "--config", configPath], {
       ...envWithHdd,
     });
     expect(pushAllRes.exitCode).toBe(0);
-    const pushAllData = BlobPushResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(pushAllRes.stdout)).data);
+    const pushAll = CliEnvelopeSchema.parse(JSON.parse(pushAllRes.stdout));
+    expect(pushAll.advisories).toContainEqual(expect.stringMatching(/RustFS.*read-only.*blob backfill/i));
+    const pushAllData = BlobPushResultSchema.parse(pushAll.data);
+    expect(pushAllData.onlineMirrors).toEqual(["Archive-HDD"]);
     expect(pushAllData.scannedBlobs).toBe(2);
-    expect(pushAllData.copiedBlobs).toBe(3); // kp->rustfs (1) + dy->rustfs (1) + dy->hdd (1)
+    expect(pushAllData.copiedBlobs).toBe(1);
     expect(pushAllData.skippedBlobs).toBe(1); // kp->hdd already synced
+    expect(fs.readdirSync(rustfsMount)).toEqual([".keep"]);
 
     // Status now 0 unsynced
     const stSynced = BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(
@@ -429,17 +428,38 @@ describe("wpkg blob status and wpkg blob push", () => {
     expect(stSynced.unsyncedBlobCount).toBe(0);
   });
 
+  test("a RustFS mount cannot become writable by also appearing as a marked HDD", () => {
+    const tmp = makeTempDir();
+    const hdd = createRemovableMirrorFixture(tmp);
+    const defaultRoot = path.join(tmp, "workdirs");
+    const configPath = writeTempConfig(tmp, {
+      defaultRoot, mirrors: { ...hdd.mirrors, rustfsRoot: hdd.mountRoot },
+    });
+    fs.writeFileSync(path.join(hdd.mountRoot, ".keep"), "");
+    const caseDir = setupCase(tmp, "kangping", "overlapping-mirrors", configPath);
+    const input = path.join(tmp, "data.bin");
+    fs.writeFileSync(input, "independent mirror required");
+
+    const ingest = runWpkg(["pkg", "ingest", "raw", "--from", input, "--case", caseDir, "--json", "--config", configPath], hdd.options);
+    expect(ingest.exitCode).toBe(0);
+    expect(IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(ingest.stdout)).data).mirrorSync)
+      .toMatchObject({ onlineMirrorCount: 0, copiedCount: 0 });
+    const push = runWpkg(["blob", "push", "--json", "--config", configPath], hdd.options);
+    expect(push.exitCode).toBe(3);
+    expect(CliEnvelopeSchema.parse(JSON.parse(push.stdout)).error?.code).toBe("MIRROR_OFFLINE");
+    expect(fs.readdirSync(hdd.mountRoot).sort()).toEqual([".keep", ".wpkg-mirror.json"]);
+  });
+
   test("push preflights every mirror destination, including a later missing leaf under a junction", () => {
-    const { tmp, keep, caseDir, run, ingest } = blobFixture(false);
+    const { tmp, hdd, caseDir, run, ingest } = blobFixture(false);
     const first = ingest("a-source", "a.txt", "first Source entry");
     const later = ingest("z-source", "z.txt", "last Source entry");
     const frozen = makeFrozenTree(tmp);
     const shard = path.dirname(path.dirname(later.remote));
     fs.mkdirSync(path.dirname(shard), { recursive: true });
     fs.symlinkSync(frozen, shard, dirLink);
-    fs.writeFileSync(keep, "");
 
-    const result = run(["blob", "push", caseDir]);
+    const result = run(["blob", "push", caseDir], hdd.options);
     expect(result.exitCode).toBe(2);
     expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
     expect(fs.existsSync(first.remote)).toBe(false);
@@ -461,12 +481,12 @@ describe("wpkg blob status and wpkg blob push", () => {
     { scope: "global", replacement: "broken copy!" },
     { scope: "case", replacement: "short" },
   ])("$scope push never publishes a staged copy with a bad digest or size", ({ scope, replacement }) => {
-    const { tmp, keep, caseDir, run, ingest } = blobFixture(false);
+    const { tmp, hdd, caseDir, run, ingest } = blobFixture(false);
     const data = ingest("raw", "data.bin", "source bytes");
-    fs.writeFileSync(keep, "");
     const preload = path.join(tmp, "damage-copy.mjs");
     fs.writeFileSync(preload, `
       import fs from "node:fs";
+      import ${JSON.stringify(`./${path.basename(hdd.options.preload)}`)};
       const copy = fs.copyFileSync;
       fs.copyFileSync = (from, to, ...rest) => {
         copy(from, to, ...rest);
@@ -477,7 +497,7 @@ describe("wpkg blob status and wpkg blob push", () => {
       };
     `);
 
-    const result = run(["blob", "push", ...(scope === "case" ? [caseDir] : [])], { preload });
+    const result = run(["blob", "push", ...(scope === "case" ? [caseDir] : [])], { ...hdd.options, preload });
     expect(result.exitCode).toBe(4);
     expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("MIRROR_WRITE_ERROR");
     expect(fs.readdirSync(path.dirname(data.remote))).toEqual([]);

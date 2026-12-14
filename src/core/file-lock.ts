@@ -9,7 +9,10 @@ const libc = process.platform === "win32" ? undefined : dlopen(process.platform 
 });
 
 /** Undefined is contended; null is absent for a non-creating probe. */
-export function tryAcquireFileLock(lockPath: string, create: boolean): (() => void) | undefined | null {
+export function tryAcquireFileLock(lockPath: string): (() => void) | undefined;
+export function tryAcquireFileLock(lockPath: string, create: true): (() => void) | undefined;
+export function tryAcquireFileLock(lockPath: string, create: false): (() => void) | undefined | null;
+export function tryAcquireFileLock(lockPath: string, create = true): (() => void) | undefined | null {
   const previous = fs.lstatSync(lockPath, { throwIfNoEntry: false });
   if (previous === undefined && !create) return null;
   if (previous !== undefined && (!previous.isFile() || previous.nlink !== 1)) {

@@ -6,6 +6,7 @@ import { BlobSourceError, describeBlobLocation, parseBlobQuery, readBlobCandidat
 import { requireBlobRemote } from "../../core/blob-remote.ts";
 import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { recordBlobUse } from "../../core/blob-usage.ts";
+import { enqueueBlobBackfill } from "../../core/blob-work.ts";
 import { getBlobStatus, planBlobPrune, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPrunePlanSchema, BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
@@ -13,6 +14,7 @@ import { BLOB_SOURCE_ORDER, isRustFsBlobSource } from "../../schemas/blob-remote
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 import { buildBlobRegisterCommand } from "./blob-register.ts";
 import { previewBlob } from "./blob-preview.ts";
+import { buildBlobWorkCommand } from "./blob-work.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
@@ -22,6 +24,10 @@ interface BlobPruneFlags extends GlobalFlags {
 
 interface BlobDigestFlags extends GlobalFlags {
   readonly size?: string | undefined;
+}
+
+interface BlobBackfillFlags extends BlobDigestFlags {
+  readonly enqueue: boolean;
 }
 
 interface BlobReadFlags extends BlobDigestFlags {
@@ -48,7 +54,7 @@ interface BlobRouteDeps {
 export function buildBlobRoutes(deps: BlobRouteDeps) {
   const pushCommand = buildCommand<GlobalFlags, [target?: string], WpkgContext>({
     docs: {
-      brief: "Push locally cached Source blobs missing on online mirrors",
+      brief: "Push locally cached Source blobs missing on online removable HDD mirrors",
     },
     parameters: {
       flags: SHARED_GLOBAL_FLAGS,
@@ -66,15 +72,16 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     async func(this: WpkgContext, _flags: GlobalFlags, target?: string) {
       await deps.runCommand(this, "blob push", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const result = pushBlobs({
+        const { advisories, ...result } = pushBlobs({
           config,
           cwd: this.cwd,
           env: this.env,
           ...(target !== undefined ? { target } : {}),
         });
+        this.advisories.push(...advisories);
         return {
           data: BlobPushResultSchema.parse(result),
-          humanText: `Pushed blobs (${result.scope}): scanned ${result.scannedBlobs} blob(s), copied ${result.copiedBlobs}, skipped ${result.skippedBlobs} across ${result.onlineMirrors.length} online mirror(s) [${result.onlineMirrors.join(", ")}]`,
+          humanText: `Pushed blobs (${result.scope}): scanned ${result.scannedBlobs} blob(s), copied ${result.copiedBlobs}, skipped ${result.skippedBlobs} across ${result.onlineMirrors.length} online removable HDD mirror(s) [${result.onlineMirrors.join(", ")}]`,
         };
       });
     },
@@ -302,19 +309,26 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
   });
 
-  const backfillCommand = buildCommand<BlobDigestFlags, [digest: string], WpkgContext>({
+  const backfillCommand = buildCommand<BlobBackfillFlags, [digest: string], WpkgContext>({
     docs: {
       brief: "Conditionally upload a verified local Source blob to RustFS without replacing an existing object",
-      fullDescription: "Backfill uses rclone and requires permissions to create and release a temporary managed lock before uploading.",
+      fullDescription: "Backfill uses rclone and requires permissions to create and release a temporary managed lock before uploading. Use --enqueue to accept local work without network access; run blob work later.",
     },
     parameters: {
-      flags: { ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag },
+      flags: {
+        ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag,
+        enqueue: { kind: "boolean", default: false, brief: "Durably enqueue backfill without contacting RustFS" },
+      },
       positional: digestPositional,
     },
     async func(this: WpkgContext, flags, digest) {
       await deps.runCommand(this, "blob backfill", async () => {
         const query = parseBlobQuery(digest, flags.size);
         const { config } = loadWpkgConfig(this.configPath, this.env);
+        if (flags.enqueue) {
+          const data = enqueueBlobBackfill(resolveWorkdirsRoot(config, this.cwd), config, this.env, query);
+          return { data, humanText: `Received backfill ${data.taskId} for ${query.sha256} (${data.state}); no transfer performed by this command.` };
+        }
         const data = await backfillManagedBlob(config, this.env, this.cwd, query);
         const address = `${data.sha256} at ${describeBlobLocation(data.location)} (${data.checkedAt})`;
         const text = data.status === "uploaded_unverified"
@@ -338,6 +352,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       register: buildBlobRegisterCommand(deps.runCommand),
       preview: previewCommand,
       backfill: backfillCommand,
+      work: buildBlobWorkCommand(deps.runCommand),
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
   });

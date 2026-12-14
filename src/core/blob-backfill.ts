@@ -84,7 +84,10 @@ async function checkDestination(remote: BlobRemoteConfig, env: Env, query: BlobQ
   }
 }
 
-export async function backfillManagedBlob(config: WpkgConfig, env: Env, cwd: string, query: BlobQuery) {
+export async function backfillManagedBlob(
+  config: WpkgConfig, env: Env, cwd: string, query: BlobQuery,
+  noteUpload?: (size: number, checkedAt: string) => void,
+) {
   const remote = requireBlobRemote(config.blobRemote);
   const initial = await checkDestination(remote, env, query);
   if (initial.status !== "absent") return initial;
@@ -103,9 +106,11 @@ export async function backfillManagedBlob(config: WpkgConfig, env: Env, cwd: str
         if (current.status !== "absent") return current;
         const failure = await uploadSnapshot(executable, remote, env, current.location, staged, source.size);
         if (failure === undefined) {
+          const checkedAt = new Date().toISOString();
+          noteUpload?.(source.size, checkedAt);
           return {
             sha256: query.sha256, status: "uploaded_unverified" as const, location: current.location,
-            size: source.size, checkedAt: new Date().toISOString(), source: source.location, attempts: source.attempts,
+            size: source.size, checkedAt, source: source.location, attempts: source.attempts,
           };
         }
         // A concurrent successful PUT and an ambiguous upload failure are resolved by a new observation.

@@ -54,7 +54,7 @@ function fixture(budgetBytes?: number) {
       const rel = path.relative(root, target).split(path.sep).join("/");
       if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return;
       append(log, kind + " " + method + " " + rel + "\\n");
-      if (kind === "write" && process.env.WPKG_TEST_DENY_MIRROR_WRITES === "1") {
+      if (kind === "write") {
         throw Object.assign(new Error("Fixture RustFS denies writes"), { code: "EACCES" });
       }
     }
@@ -68,6 +68,11 @@ function fixture(budgetBytes?: number) {
     for (const method of ["existsSync", "statSync", "lstatSync", "realpathSync", "readdirSync", "readFileSync"]) {
       observe(method, target => record("read", method, target));
     }
+    const realpathNative = fs.realpathSync.native;
+    fs.realpathSync.native = (target, ...args) => {
+      record("read", "realpathSync.native", target);
+      return realpathNative(target, ...args);
+    };
     for (const method of ["appendFileSync", "writeFileSync", "mkdirSync", "unlinkSync", "chmodSync", "rmSync"]) {
       observe(method, target => record("write", method, target));
     }
@@ -85,10 +90,10 @@ function fixture(budgetBytes?: number) {
     });
   `);
 
-  function run(args: readonly string[], { denyWrites = true, exitCode = 0 }: { denyWrites?: boolean; exitCode?: WpkgExitCode } = {}) {
+  function run(args: readonly string[], { exitCode = 0 }: { exitCode?: WpkgExitCode } = {}) {
     const proc = Bun.spawnSync([process.execPath, "--preload", preload, CLI_ENTRY, ...args, "--config", config, "--json"], {
       cwd: tmp,
-      env: { ...process.env, WPKG_MIRROR_SCAN_DIRS: "", WPKG_TEST_DENY_MIRROR_WRITES: denyWrites ? "1" : "0" },
+      env: { ...process.env, WPKG_MIRROR_SCAN_DIRS: "" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -101,10 +106,7 @@ function fixture(budgetBytes?: number) {
 
   const caseDir = CaseNewResultSchema.parse(run(["case", "new", "source", "--project", "ingest"]).data).caseDir;
   const ingest = (slug: string, from: string, localOnly = true) => {
-    const result = run(
-      ["pkg", "ingest", slug, "--from", from, "--case", caseDir, ...(localOnly ? ["--local-only"] : [])],
-      { denyWrites: localOnly },
-    );
+    const result = run(["pkg", "ingest", slug, "--from", from, "--case", caseDir, ...(localOnly ? ["--local-only"] : [])]);
     return { ...IngestResultSchema.parse(result.data), commandAdvisories: result.advisories ?? [] };
   };
   const storageEvents = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trimEnd().split("\n") : [];
@@ -136,7 +138,22 @@ test("--local-only ingests an ordinary Source without contacting an online mirro
   expect(BlobStatusResultSchema.parse(f.run(["blob", "status"]).data).budgetBytes).toBe(10 * 1024 ** 3);
 });
 
-test("Source reuse stays local only, but an unflagged reuse still mirrors the same Package", () => {
+test("ordinary ingest leaves bytes local without probing a mounted RustFS mirror", () => {
+  const f = fixture();
+  const input = path.join(f.tmp, "wind.csv");
+  const bytes = "time,wind\n2026-01-01T00:00:00Z,8.1\n";
+  fs.writeFileSync(input, bytes);
+
+  const result = f.ingest("weather", input, false);
+  expect(result.status).toBe("ingested");
+  expect(result.mirrorSync).toMatchObject({ onlineMirrorCount: 0, copiedCount: 0 });
+  expect(fs.readFileSync(path.join(result.storeDir, "out", "wind.csv"), "utf8")).toBe(bytes);
+  expect(fs.readFileSync(path.join(f.workdirsRoot, ".wpkg-blobs", blobRel(bytes)), "utf8")).toBe(bytes);
+  expect(f.storageEvents()).toEqual([]);
+  expect(fs.readdirSync(f.mirror)).toEqual([]);
+});
+
+test("neither local-only nor ordinary Source reuse contacts the mounted RustFS mirror", () => {
   const f = fixture();
   const input = path.join(f.tmp, "wind.csv");
   const bytes = "time,wind\n2026-01-01T00:00:00Z,8.1\n";
@@ -157,15 +174,28 @@ test("Source reuse stays local only, but an unflagged reuse still mirrors the sa
   expect(fs.readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
   expect(f.storageEvents()).toEqual([]);
 
-  const mirrored = f.ingest("weather", input, false);
+  const ordinary = f.ingest("weather", input, false);
 
-  expect(mirrored.status).toBe("reused");
-  expect(mirrored.pkgId).toBe(created.pkgId);
-  expect(mirrored.mirrorSync).toMatchObject({ onlineMirrorCount: 1, copiedCount: 1 });
-  expect(mirrored.commandAdvisories).toEqual([]);
+  expect(ordinary.status).toBe("reused");
+  expect(ordinary.pkgId).toBe(created.pkgId);
+  expect(ordinary.mirrorSync).toMatchObject({ onlineMirrorCount: 0, copiedCount: 0 });
   expect(fs.readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
-  expect(fs.readFileSync(path.join(f.mirror, blobRel(bytes)), "utf8")).toBe(bytes);
-  expect(f.storageEvents().some((event) => event.startsWith("write "))).toBe(true);
+  expect(fs.readdirSync(f.mirror)).toEqual([]);
+  expect(f.storageEvents()).toEqual([]);
+});
+
+test("blob push refuses a mounted-only mirror without probing it", () => {
+  const f = fixture();
+  const input = path.join(f.tmp, "wind.csv");
+  fs.writeFileSync(input, "local Source bytes\n");
+  const source = f.ingest("weather", input);
+
+  const result = f.run(["blob", "push", source.caseDir], { exitCode: 3 });
+
+  expect(result.error).toMatchObject({ code: "MIRROR_OFFLINE", message: expect.stringMatching(/RustFS.*read-only.*blob backfill/i) });
+  expect(f.storageEvents()).toEqual([]);
+  expect(fs.readdirSync(f.mirror)).toEqual([]);
+  expect(fs.readFileSync(path.join(source.storeDir, "out", "wind.csv"), "utf8")).toBe("local Source bytes\n");
 });
 
 test("two archived Source paths share one cached blob and an over-budget prune retains it", () => {

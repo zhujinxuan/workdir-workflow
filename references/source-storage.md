@@ -1,13 +1,15 @@
 # Source Blob Cache and mirrors
 
-`bun-wpkg pkg ingest` copies authoritative inputs without moving or altering originals. It hashes inputs read-only, checks the exact cache and participating mirror destinations, then stages the inputs and verifies that each copy matches the planned hash and size. If a file changed between planning and staging, ingest refuses without publishing the batch. Finish writing all inputs, then retry; ingest does not take an atomic snapshot of a directory. Files deduplicate by SHA-256 under `<workdirs-root>/.wpkg-blobs/sha256/`; same-volume Source outputs use read-only hardlinks (`+R` on Windows, `0444` on POSIX). Treat every Source materialization as read-only. Build and Verify outputs are not managed by this cache.
+`bun-wpkg pkg ingest` copies authoritative inputs without moving or altering originals. It hashes inputs read-only, checks the exact cache and participating HDD destinations, then stages the inputs and verifies each copy against the planned hash and size. If a file changed between planning and staging, ingest refuses without publishing the batch. Finish writing all inputs, then retry; ingest does not take an atomic snapshot of a directory. Files deduplicate by SHA-256 under `<workdirs-root>/.wpkg-blobs/sha256/`; same-volume Source outputs use read-only hardlinks (`+R` on Windows, `0444` on POSIX). Treat every Source materialization as read-only. Build and Verify outputs are not managed by this cache.
 
 - The [local wpkg config](../SKILL.md#run-wpkg) can override the default 10 GiB LRU target with `blobCache.budgetBytes`. Omit `mirrors` if you have none. A RustFS mirror is online only with its `.keep` sentinel (optional `mirrors.rustfsKeepPath` override). A removable mirror needs the configured Volume UUID as reported by the OS and the same `mirror_uuid` in a regular `.wpkg-mirror.json` at the mount root. Use the volume GUID reported by `mountvol` on Windows, the filesystem UUID reported by `findmnt -o TARGET,UUID` on Linux, or `Volume UUID` from `diskutil info` on macOS. Drive letters and markers alone are not stable identifiers. `WPKG_MIRROR_SCAN_DIRS`, if set, limits the mount paths considered; it cannot supply a Volume UUID.
-- **Choose the write policy before ingest.** `bun-wpkg pkg ingest <slug> --from <path> --local-only` skips mirror discovery and writes, even for a reused Source. Use this for per-blob RustFS transfers and already archived photos. It does not exempt the Package from a later explicit mirror push.
-- Without `--local-only`, ingest copies missing blobs to online mirrors and can succeed while offline. `bun-wpkg blob status` reports usage, mirror availability, unsynced blobs, and Dehydrated Sources. Run `bun-wpkg blob push [project-or-case]` when a mirror returns. Mirror writes verify the staged copy’s hash and size before publishing it at its content address.
-- `bun-wpkg blob prune [--budget <size>] [--case <path>]` can unlink cold Source outputs and reclaim local blobs only when the local bytes match the Manifest and at least one mirror verifies the same hash and size from an independent copy. Prune retains changed materializations and does not follow linked output paths outside managed storage. A mirror root must not alias or overlap the local cache, and another hardlink to a local file is not a backup. Prune leaves Package identity and metadata intact. Case-scoped prune can dehydrate the selected Case while retaining shared cache blobs and keeping all other materializations read-only; retained bytes are not reported as reclaimed, so the result can be partial.
+- **Ingest never writes through a RustFS mount**, including when reusing a Source. By default it still copies missing blobs to online independent removable mirrors. `bun-wpkg pkg ingest <slug> --from <path> --local-only` skips all mirror discovery and writes. It does not exempt the Package from a later explicit mirror push.
+- `bun-wpkg blob push [project-or-case]` now targets independently admitted HDDs only. Without one online it exits 3. Use explicit `register` or `backfill` for RustFS instead. A missing binding never turns the old mount back into a write target.
+- `bun-wpkg blob prune [--budget <size>] [--case <path>]` can remove cold Source outputs and cached bytes only after matching local content to the Manifest and verifying an independent copy. **Reading the right bytes through a RustFS mount is not enough.** The VFS can return a pending write even when RustFS has no such object. A sentinel, a successful rename, an empty upload queue or a previous `verify` result is not deletion authority.
+- Prune retains changed materializations and does not follow linked output paths outside managed storage. A mirror root must not alias or overlap the local cache, and another hardlink to a local file is not a backup. An independently admitted removable mirror still qualifies after a complete hash and size check. Case-scoped pruning retains shared cache bytes still in use elsewhere. Reported savings exclude retained bytes; a partial result is preferable to losing the last copy.
+- All active Current Slots in the workdirs root protect their entire upstream Source closure, including Baseline Bundle members. Protection follows the digest across Projects and Cases, even for `--case` pruning. Slot publication and the final local deletion check are serialized. An unreadable active selection or incomplete closure can block eviction. Pruning doesn't pull missing bytes or promote old generations.
 - `bun-wpkg blob pull <case-or-pkg-ref>` restores local outputs from verified bytes. Draft run, Seal, and Closure Copy can pull when they need a Dehydrated Source; if required bytes cannot be recovered, restore mirror access or supply the missing authoritative input in a new Source instead of patching its Store directory.
-- Ingest, push, pull, and prune check the actual paths they could change, including linked ancestors of missing destinations. If any is in a frozen v1–v4 tree, the command refuses before writing. Ingest checks digest-specific cache and mirror destinations before creating OS temporary snapshots. Using a verified mirror only as a read source is still allowed.
+- Ingest, push, pull, and prune check the actual paths they could change, including linked ancestors of missing destinations. If any is in a frozen v1–v4 tree, the command refuses before writing. Ingest checks digest-specific cache and HDD destinations before creating OS temporary snapshots. Using a verified mirror only as a read source is still allowed.
 - The Viewer can serve verified bytes from cache or an online mirror without writing cache files, Links, or timestamps. Doctor also reads without writing. Use explicit pull when a local consumer needs materialized files.
 
 ## Retrieve one Source blob
@@ -21,25 +23,36 @@ bun-wpkg blob verify "$sha256"
 
 `read` verifies as it streams, then publishes to a **new** file in an existing directory. Omit `--size` when unknown. `verify` always reads RustFS itself; it cannot succeed on a local copy. A separate verification costs another full read, with possible request, retrieval and egress fees. Neither command writes to RustFS. With `--json`, inspect the actual location and time, and the reasons for earlier failed attempts. A successful read proves only what was read then.
 
-Add `blobRemote` to the local config. Use the same logical store IDs on both machines. Set the named environment variables outside the config; for temporary credentials, also set `credentials.sessionTokenEnv` to the token variable name. Use the RustFS S3 endpoint, not the web console. The region defaults to `us-east-1`.
+Add `blobRemote` for direct RustFS operations. Keep the same logical store IDs on both machines. Choose **either** `endpointEnv` or a fixed `endpoint` (the RustFS S3 origin, not its web console). Provide the named variables to the `wpkg` process, not just the mount process. For temporary credentials, set `credentials.sessionTokenEnv` to the token variable name. The region defaults to `us-east-1`. For direct access without a mount, omit `mirrors` and `mountBinding`.
 
 ```json
 {
   "defaultRoot": "./workdirs",
+  "mirrors": {
+    "rustfsRoot": "D:/mounted/wpkg-blobs",
+    "rustfsKeepPath": "D:/mounted/.keep"
+  },
   "blobRemote": {
-    "endpoint": "https://rustfs.example.org",
+    "endpointEnv": "RUSTFS_ENDPOINT",
     "credentials": {
-      "accessKeyIdEnv": "WPKG_ACCESS_KEY",
-      "secretAccessKeyEnv": "WPKG_SECRET_KEY"
+      "accessKeyIdEnv": "RUSTFS_ACCESS_KEY",
+      "secretAccessKeyEnv": "RUSTFS_SECRET_KEY"
     },
+    "mountBinding": { "root": "D:/mounted", "bucket": "engineering", "prefix": "shared" },
     "managedStore": "managed",
     "stores": {
-      "managed": { "bucket": "engineering", "prefix": "wpkg-blobs" },
-      "fsp-archive": { "bucket": "field-survey-photos" }
+      "managed": { "bucket": "engineering", "prefix": "shared/wpkg-blobs" },
+      "fsp-archive": { "bucket": "engineering", "prefix": "shared/field-survey-photos" }
     }
   }
 }
 ```
+
+### Bind a mounted mirror for safe local pruning
+
+`mirrors.rustfsRoot` locates the mounted directory for reads and `pull`. To count that mirror for local pruning, bind its mount root to the real bucket and prefix. In the example, adding the relative directory `wpkg-blobs` to `shared` must yield exactly the managed store's prefix `shared/wpkg-blobs` in the same bucket. After switching networks, check that the endpoint reaches the same storage. Don't bind another store just because its keys look similar.
+
+Prune checks the exact managed key directly and reads the full object to compare SHA-256 and size during this run. Missing or inaccessible objects, credentials or bindings prevent pruning on that evidence. A different photo location, even a valid one, doesn't prove the mounted managed object can be restored. Without a binding, ordinary mounted reads still work.
 
 ### Read-only local locations
 
@@ -61,6 +74,9 @@ Use the registering machine's hostname and the OS-reported `windows-volume-guid`
 For a fixed directory, set `blobRemote.roots` to a mapping such as `{"imports":"D:/imports"}` and use `{"kind":"host","host":"asus","root":"imports","path":"pano.jpg"}` in the same list. A host name restricts local use; it never initiates a remote connection. Neither local location type is published to RustFS.
 
 ### Write permissions and concurrency
+
+**Before switching an existing mount to the new policy:** stop all older writers to the managed prefix, allow pending VFS uploads to finish, resolve write-back errors, and check affected objects directly at the intended bucket and prefix. Don't force-unmount or delete the cache to clear a backlog. A new lock cannot coordinate with an old client that ignores it. Leave the managed prefix read-only through the mount; this does not change how `fsp` manages its own separate archive.
+
 
 Register archived photos **before** considering backfill. An unregistered photo cannot be identified from its SHA-256 alone. Registration refuses a digest already present at the managed content address.
 
