@@ -1,4 +1,4 @@
-import type { BlobRemoteConfig, StoreBlobLocation } from "../schemas/blob-remote.ts";
+import { BLOB_SOURCE_ORDER, type BlobRemoteConfig, type BlobSource, type StoreBlobLocation } from "../schemas/blob-remote.ts";
 import { SharedBlobRecordSchema, type SharedBlobRecord } from "../schemas/blob-shared.ts";
 import { BlobSourceError, type BlobCandidate, type BlobQuery } from "./blob-read.ts";
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
@@ -57,7 +57,16 @@ export async function* sharedBlobCandidates(config: BlobRemoteConfig, env: Env, 
   }
 }
 
-export async function* rustFsBlobCandidates(config: BlobRemoteConfig, env: Env, query: BlobQuery): AsyncGenerator<BlobCandidate> {
-  yield* sharedBlobCandidates(config, env, query);
-  yield rustFsCandidate(config, env, managedBlobLocation(config, query));
+export async function* rustFsBlobCandidates(
+  config: BlobRemoteConfig,
+  env: Env,
+  query: BlobQuery,
+  source?: Extract<BlobSource, "shared" | "managed">,
+): AsyncGenerator<BlobCandidate> {
+  for (const phase of source === undefined ? (config.order ?? BLOB_SOURCE_ORDER) : [source]) {
+    switch (phase) {
+      case "shared": yield* sharedBlobCandidates(config, env, query); break;
+      case "managed": yield rustFsCandidate(config, env, managedBlobLocation(config, query)); break;
+    }
+  }
 }

@@ -6,6 +6,7 @@ import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
+import { BLOB_SOURCE_ORDER } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 import { previewBlob } from "./blob-preview.ts";
 
@@ -202,11 +203,22 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       await deps.runCommand(this, "blob read", async () => {
         const query = parseBlobQuery(digest, flags.size);
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const remote = requireBlobRemote(config.blobRemote);
-        const { env } = this;
+        const { cwd, env } = this;
+        const remote = config.blobRemote;
         async function* candidates() {
-          yield* localBlobCandidates(config, query);
-          yield* rustFsBlobCandidates(remote, env, query);
+          for (const source of remote?.order ?? BLOB_SOURCE_ORDER) {
+            switch (source) {
+              case "shared":
+              case "managed":
+                if (remote !== undefined) yield* rustFsBlobCandidates(remote, env, query, source);
+                break;
+              case "cache":
+              case "locations":
+              case "mirrors":
+                yield* localBlobCandidates(config, query, cwd, env, source);
+                break;
+            }
+          }
         }
         const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,

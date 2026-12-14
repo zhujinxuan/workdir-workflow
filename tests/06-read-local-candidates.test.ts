@@ -1,0 +1,341 @@
+import { expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import path from "node:path";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
+import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
+import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
+
+const ENTRY = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
+
+const HEX = "8b3ab623e1009d5660b942fd9d1d3457c84c86fb3c1a0d7289d0ee33a6a30875";
+const SHA256 = `sha256:${HEX}`;
+const BYTES = "managed fixture bytes\n";
+const BLOB_PATH = `sha256/8b/3a/${HEX}`;
+
+function putFile(root: string, relative: string, contents: string): string {
+  const filename = path.join(root, relative);
+  mkdirSync(path.dirname(filename), { recursive: true });
+  writeFileSync(filename, contents);
+  return filename;
+}
+
+test("reads from the Source Blob Cache without any remote configuration", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    writeFileSync(fixture.configPath, JSON.stringify({ defaultRoot: fixture.config.defaultRoot }));
+    const cached = putFile(path.join(fixture.config.defaultRoot, ".wpkg-blobs"), BLOB_PATH, BYTES);
+    const result = await fixture.run(["blob", "read", HEX, "--size", "22", "--to", "received.bin"]);
+    expect(result.envelope).toMatchObject({
+      ok: true, command: "blob read", data: {
+        sha256: SHA256, status: "verified", checkedAt: expect.any(String), size: 22,
+        location: { kind: "cache", path: BLOB_PATH }, attempts: [],
+        destination: path.join(fixture.dir, "received.bin"),
+      },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(fixture.requests).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("tries registered paths only on the named host, preserving ordered failure reasons", async () => {
+  const fixture = startBlobRemoteFixture();
+  const imports = path.join(fixture.dir, "imports");
+  const own = { kind: "host", host: hostname().toUpperCase(), root: "imports" };
+  const candidates = [
+    { ...own, host: `${hostname()}-not-this-host`, path: "good.bin" },
+    { ...own, root: "not-configured", path: "good.bin" },
+    { kind: "volume", host: `${hostname()}-not-this-host`, path: "good.bin",
+      volume: { kind: "windows-volume-guid", id: "2eca078d-5cbc-43d3-aff8-7e8511f60d0e" } },
+    { ...own, path: "missing.bin" },
+    { ...own, path: "wrong.bin" },
+    { ...own, path: "good.bin" },
+    { ...own, path: "must-not-be-tried.bin" },
+  ];
+  try {
+    putFile(imports, "wrong.bin", "damaged fixture bytes\n");
+    putFile(imports, "good.bin", BYTES);
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      blobRemote: { ...fixture.config.blobRemote, roots: { imports: "imports" }, locations: { [HEX]: candidates } },
+    }));
+    const result = await fixture.run(["blob", "read", SHA256, "--size", "22", "--to", "received.bin"]);
+    expect(result.envelope).toMatchObject({
+      ok: true, data: { location: candidates[5], attempts: [
+        { location: candidates[0], status: "unavailable", reason: expect.stringMatching(/host/i) },
+        { location: candidates[1], status: "invalid_location", reason: expect.stringMatching(/root/i) },
+        { location: candidates[2], status: "invalid_location", reason: expect.stringContaining("not explicitly bound") },
+        { location: candidates[3], status: "missing" },
+        { location: candidates[4], status: "corrupt", reason: expect.stringContaining("SHA-256 mismatch") },
+      ] },
+    });
+    expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
+    expect(fixture.requests).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("reads an online legacy mirror after existing prune dehydrates the Source", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const mirror = path.join(fixture.dir, "legacy");
+    const sentinel = putFile(mirror, ".keep", "");
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, mirrors: { rustfsRoot: mirror, rustfsKeepPath: sentinel }, blobCache: { budgetBytes: 1 },
+    }));
+    const input = putFile(fixture.dir, "input.bin", BYTES);
+    const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
+    expect(created.exitCode).toBe(0);
+    const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
+    expect((await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir])).exitCode).toBe(0);
+    const pruned = await fixture.run(["blob", "prune", "--case", caseDir]);
+    expect(pruned.envelope).toMatchObject({ ok: true, data: {
+      remainingBytes: 0, evictedBlobs: 1, unlinkedHardlinks: 1,
+    } });
+    const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
+    const mirrored = path.join(mirror, BLOB_PATH);
+    expect(existsSync(cached)).toBe(false);
+    await fixture.disconnect();
+
+    const audit = auditLocal(fixture.dir, mirror, fixture.configPath);
+    const result = await audit.run(["blob", "read", HEX, "--size", "22", "--to", "received.bin"]);
+    expect(result).toMatchObject({ ok: true, data: {
+      location: { kind: "mirror", mirror: "rustfs", path: BLOB_PATH }, status: "verified",
+    } });
+    expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
+    expect(readFileSync(mirrored, "utf8")).toBe(BYTES);
+    expect(existsSync(cached)).toBe(false);
+    expect(audit.events().filter(event => event.startsWith("body ") || event.startsWith("write "))).toEqual([`body ${BLOB_PATH}`]);
+    expect(fixture.requests).toEqual([]);
+  } finally {
+    const mirrored = path.join(fixture.dir, "legacy", BLOB_PATH);
+    if (process.platform === "win32" && existsSync(mirrored)) chmodSync(mirrored, 0o666);
+    await fixture.close();
+  }
+});
+
+test("configured priority can stop at RustFS before opening already-present local bytes", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const cached = putFile(path.join(fixture.config.defaultRoot, ".wpkg-blobs"), BLOB_PATH, BYTES);
+    const objectPath = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
+    fixture.setObject(objectPath, BYTES);
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      blobRemote: { ...fixture.config.blobRemote, order: ["managed", "mirrors", "locations", "cache", "shared"] },
+    }));
+    const audit = auditLocal(fixture.dir, fixture.config.defaultRoot, fixture.configPath);
+    const result = await audit.run(["blob", "read", HEX, "--to", "received.bin"]);
+    expect(result).toMatchObject({ ok: true, data: {
+      location: { kind: "store", store: "managed", path: BLOB_PATH }, attempts: [],
+    } });
+    const verified = await audit.run(["blob", "verify", HEX]);
+    expect(verified).toMatchObject({ ok: true, data: {
+      location: { kind: "store", store: "managed", path: BLOB_PATH }, attempts: [],
+    } });
+    expect(fixture.requests).toEqual([{ method: "GET", path: objectPath }, { method: "GET", path: objectPath }]);
+    expect(audit.events()).toEqual([]);
+    expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+  } finally {
+    await fixture.close();
+  }
+});
+
+function auditLocal(dir: string, root: string, configPath: string, denied?: string) {
+  const log = path.join(dir, "storage.log");
+  const preload = putFile(dir, "storage-audit.mjs", `
+    import fsSync from "node:fs";
+    import fs from "node:fs/promises";
+    import path from "node:path";
+    const root = ${JSON.stringify(root)};
+    const log = ${JSON.stringify(log)};
+    const denied = ${JSON.stringify(denied)};
+    function record(action, filename) {
+      if (typeof filename !== "string") return;
+      const rel = path.relative(root, filename).split(path.sep).join("/");
+      if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return;
+      fsSync.appendFileSync(log, action + " " + (rel || ".") + "\\n");
+    }
+    const open = fs.open;
+    fs.open = async (filename, flags, ...args) => {
+      const writing = typeof flags === "number"
+        ? flags & (fsSync.constants.O_WRONLY | fsSync.constants.O_RDWR | fsSync.constants.O_CREAT | fsSync.constants.O_TRUNC)
+        : flags !== undefined && flags !== "r" && flags !== "rs";
+      record(writing ? "write" : "open", filename);
+      if (denied && path.relative(filename, denied) === "") throw Object.assign(new Error("Fixture denied read access"), { code: "EACCES" });
+      const file = await open(filename, flags, ...args);
+      const createReadStream = file.createReadStream.bind(file);
+      file.createReadStream = (...options) => {
+        record("body", filename);
+        return createReadStream(...options);
+      };
+      return file;
+    };
+    for (const method of ["realpath", "lstat", "stat"]) {
+      const original = fs[method];
+      fs[method] = (...args) => {
+        record("inspect", args[0]);
+        return original(...args);
+      };
+    }
+    for (const method of ["existsSync", "statSync"]) {
+      const original = fsSync[method];
+      fsSync[method] = (...args) => {
+        record("inspect", args[0]);
+        return original(...args);
+      };
+    }
+    for (const method of ["unlink", "rename", "writeFile", "rm", "mkdir", "chmod", "copyFile", "link"]) {
+      const original = fs[method];
+      fs[method] = (...args) => {
+        record("write", args[0]);
+        if (["rename", "copyFile", "link"].includes(method)) record("write", args[1]);
+        return original(...args);
+      };
+    }
+  `);
+  return {
+    async run(args: readonly string[]) {
+      const child = Bun.spawn([process.execPath, "--preload", preload, ENTRY, ...args, "--json", "--config", configPath], {
+        cwd: dir,
+        env: { ...process.env, WPKG_CONFIG: undefined, WPKG_TEST_S3_ACCESS: "test-access", WPKG_TEST_S3_SECRET: "test-secret",
+          WPKG_MIRROR_SCAN_DIRS: "" },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+      ]);
+      expect(stderr).toBe("");
+      const envelope = CliEnvelopeSchema.parse(JSON.parse(stdout));
+      expect(envelope.exitCode).toBe(exitCode);
+      return envelope;
+    },
+    events() {
+      return existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n") : [];
+    },
+  };
+}
+
+test("unsafe paths are rejected without reading their bytes; denied files and directory links get diagnostics", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const imports = path.join(fixture.dir, "imports");
+    const outside = putFile(fixture.dir, "outside/item.bin", BYTES);
+    const denied = putFile(imports, "denied.bin", BYTES);
+    putFile(imports, "safe/nested file.bin", BYTES);
+    symlinkSync(path.dirname(outside), path.join(imports, "escape"), process.platform === "win32" ? "junction" : "dir");
+    const location = { kind: "host", host: hostname(), root: "imports" };
+    const unsafe = [
+      outside, "/outside/item.bin", "../outside/item.bin", "safe/../../outside/item.bin",
+      "C:item.bin", "C:/outside/item.bin", "denied.bin:stream", "\\\\server\\share\\item.bin",
+      "safe/.. /item.bin", "NUL.txt", "escape/item.bin", "safe",
+    ];
+    const paths = [...unsafe, "denied.bin", "safe/nested file.bin", "must-not-be-inspected.bin"];
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      blobRemote: { ...fixture.config.blobRemote, roots: { imports }, locations: {
+        [HEX]: paths.map(relative => ({ ...location, path: relative })),
+      } },
+    }));
+    const audit = auditLocal(fixture.dir, fixture.dir, fixture.configPath, denied);
+    const read = await audit.run(["blob", "read", HEX, "--to", "received.bin"]);
+    expect(read).toMatchObject({ ok: true, data: {
+      location: { ...location, path: "safe/nested file.bin" },
+      attempts: [
+        ...unsafe.map(relative => ({ location: { ...location, path: relative }, status: "invalid_location" })),
+        { location: { ...location, path: "denied.bin" }, status: "forbidden" },
+      ],
+    } });
+    expect(audit.events().filter(event => event.startsWith("open ") && !event.includes(".wpkg-blob-read-"))).toEqual([
+      "open imports/denied.bin", "open imports/safe/nested file.bin",
+    ]);
+    expect(audit.events().filter(event => event.startsWith("body "))).toEqual(["body imports/safe/nested file.bin"]);
+    expect(audit.events().some(event => event.includes("must-not-be-inspected"))).toBe(false);
+    expect(audit.events().some(event => event.startsWith("write imports/") || event.startsWith("write outside/"))).toBe(false);
+    expect(fixture.requests).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("local hits never verify offline RustFS or authorize an over-budget prune", async () => {
+  const fixture = startBlobRemoteFixture();
+  const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
+  let materialized: string | undefined;
+  try {
+    const mirror = path.join(fixture.dir, "offline-mirror");
+    const stale = putFile(mirror, BLOB_PATH, BYTES); // Exact bytes, but no online sentinel.
+    const input = putFile(fixture.dir, "registered/input.bin", BYTES);
+    const location = { kind: "host", host: hostname(), root: "registered", path: "input.bin" };
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, blobCache: { budgetBytes: 1 },
+      mirrors: { rustfsRoot: mirror, rustfsKeepPath: path.join(mirror, ".keep") },
+      blobRemote: { ...fixture.config.blobRemote, roots: { registered: path.dirname(input) }, locations: { [HEX]: [location] } },
+    }));
+    const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
+    const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+    materialized = path.join(IngestResultSchema.parse(ingested.envelope.data).storeDir, "out", "input.bin");
+    const objectPath = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
+    fixture.setObject(objectPath, BYTES);
+    expect((await fixture.run(["blob", "verify", HEX])).exitCode).toBe(0);
+    await fixture.disconnect();
+
+    const audit = auditLocal(fixture.dir, fixture.dir, fixture.configPath);
+    const verify = await audit.run(["blob", "verify", HEX]);
+    expect(verify).toMatchObject({ ok: false, exitCode: 3, error: {
+      code: "BLOB_NOT_VERIFIED", details: { status: "not_verified", attempts: expect.arrayContaining([
+        { location: { kind: "store", store: "managed", path: BLOB_PATH }, status: "unavailable", reason: expect.any(String) },
+      ]) },
+    } });
+    expect(audit.events().filter(event => event !== "inspect workdir-dag.yaml")).toEqual([]);
+
+    const prune = await fixture.run(["blob", "prune"]);
+    expect(prune.envelope).toMatchObject({ ok: false, exitCode: 3, error: {
+      code: "PRUNE_UNMIRRORED_REFUSED", details: { budgetBytes: 1, initialBytes: 22, blockedUnmirroredCount: 1 },
+    } });
+    expect(fixture.requests.every(({ method }) => method === "GET")).toBe(true);
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(readFileSync(materialized, "utf8")).toBe(BYTES);
+    expect(readFileSync(stale, "utf8")).toBe(BYTES);
+    expect(readFileSync(input, "utf8")).toBe(BYTES);
+  } finally {
+    if (process.platform === "win32") {
+      for (const file of [cached, materialized]) if (file !== undefined && existsSync(file)) chmodSync(file, 0o666);
+    }
+    await fixture.close();
+  }
+});
+
+test("an offline legacy mirror is skipped even if stale bytes remain at the address", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const mirror = path.join(fixture.dir, "legacy-offline");
+    const stale = putFile(mirror, BLOB_PATH, BYTES);
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, mirrors: { rustfsRoot: mirror, rustfsKeepPath: path.join(mirror, ".keep") },
+    }));
+    const audit = auditLocal(fixture.dir, mirror, fixture.configPath);
+    const result = await audit.run(["blob", "read", HEX, "--to", "not-published.bin"]);
+    expect(result).toMatchObject({ ok: false, exitCode: 3, error: {
+      code: "BLOB_NOT_VERIFIED", details: { status: "not_verified", attempts: expect.arrayContaining([
+        { location: { kind: "mirror", mirror: "rustfs", path: BLOB_PATH }, status: "unavailable", reason: expect.stringMatching(/offline/i) },
+        { location: { kind: "store", store: "managed", path: BLOB_PATH }, status: "missing", reason: expect.any(String) },
+      ]) },
+    } });
+    expect(audit.events()).toEqual(["inspect .keep"]);
+    expect(existsSync(path.join(fixture.dir, "not-published.bin"))).toBe(false);
+    expect(readFileSync(stale, "utf8")).toBe(BYTES);
+    expect(fixture.requests.every(({ method }) => method === "GET")).toBe(true);
+  } finally {
+    await fixture.close();
+  }
+});
