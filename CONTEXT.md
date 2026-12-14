@@ -86,6 +86,9 @@ The recommendation to keep compute depth at four `Build` hops or fewer; `Source`
 **Source Blob Cache**:
 A machine-local, content-addressed pool of read-only Source bytes shared across Cases and backed by configured mirrors.
 
+**Blob Location**:
+A candidate place to retrieve a Source file’s exact bytes. It neither identifies the blob nor verifies that the bytes are currently retrievable, and it is not evidence of independent redundancy.
+
 **Dehydrated Source**:
 A Source Package retaining its identity and metadata after mirror-verified removal of local output materializations.  
 _Avoid_: Deleted Package, unbacked missing Source
