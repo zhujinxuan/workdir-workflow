@@ -74,6 +74,79 @@ afterEach(() => {
   }
 });
 
+test.each(["complete", "interrupt"])("a live Draft protects Source bytes without pinning them after %s", async (finish) => {
+  const tmp = makeTempDir();
+  const root = path.join(tmp, "workdirs");
+  const config = writeTempConfig(tmp, { defaultRoot: root });
+  const caseDir = setupCase(tmp, "kangping", "active-source", config);
+  const source = path.join(tmp, "source.txt");
+  fs.writeFileSync(source, "Draft consumption fixture\n");
+  const run = (args: readonly string[]) => runWpkg([...args, "--json", "--config", config], { cwd: tmp });
+  const ingested = IngestResultSchema.parse(parseEnvelope(run([
+    "pkg", "ingest", "source", "--from", source, "--case", caseDir, "--local-only",
+  ]).stdout).data);
+  const created = DraftCreateResultSchema.parse(parseEnvelope(run([
+    "pkg", "draft", "new", "use", "--mode", "scripted", "--case", caseDir,
+  ]).stdout).data);
+  const { promise: ready, resolve: notify } = Promise.withResolvers<void>();
+  const { promise: gate, resolve: release } = Promise.withResolvers<Response>();
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    notify();
+    return gate;
+  } });
+  fs.writeFileSync(path.join(created.draftDir, "spec.yaml"), YAML.stringify({
+    schema: "workdir-pkg-spec/v5", role: "build",
+    params: {},
+    inputs: { first: { pkg: ingested.pkgId, path: "source.txt" }, second: { pkg: ingested.pkgId, path: "source.txt" } },
+    impl: { mode: "scripted", runtime: { kind: "system", name: "bun" }, entrypoint: ["bun", "scripts/use.ts"] },
+  }));
+  const script = path.join(created.draftDir, "scripts", "use.ts");
+  fs.writeFileSync(script, `
+    import path from "node:path";
+    const ctx = await Bun.file(process.env.V5_CONTEXT).json();
+    const first = await Bun.file(ctx.inputs.first.resolved_path).text();
+    if (!(await fetch(${JSON.stringify(server.url.href)})).ok) process.exit(8);
+    const second = await Bun.file(ctx.inputs.second.resolved_path).text();
+    await Bun.write(path.join(ctx.out_dir, "read.txt"), first + second);
+  `);
+  const planArgs = ["blob", "prune", "--budget", "0B"];
+  const runArgs = ["pkg", "draft", "run", created.draftId, "--case", caseDir];
+  const child = Bun.spawn(["bun", CLI_ENTRY, ...runArgs, "--json", "--config", config], { cwd: tmp, stdout: "pipe" });
+  const output = new Response(child.stdout).text();
+  try {
+    await Promise.race([ready, child.exited.then(async code => { throw Error(`Draft exited before reading (${code}): ${await output}`); })]);
+    expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject({ activeBlobCount: 1, candidates: [] });
+    const pruned = run(planArgs);
+    expect(pruned.exitCode).toBe(0);
+    expect(parseEnvelope(pruned.stdout).data).toMatchObject({ status: "partial", activeBlobCount: 1, evictedBlobs: 0 });
+    expect(fs.readFileSync(path.join(ingested.storeDir, "out", "source.txt"), "utf8")).toBe("Draft consumption fixture\n");
+    const sha256 = ingested.manifest.outputs[0]!.sha256;
+    if (finish === "interrupt") {
+      child.kill("SIGKILL");
+      await child.exited;
+      release(new Response("interrupted", { status: 409 }));
+      expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject({
+        activeBlobCount: 0, candidates: [{ sha256, usesInLast30Days: 0, lastUsedSource: "mtime" }],
+      });
+      return;
+    }
+    release(new Response("continue"));
+    expect(await child.exited).toBe(0);
+    expect(fs.readFileSync(path.join(created.draftDir, "out", "read.txt"), "utf8")).toBe("Draft consumption fixture\n".repeat(2));
+    const once = { activeBlobCount: 0, candidates: [{ sha256, usesInLast30Days: 1, lastUsedSource: "usage" }] };
+    expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject(once);
+    fs.writeFileSync(script, `await Bun.file(${JSON.stringify(path.join(ingested.storeDir, "out", "source.txt"))}).text(); process.exit(8);`);
+    expect(run(runArgs).exitCode).not.toBe(0);
+    expect(parseEnvelope(run([...planArgs, "--plan"]).stdout).data).toMatchObject(once);
+  } finally {
+    release(new Response("cleanup", { status: 409 }));
+    child.kill("SIGKILL");
+    await server.stop(true);
+    await child.exited;
+    fs.chmodSync(path.join(ingested.storeDir, "out", "source.txt"), 0o666);
+  }
+}, 20_000);
+
 describe("wpkg pkg draft lifecycle", () => {
   test("draft new, list, discard, concurrent same-slug isolation, and bare-slug ambiguity refusal", () => {
     const tmp = makeTempDir();

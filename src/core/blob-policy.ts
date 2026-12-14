@@ -24,16 +24,16 @@ function plainFile(filename: string): fs.Stats | undefined {
   return stat;
 }
 
-export function openBlobPolicyDb(workdirsRoot: string, mode: "write"): Database;
-export function openBlobPolicyDb(workdirsRoot: string, mode: "read"): Database | null;
-export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): Database | null;
-/** Open only local policy state; never create the workdirs root or mutate on a read. */
-export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): Database | null {
-  const root = path.resolve(workdirsRoot);
-  if (!plainDirectory(root)) {
+/** Resolve the ordinary local cache directory without following links. */
+export function localBlobPolicyDir(workdirsRoot: string, mode: "read" | "write"): string | null {
+  const configuredRoot = path.resolve(workdirsRoot);
+  const rootStat = fs.lstatSync(configuredRoot, { throwIfNoEntry: false });
+  if (rootStat === undefined) {
     if (mode === "read") return null;
-    throw new Error(`Cannot open blob policy database without an existing Workdirs root: ${root}`);
+    throw new Error(`Blob policy requires an existing Workdirs root: ${configuredRoot}`);
   }
+  if (!rootStat.isDirectory()) throw unsafePolicyPath(configuredRoot);
+  const root = fs.realpathSync.native(configuredRoot);
   const cache = path.join(root, BLOBS_DIR_NAME);
   if (!plainDirectory(cache)) {
     if (mode === "read") return null;
@@ -45,6 +45,16 @@ export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): 
     }
     if (!plainDirectory(cache)) throw unsafePolicyPath(cache);
   }
+  return cache;
+}
+
+export function openBlobPolicyDb(workdirsRoot: string, mode: "write"): Database;
+export function openBlobPolicyDb(workdirsRoot: string, mode: "read"): Database | null;
+export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): Database | null;
+/** Open only local policy state; never create the workdirs root or mutate on a read. */
+export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): Database | null {
+  const cache = localBlobPolicyDir(workdirsRoot, mode);
+  if (cache === null) return null;
   const filename = path.join(cache, "policy.sqlite");
   const existing = plainFile(filename);
   if (existing === undefined && mode === "read") return null;
@@ -68,7 +78,7 @@ export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): 
       fs.closeSync(file);
     }
   }
-  if (mode === "write") assertNotFrozenLegacy([filename], root);
+  if (mode === "write") assertNotFrozenLegacy([cache], cache);
   const db = new Database(filename, constants.SQLITE_OPEN_NOFOLLOW | (mode === "read"
     ? constants.SQLITE_OPEN_READONLY
     : constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE));

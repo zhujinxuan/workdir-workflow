@@ -45,6 +45,8 @@ import {
   type SpecYaml,
   type TreeEntry,
 } from "../schemas/package.ts";
+import { acquireBlobUseLease } from "./blob-in-use.ts";
+import { recordBlobUse } from "./blob-usage.ts";
 import { assertRehydrationPaths, rehydratePackage } from "./blobs.ts";
 import { loadWpkgConfig } from "./config.ts";
 import { assertDraftTreeRemovable } from "./draft-freeze.ts";
@@ -114,6 +116,8 @@ export interface SealDraftInput {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly configPath?: string;
   readonly beforePublish?: (candidate: PackageManifest, finalStoreDir: string) => void;
+  /** For built-in metadata Recipes that declare Input Slots but do not read their bytes. */
+  readonly sourceUse?: "manifest-only";
 }
 
 export interface ResolvedDraft {
@@ -145,6 +149,7 @@ interface PreflightContext {
   readonly scriptsDir: string;
   readonly outDir: string;
   readonly workDir: string;
+  readonly sourceUseLease: Disposable | undefined;
 }
 
 const ALLOWED_DRAFT_DIRS = new Set(["config", "scripts", "out", "work"]);
@@ -621,6 +626,7 @@ function resolveDraftInputs(
   config: WpkgConfig,
   env: Readonly<Record<string, string | undefined>>,
   workdirsRoot: string,
+  pinSources: (digests: ReadonlySet<Sha256Prefixed>) => void,
 ): { resolvedInputs: Record<string, V5ContextInput>; inputPackages: Map<Sha256Prefixed, CrossCasePackageMatch> } {
   const resolved: Record<string, V5ContextInput> = {};
   const inputPackages = new Map<Sha256Prefixed, CrossCasePackageMatch>();
@@ -678,6 +684,14 @@ function resolveDraftInputs(
     };
   }
 
+  const sourceDigests = new Set<Sha256Prefixed>();
+  for (const upstream of inputPackages.values()) {
+    if (upstream.manifest.identity.role === "source") {
+      // A Recipe's context exposes the Source out/ as well as its selected path.
+      for (const output of upstream.manifest.outputs) sourceDigests.add(output.sha256);
+    }
+  }
+  pinSources(sourceDigests);
   // Every direct input is resolved and its paths checked before hydrating any Source.
   for (const upstream of inputPackages.values()) {
     if (upstream.manifest.identity.role === "source") {
@@ -899,27 +913,36 @@ function runPreflight(
   }
 
   assertClosedDraftRoot(resolvedDraft.draftDir, spec.impl.mode);
-  const { resolvedInputs, inputPackages } = resolveDraftInputs(caseDir, spec, config, input.env, workdirsRoot);
-  assertEnvRequired(spec.impl.env_required, input.env);
-  const runtime = resolveRuntime(spec.impl.runtime, config, operation === "seal");
-  const hermeticity = deriveHermeticity(spec.impl.runtime.kind, spec.impl.externals);
+  let sourceUseLease: Disposable | undefined;
+  try {
+    const { resolvedInputs, inputPackages } = resolveDraftInputs(caseDir, spec, config, input.env, workdirsRoot, digests => {
+      sourceUseLease = acquireBlobUseLease(workdirsRoot, input.cwd, digests);
+    });
+    assertEnvRequired(spec.impl.env_required, input.env);
+    const runtime = resolveRuntime(spec.impl.runtime, config, operation === "seal");
+    const hermeticity = deriveHermeticity(spec.impl.runtime.kind, spec.impl.externals);
 
-  return {
-    caseDir,
-    storeDir,
-    workdirsRoot,
-    resolvedDraft,
-    spec,
-    role,
-    resolvedInputs,
-    inputPackages,
-    runtime,
-    hermeticity,
-    configDir: path.join(resolvedDraft.draftDir, "config"),
-    scriptsDir: path.join(resolvedDraft.draftDir, "scripts"),
-    outDir,
-    workDir: path.join(resolvedDraft.draftDir, "work"),
-  };
+    return {
+      caseDir,
+      storeDir,
+      workdirsRoot,
+      resolvedDraft,
+      spec,
+      role,
+      resolvedInputs,
+      inputPackages,
+      runtime,
+      hermeticity,
+      configDir: path.join(resolvedDraft.draftDir, "config"),
+      scriptsDir: path.join(resolvedDraft.draftDir, "scripts"),
+      outDir,
+      workDir: path.join(resolvedDraft.draftDir, "work"),
+      sourceUseLease,
+    };
+  } catch (error) {
+    sourceUseLease?.[Symbol.dispose]();
+    throw error;
+  }
 }
 
 function sanitizeEnv(
@@ -1332,8 +1355,23 @@ function hasValidCleanWitness(
   return treesEqual(witness.outputs, currentOutTree);
 }
 
+function recordDraftSourceUse(pf: PreflightContext): void {
+  const digests = new Set<Sha256Prefixed>();
+  for (const { pkg, path: selected } of Object.values(pf.spec.inputs)) {
+    const manifest = pf.inputPackages.get(pkg)?.manifest;
+    if (manifest?.identity.role !== "source") continue;
+    for (const output of manifest.outputs) {
+      if (selected === undefined || output.path === selected || output.path.startsWith(`${selected}/`)) {
+        digests.add(output.sha256);
+      }
+    }
+  }
+  recordBlobUse(pf.workdirsRoot, digests);
+}
+
 export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
   const pf = runPreflight(input, "run");
+  using sourceUse = pf.sourceUseLease;
   const configTree = hashDirectoryTree(pf.configDir);
   const resolvedImpl = buildResolvedImpl(pf);
   const preIdentity = buildPreIdentity(pf, configTree, resolvedImpl);
@@ -1355,7 +1393,7 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
 
   const selfCheck = input.check === true ? runSelfCheckIfPresent(pf, input.env) : undefined;
 
-  return DraftRunResultSchema.parse({
+  const result = DraftRunResultSchema.parse({
     slug: pf.resolvedDraft.meta.slug,
     draftId: pf.resolvedDraft.meta.draft_id,
     role: pf.role,
@@ -1367,6 +1405,8 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
     outputs,
     ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
+  recordDraftSourceUse(pf);
+  return result;
 }
 
 function buildResolvedImpl(pf: PreflightContext): ResolvedImpl {
@@ -1421,6 +1461,7 @@ const OUTBOUND_ARCHIVE = /\.(?:zip|7z|rar|tar(?:\.(?:gz|bz2|xz|zst))?|tgz|tbz2?|
 
 export function sealDraft(input: SealDraftInput): SealResult {
   const pf = runPreflight(input, "seal");
+  using sourceUse = pf.sourceUseLease;
   const lineage = walkPackageLineage(pf.inputPackages.values());
   let maxInputDepth = 0;
   for (const node of lineage.values()) maxInputDepth = Math.max(maxInputDepth, node.depth);
@@ -1436,6 +1477,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
   const cached = cachePath === undefined ? undefined : readStoreManifest(cachePath);
 
   let witnessUsed = false;
+  let recipeRan = false;
   let outTree: TreeEntry[];
   if (cached !== undefined) {
     outTree = cached.outputs;
@@ -1446,6 +1488,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
     if (!witnessUsed) {
       removeRunWitness(draftDir);
       executeRecipe(pf, input.env);
+      recipeRan = true;
       assertDraftTreeRemovable(draftDir, input.cwd);
       if (runtimeDrifted(pf.runtime)) {
         throw new WpkgError(EXIT_PRECONDITION, "RUNTIME_CHANGED", "The external checkout changed during Recipe execution.");
@@ -1567,7 +1610,7 @@ export function sealDraft(input: SealDraftInput): SealResult {
   if (existing !== undefined && manifest !== undefined) input.beforePublish?.(manifest, finalStoreDir);
 
   removeTreeForce(draftDir);
-  return SealResultSchema.parse({
+  const result = SealResultSchema.parse({
     status: existing === undefined ? "sealed" : "reused",
     pkgId: pkg_id,
     dirName: alloc.dirName,
@@ -1580,4 +1623,6 @@ export function sealDraft(input: SealDraftInput): SealResult {
     cacheHit: cachePath !== undefined,
     ...(selfCheck !== undefined ? { selfCheck } : {}),
   });
+  if (recipeRan && input.sourceUse !== "manifest-only") recordDraftSourceUse(pf);
+  return result;
 }

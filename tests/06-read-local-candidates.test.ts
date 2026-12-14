@@ -398,12 +398,16 @@ test("configured priority can stop at RustFS before opening already-present loca
     expect(result).toMatchObject({ ok: true, data: {
       location: { kind: "store", store: "managed", path: BLOB_PATH }, attempts: [],
     } });
+    // Delivery may check freeze sentinels before recording advisory usage, but
+    // configured priority must not invoke the local byte provider or probe CAS.
+    const readEvents = audit.events();
+    expect(readEvents.filter(event => !/^inspect (?:\.wpkg-blobs\/)?workdir-dag\.yaml$/.test(event))).toEqual([]);
     const verified = await audit.run(["blob", "verify", HEX]);
     expect(verified).toMatchObject({ ok: true, data: {
       location: { kind: "store", store: "managed", path: BLOB_PATH }, attempts: [],
     } });
     expect(fixture.requests).toEqual([{ method: "GET", path: objectPath }, { method: "GET", path: objectPath }]);
-    expect(audit.events()).toEqual([]);
+    expect(audit.events()).toEqual(readEvents);
     expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
     expect(readFileSync(cached, "utf8")).toBe(BYTES);
   } finally {

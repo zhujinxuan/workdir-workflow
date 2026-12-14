@@ -502,7 +502,72 @@ describe("wpkg blob status and wpkg blob push", () => {
   });
 });
 
-describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", () => {
+describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
+  test("plans locally and prunes in Borda order, including averaged ties and mtime fallback", () => {
+    const { tmp, cacheRoot, hdd, run, ingest } = blobFixture(true);
+    const samples = ["raw alpha", "raw beta", "raw gamma", "raw delta"]
+      .map((bytes, i) => ingest(`raw-${i}`, `${i}.txt`, bytes))
+      .sort((a, b) => a.local.localeCompare(b.local));
+    const [a, b, c, d] = samples as [typeof samples[number], typeof samples[number], typeof samples[number], typeof samples[number]];
+    const findDigest = (sample: typeof a) => sample.manifest.outputs[0]!.sha256;
+    const mtime = new Date("2026-11-29T00:00:00.000Z");
+    for (const sample of samples) fs.utimesSync(sample.local, mtime, mtime);
+    const preload = path.join(tmp, "cache-clock.mjs");
+    fs.writeFileSync(preload, `
+      import ${JSON.stringify("./" + path.basename(hdd!.options.preload))};
+      Date.now = () => Number(process.env.TEST_CACHE_CLOCK);
+      if (process.env.TEST_FORBID_NETWORK === "yes") {
+        globalThis.fetch = () => { throw Error("Unexpected fetch"); };
+        Bun.spawnSync = () => { throw Error("Unexpected volume discovery"); };
+      }
+    `);
+    const at = (clock: string, forbidNetwork = false) => ({
+      preload,
+      env: { ...hdd!.options.env, TEST_CACHE_CLOCK: String(Date.parse(clock)), TEST_FORBID_NETWORK: forbidNetwork ? "yes" : undefined },
+    });
+    const first = run(["blob", "prune", "--plan"], at("2026-12-14T00:00:00.000Z", true));
+    expect(first.exitCode).toBe(0);
+    expect(CliEnvelopeSchema.parse(JSON.parse(first.stdout)).data).toMatchObject({
+      usageHistory: "none", candidates: samples.map(sample => ({
+        sha256: findDigest(sample), usesInLast30Days: 0, lastUsedSource: "mtime", frequencyRank: 2.5, recencyRank: 2.5, score: 5,
+      })),
+    });
+    expect(fs.readdirSync(cacheRoot)).toEqual(["sha256"]);
+    const read = (sample: typeof a, to: string, when: string) => {
+      expect(run(["blob", "read", findDigest(sample), "--to", to], at(when)).exitCode).toBe(0);
+    };
+    read(c, "used-c", "2026-11-14T00:00:00.000Z");
+    read(d, "used-d1", "2026-12-07T00:00:00.000Z");
+    read(d, "used-d2", "2026-12-13T00:00:00.000Z");
+    const planArgs = ["blob", "prune", "--budget", `${a.manifest.outputs[0]!.size + b.manifest.outputs[0]!.size + d.manifest.outputs[0]!.size}B`];
+    const plan = run([...planArgs, "--plan"], at("2026-12-14T00:00:00.000Z", true));
+    expect(plan.exitCode).toBe(0);
+    expect(CliEnvelopeSchema.parse(JSON.parse(plan.stdout)).data).toMatchObject({
+      usageHistory: "available",
+      candidates: [c, a, b, d].map((sample, i) => ({
+        sha256: findDigest(sample), usesInLast30Days: [1, 0, 0, 2][i]!,
+        lastUsedSource: ["usage", "mtime", "mtime", "usage"][i]!,
+        frequencyRank: [3, 1.5, 1.5, 4][i]!, recencyRank: [1, 2.5, 2.5, 4][i]!, score: [4, 4, 4, 8][i]!,
+      })),
+    });
+    expect(fs.readdirSync(cacheRoot).sort()).toEqual(["in-use", "policy.sqlite", "sha256"]);
+    expect(fs.readdirSync(path.join(cacheRoot, "in-use"))).toEqual([]);
+    const afterBoundary = run([...planArgs, "--plan"], at("2026-12-14T00:00:00.001Z", true));
+    expect(CliEnvelopeSchema.parse(JSON.parse(afterBoundary.stdout)).data).toMatchObject({
+      candidates: [expect.objectContaining({
+        sha256: findDigest(c), usesInLast30Days: 0, lastUsedAt: "2026-11-14T00:00:00.000Z", lastUsedSource: "usage",
+      }), expect.anything(), expect.anything(), expect.anything()],
+    });
+    const pruned = run(planArgs, at("2026-12-14T00:00:00.000Z"));
+    expect(pruned.exitCode).toBe(0);
+    expect(fs.existsSync(c.local)).toBe(false);
+    expect(fs.existsSync(c.out)).toBe(false);
+    for (const kept of [a, b, d]) {
+      expect(fs.existsSync(kept.local)).toBe(true);
+      expect(fs.existsSync(kept.out)).toBe(true);
+    }
+  });
+
   test("hard-refuses evicting un-mirrored or corrupt-mirror blobs (exit 3) and rejects invalid --budget (exit 2)", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
@@ -579,7 +644,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     expect(fs.readFileSync(mirrorBlobPath)).toEqual(fs.readFileSync(rawFile));
   });
 
-  test("evicts oldest-atime/mtime mirrored blobs to satisfy budget, dehydrating Source out/ while preserving metadata and respecting --case", () => {
+  test("uses mtime for unused mirrored blobs, preserving Source metadata and respecting --case", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const hdd = createRemovableMirrorFixture(tmp);
@@ -674,10 +739,10 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     const newBlob = blobPathOf(hexOf(newRes));
     const unmirroredBlob = blobPathOf(hexOf(unmirroredRes));
 
-    // Set oldest atime/mtime on unmirroredBlob (2020), middle on oldBlob (2023), newest on newBlob (2026)
-    fs.utimesSync(unmirroredBlob, new Date("2020-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
+    // Access times run in the opposite direction: scans must not make blobs hot.
+    fs.utimesSync(unmirroredBlob, new Date("2026-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
     fs.utimesSync(oldBlob, new Date("2023-01-01T00:00:00Z"), new Date("2023-01-01T00:00:00Z"));
-    fs.utimesSync(newBlob, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+    fs.utimesSync(newBlob, new Date("2020-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
 
     // Prune with config budget (150B): total is 250B -> must skip unmirroredBlob (50B), evict oldBlob (100B) leaving 150B <= 150B, keep newBlob (100B)!
     const pruneRes = runWpkg(["blob", "prune", "--json", "--config", configPath], hdd.options);
@@ -835,11 +900,10 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
           }
         };
       } else {
-        const lstat = fs.lstatSync;
-        let checks = 0;
-        fs.lstatSync = (file, options) => {
-          if (file === ${JSON.stringify(source.out)} && options?.bigint && ++checks === 2) promote();
-          return lstat(file, options);
+        const unlink = fs.unlinkSync;
+        fs.unlinkSync = (file) => {
+          if (file === ${JSON.stringify(source.out)}) promote();
+          return unlink(file);
         };
       }
     `);
@@ -909,8 +973,17 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
       expect(status.exitCode).toBe(0);
       expect(BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(status.stdout)).data).unsyncedBlobCount).toBeNull();
       const prune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", config], mounted);
-      expect(prune.exitCode).toBe(3);
-      expect(CliEnvelopeSchema.parse(JSON.parse(prune.stdout)).error?.code).toBe("PRUNE_UNMIRRORED_REFUSED");
+      if (alias === "blob-hardlink") {
+        // An extra inode link is visibly unreclaimable, even before mirror proof.
+        expect(prune.exitCode).toBe(0);
+        expect(BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(prune.stdout)).data)).toMatchObject({
+          status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0,
+          advisories: [expect.stringContaining("shared cache blob")],
+        });
+      } else {
+        expect(prune.exitCode).toBe(3);
+        expect(CliEnvelopeSchema.parse(JSON.parse(prune.stdout)).error?.code).toBe("PRUNE_UNMIRRORED_REFUSED");
+      }
       expect(fs.readFileSync(blob, "utf8")).toBe(bytes);
       expect(fs.readFileSync(path.join(data.storeDir, "out", "reading.txt"), "utf8")).toBe(bytes);
       expect(fs.statSync(blob).mode & 0o222).toBe(0);

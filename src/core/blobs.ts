@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { z } from "zod";
-import type { BlobStatusResultSchema } from "../schemas/blob.ts";
+import type { BlobPrunePlan, BlobStatusResultSchema } from "../schemas/blob.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import {
   DEFAULT_BLOB_CACHE_BUDGET_BYTES,
@@ -12,11 +12,13 @@ import {
   type WpkgConfig,
 } from "../schemas/config.ts";
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
+import { readActiveBlobUses, type ActiveBlobUses } from "./blob-in-use.ts";
 import { BLOBS_DIR_NAME } from "./blob-policy.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blob-read.ts";
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
+import { rankBlobsByUse } from "./blob-usage.ts";
 import { listBlobWork, readBlobWorkProtectedDigests, withBlobWorkPruneGuard } from "./blob-work-queue.ts";
-import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard } from "./current-slot-blobs.ts";
+import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard, type CurrentSlotBlobProtection } from "./current-slot-blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy, findFrozenLegacyAncestor } from "./freeze.ts";
 import { hashFileBytes, stripSha256Prefix } from "./hash.ts";
@@ -843,7 +845,6 @@ export interface LocalBlobEntry {
   readonly sha256: Sha256Prefixed;
   readonly blobPath: string;
   readonly size: number;
-  readonly atimeMs: number;
   readonly mtimeMs: number;
 }
 
@@ -889,7 +890,8 @@ export function scanLocalBlobs(workdirsRoot: string): LocalBlobEntry[] {
       }
       const bbPath = path.join(aaPath, bbDir.name);
       for (const fileEntry of fs.readdirSync(bbPath, { withFileTypes: true })) {
-        if (!fileEntry.isFile() || !/^[0-9a-f]{64}$/.test(fileEntry.name)) {
+        if (!fileEntry.isFile() || !/^[0-9a-f]{64}$/.test(fileEntry.name) ||
+            !fileEntry.name.startsWith(aaDir.name + bbDir.name)) {
           continue;
         }
         const blobPath = path.join(bbPath, fileEntry.name);
@@ -902,7 +904,6 @@ export function scanLocalBlobs(workdirsRoot: string): LocalBlobEntry[] {
           sha256,
           blobPath,
           size: stat.size,
-          atimeMs: stat.atimeMs,
           mtimeMs: stat.mtimeMs,
         });
       }
@@ -1202,6 +1203,8 @@ export interface BlobPruneResult {
   readonly blockedUnmirroredCount: number;
   readonly protectedBlobCount: number;
   readonly protectedBytes: number;
+  readonly activeBlobCount: number;
+  readonly activeBytes: number;
   readonly dehydratedPackages: readonly string[];
   readonly advisories: readonly string[];
 }
@@ -1330,14 +1333,47 @@ async function confirmRustFsPruneTarget(
   await readBlobCandidates(blob, [rustFsCandidate(remote, env, location)]);
 }
 
-export async function pruneBlobs(options: {
+interface BlobPruneOptions {
   readonly config: WpkgConfig;
   readonly cwd: string;
   readonly budget?: string;
   readonly caseOption?: string;
-  readonly env?: Readonly<Record<string, string | undefined>>;
-}): Promise<BlobPruneResult> {
-  const env = options.env ?? process.env;
+}
+
+interface BlobPruneScope {
+  readonly workdirsRoot: string;
+  readonly scopedCaseDir: string | undefined;
+  readonly budgetBytes: number;
+  readonly initialBytes: number;
+  readonly protectedBlobCount: number;
+  readonly protectedBytes: number;
+  readonly activeBlobCount: number;
+  readonly activeBytes: number;
+  readonly active: ActiveBlobUses;
+  readonly candidateBlobs: readonly LocalBlobEntry[];
+  readonly protection: CurrentSlotBlobProtection;
+  readonly refsBySha: ReadonlyMap<Sha256Prefixed, SourceHardlinkRef[]>;
+  readonly isInPruneScope: (ref: SourceHardlinkRef) => boolean;
+}
+
+// A local snapshot must not follow a link to another disk, particularly a VFS.
+// Missing paths and unsafe paths have different consequences for materialization.
+function localPruneStat(root: string, filename: string): fs.BigIntStats | undefined | null {
+  const relative = relativeWithin(root, filename);
+  if (relative === undefined) return null;
+  const parts = relative.split(path.sep);
+  let current = root;
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]!);
+    const stat = fs.lstatSync(current, { bigint: true, throwIfNoEntry: false });
+    if (stat === undefined) return undefined;
+    if (stat.isSymbolicLink()) return null;
+    if (i === parts.length - 1) return stat;
+    if (!stat.isDirectory()) return null;
+  }
+}
+
+function readPruneScope(options: BlobPruneOptions): BlobPruneScope {
   const budgetBytes =
     options.budget !== undefined
       ? parseByteSize(options.budget)
@@ -1351,8 +1387,8 @@ export async function pruneBlobs(options: {
       : resolveWorkdirsRoot(options.config, options.cwd);
 
   const cacheIndex = path.join(getBlobStoreRoot(workdirsRoot), "sha256");
-  assertNotFrozenLegacy([cacheIndex], options.cwd);
-  if (!hasCanonicalLayout(workdirsRoot, cacheIndex)) {
+  const indexStat = localPruneStat(workdirsRoot, cacheIndex);
+  if (indexStat === null || (indexStat !== undefined && !indexStat.isDirectory())) {
     throw new WpkgError(
       EXIT_IO_OR_CORRUPT,
       "CORRUPT_BLOB",
@@ -1360,8 +1396,10 @@ export async function pruneBlobs(options: {
       { blobPath: cacheIndex },
     );
   }
+  assertNotFrozenLegacy([cacheIndex], options.cwd);
   const allLocalBlobs = scanLocalBlobs(workdirsRoot);
   const protection = readCurrentSlotBlobProtection(workdirsRoot);
+  const active = readActiveBlobUses(workdirsRoot);
   let refsBySha: Map<Sha256Prefixed, SourceHardlinkRef[]>;
   try {
     // If protection is already blocked, only read enough to count this scope.
@@ -1383,7 +1421,7 @@ export async function pruneBlobs(options: {
     scopedCaseDir !== undefined
       ? allLocalBlobs.filter((b) =>
           (refsBySha.get(b.sha256) ?? []).some(
-            (ref) => isInPruneScope(ref) && fs.existsSync(ref.outFilePath),
+            (ref) => isInPruneScope(ref) && localPruneStat(ref.caseDir, ref.outFilePath) !== undefined,
           ),
         )
       : allLocalBlobs;
@@ -1399,6 +1437,142 @@ export async function pruneBlobs(options: {
       }
     }
   }
+  let activeBlobCount = 0;
+  let activeBytes = 0;
+  if (active.state === "known") {
+    for (const blob of candidateBlobs) {
+      if (active.digests.has(blob.sha256)) {
+        activeBlobCount++;
+        activeBytes += blob.size;
+      }
+    }
+  }
+  return { workdirsRoot, budgetBytes, scopedCaseDir, candidateBlobs, initialBytes, protection,
+    refsBySha, isInPruneScope, protectedBlobCount, protectedBytes, active, activeBlobCount, activeBytes };
+}
+
+function localPruneCandidates(scope: BlobPruneScope) {
+  const eligible: LocalBlobEntry[] = [];
+  const scopedDehydrateOnly: LocalBlobEntry[] = [];
+  let retainedSharedCount = 0;
+  let retainedDriftedCount = 0;
+  let retainedBackfillCount = 0;
+  let pendingBytes = 0;
+  let pending: ReadonlySet<Sha256Prefixed>;
+  try {
+    pending = readBlobWorkProtectedDigests(scope.workdirsRoot);
+  } catch (error) {
+    const queueProtectionError = error instanceof Error ? error.message : String(error);
+    return { eligible, scopedDehydrateOnly, retainedSharedCount, retainedDriftedCount, retainedBackfillCount, pendingBytes, queueProtectionError };
+  }
+  if (scope.protection.state === "known" && scope.active.state === "known") {
+    for (const blob of scope.candidateBlobs) {
+      if (pending.has(blob.sha256)) {
+        retainedBackfillCount++;
+        pendingBytes += blob.size;
+        continue;
+      }
+      if (scope.protection.protectedDigests.has(blob.sha256) || scope.active.digests.has(blob.sha256)) continue;
+      const cacheStat = localPruneStat(scope.workdirsRoot, blob.blobPath);
+      if (cacheStat === undefined) continue;
+      if (!cacheStat?.isFile() || cacheStat.size !== BigInt(blob.size) ||
+          ((cacheStat.mode & 0o222n) !== 0n && !matchesBlob(blob.blobPath, blob))) {
+        retainedDriftedCount++;
+        continue;
+      }
+      let localHardlinks = 0n;
+      let shared = false;
+      let drifted = false;
+      for (const ref of scope.refsBySha.get(blob.sha256) ?? []) {
+        const stat = localPruneStat(ref.caseDir, ref.outFilePath);
+        if (!scope.isInPruneScope(ref)) {
+          shared ||= stat !== undefined;
+        } else if (ref.size !== blob.size || stat === null ||
+            (stat !== undefined && (!stat.isFile() || stat.size !== cacheStat.size))) {
+          drifted = true;
+          break;
+        } else if (stat !== undefined) {
+          if (cacheStat.ino !== 0n && stat.dev === cacheStat.dev && stat.ino === cacheStat.ino) {
+            localHardlinks++;
+          } else if (!matchesBlob(ref.outFilePath, blob)) {
+            drifted = true;
+            break;
+          }
+        }
+      }
+      if (drifted) {
+        retainedDriftedCount++;
+      } else if (shared) {
+        // Preserve explicit Case dehydration, but these bytes cannot be reclaimed
+        // within that scope and must not affect the rank of reclaimable digests.
+        scopedDehydrateOnly.push(blob);
+      } else if (cacheStat.ino !== 0n && cacheStat.nlink > localHardlinks + 1n) {
+        retainedSharedCount++;
+      } else {
+        eligible.push(blob);
+      }
+    }
+  }
+  return { eligible, scopedDehydrateOnly, retainedSharedCount, retainedDriftedCount, retainedBackfillCount, pendingBytes };
+}
+
+/** Estimate reclaimable local bytes only; independent-copy proof is always deferred to execution. */
+export function planBlobPrune(options: BlobPruneOptions): BlobPrunePlan {
+  const scope = readPruneScope(options);
+  const candidates = localPruneCandidates(scope);
+  const now = Date.now();
+  const { history, ranked } = rankBlobsByUse(scope.workdirsRoot, candidates.eligible, now);
+  const overBudgetBytes = Math.max(0, scope.initialBytes - scope.budgetBytes);
+  let candidateBytes = 0;
+  let potentialReclaimBytes = 0;
+  const advisories: string[] = [];
+  if (scope.protection.state === "unknown") {
+    advisories.push(`Current Slot protection could not be established: ${scope.protection.reason}`);
+  }
+  if (scope.active.state === "unknown") advisories.push(`Active Source use could not be established: ${scope.active.reason}`);
+  if (candidates.queueProtectionError !== undefined) advisories.push(`Backfill protection could not be established: ${candidates.queueProtectionError}`);
+  if (history === "unavailable") advisories.push("Local usage history unavailable; using cache file modification times.");
+  const sharedCount = candidates.retainedSharedCount + candidates.scopedDehydrateOnly.length;
+  if (sharedCount > 0) advisories.push(`Excluded ${sharedCount} shared cache blob(s) that this scope cannot reclaim.`);
+  if (candidates.retainedDriftedCount > 0) {
+    advisories.push(`Excluded ${candidates.retainedDriftedCount} cache blob(s) with changed bytes, manifest size, or linked paths.`);
+  }
+  return {
+    workdirsRoot: scope.workdirsRoot,
+    ...(scope.scopedCaseDir === undefined ? {} : { caseDir: scope.scopedCaseDir }),
+    plannedAt: new Date(now).toISOString(),
+    budgetBytes: scope.budgetBytes,
+    initialBytes: scope.initialBytes,
+    overBudgetBytes,
+    protectedBlobCount: scope.protectedBlobCount,
+    protectedBytes: scope.protectedBytes,
+    activeBlobCount: scope.activeBlobCount,
+    activeBytes: scope.activeBytes,
+    pendingBlobCount: candidates.retainedBackfillCount,
+    pendingBytes: candidates.pendingBytes,
+    usageHistory: history,
+    candidates: ranked.map(({ blob, lastUsedAtMs, ...rank }) => {
+      candidateBytes += blob.size;
+      if (potentialReclaimBytes < overBudgetBytes) potentialReclaimBytes += blob.size;
+      return { sha256: blob.sha256, size: blob.size, lastUsedAt: new Date(lastUsedAtMs).toISOString(), ...rank };
+    }),
+    candidateBytes,
+    potentialReclaimBytes,
+    // If proof fails, execution may try every ranked digest and any explicit
+    // Case-scoped dehydration that cannot reclaim globally shared bytes.
+    potentialReadbackBytes: overBudgetBytes === 0 ? 0 : candidateBytes +
+      candidates.scopedDehydrateOnly.reduce((sum, blob) => sum + blob.size, 0),
+    advisories,
+  };
+}
+
+export async function pruneBlobs(options: BlobPruneOptions & {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): Promise<BlobPruneResult> {
+  const env = options.env ?? process.env;
+  const scope = readPruneScope(options);
+  const { workdirsRoot, scopedCaseDir, budgetBytes, initialBytes, protection, refsBySha, isInPruneScope } = scope;
+  let { protectedBlobCount, protectedBytes, activeBlobCount, activeBytes } = scope;
   if (initialBytes <= budgetBytes) {
     return {
       status: "within-budget",
@@ -1414,12 +1588,14 @@ export async function pruneBlobs(options: {
       blockedUnmirroredCount: 0,
       protectedBlobCount,
       protectedBytes,
+      activeBlobCount,
+      activeBytes,
       dehydratedPackages: [],
       advisories: [],
     };
   }
 
-  const mutationPaths = new Set(candidateBlobs.map((blob) => blob.blobPath));
+  const mutationPaths = new Set(scope.candidateBlobs.map((blob) => blob.blobPath));
   for (const [sha256, refs] of refsBySha) {
     for (const ref of refs) {
       if (isInPruneScope(ref)) {
@@ -1430,43 +1606,27 @@ export async function pruneBlobs(options: {
   }
   assertNotFrozenLegacy([...mutationPaths], options.cwd);
 
-  const pendingBackfills = readBlobWorkProtectedDigests(workdirsRoot);
-  const independentMirrors = protection.state === "known" && candidateBlobs.some(blob =>
-    !protection.protectedDigests.has(blob.sha256) && !pendingBackfills.has(blob.sha256))
+  const selection = localPruneCandidates(scope);
+  const { ranked } = rankBlobsByUse(workdirsRoot, selection.eligible, Date.now());
+  const ordered = ranked.map(({ blob }) => blob).concat(selection.scopedDehydrateOnly);
+  const independentMirrors = ordered.length > 0
     ? [...discoverHddMirrorCandidates(options.config, env, workdirsRoot)].filter((mirror) => mirror.online)
     : [];
   const directTarget = bindRustFsPruneTarget(options.config, workdirsRoot);
   const directFailures = new Map<"binding" | BlobSourceError["status"], string>();
-
-  // Oldest atime first, then mtime, then hex tiebreaker
-  candidateBlobs.sort((a, b) => {
-    if (a.atimeMs !== b.atimeMs) {
-      return a.atimeMs - b.atimeMs;
-    }
-    if (a.mtimeMs !== b.mtimeMs) {
-      return a.mtimeMs - b.mtimeMs;
-    }
-    return a.hex.localeCompare(b.hex);
-  });
 
   let remainingBytes = initialBytes;
   let evictedBlobs = 0;
   let evictedBytes = 0;
   let unlinkedHardlinks = 0;
   let blockedUnmirroredCount = 0;
-  let retainedSharedCount = 0;
-  let retainedDriftedCount = 0;
-  let retainedBackfillCount = 0;
+  let { retainedSharedCount, retainedDriftedCount, retainedBackfillCount } = selection;
   let slotProtectionBlocked = protection.state === "unknown" ? protection.reason : undefined;
+  let activeUseBlocked = scope.active.state === "unknown" ? scope.active.reason : undefined;
   const dehydratedPkgDirs = new Set<string>();
 
-  for (const blob of candidateBlobs) {
-    if (remainingBytes <= budgetBytes || protection.state === "unknown") break;
-    if (protection.protectedDigests.has(blob.sha256)) continue;
-    if (pendingBackfills.has(blob.sha256)) {
-      retainedBackfillCount += 1;
-      continue;
-    }
+  for (const blob of ordered) {
+    if (remainingBytes <= budgetBytes) break;
 
     const refs = refsBySha.get(blob.sha256) ?? [];
     const targetRefs = refs.filter(isInPruneScope);
@@ -1581,8 +1741,19 @@ export async function pruneBlobs(options: {
     // unlinks. Neither was held while verifying the independent copy.
     let workProtected = false;
     const guard = withCurrentSlotBlobPruneGuard(workdirsRoot, options.cwd, blob.sha256, () => {
+      const active = readActiveBlobUses(workdirsRoot);
+      if (active.state === "unknown") {
+        activeUseBlocked = active.reason;
+        return;
+      }
+      if (active.digests.has(blob.sha256)) {
+        activeBlobCount++;
+        activeBytes += blob.size;
+        return;
+      }
       workProtected = !withBlobWorkPruneGuard(workdirsRoot, blob.sha256, unlink);
     });
+    if (activeUseBlocked !== undefined) break;
     if (workProtected) retainedBackfillCount += 1;
     if (guard.state === "unknown") {
       slotProtectionBlocked = guard.reason;
@@ -1597,7 +1768,8 @@ export async function pruneBlobs(options: {
   const unverifiedReason = ["No independent mirror verified SHA-256 and size.", ...directFailures.values()].join(" ");
   const overBudgetBytes = Math.max(0, remainingBytes - budgetBytes);
   const backfillReason = retainedBackfillCount === 0 ? "" : `Retained ${retainedBackfillCount} cache blob(s) still needed by backfill work.`;
-  if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0 && slotProtectionBlocked === undefined) {
+  if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0 &&
+      slotProtectionBlocked === undefined && activeUseBlocked === undefined) {
     throw new WpkgError(
       EXIT_PRECONDITION,
       "PRUNE_UNMIRRORED_REFUSED",
@@ -1613,6 +1785,8 @@ export async function pruneBlobs(options: {
         blockedUnmirroredCount,
         protectedBlobCount,
         protectedBytes,
+        activeBlobCount,
+        activeBytes,
         onlineMirrors: independentMirrors.map((m) => m.label),
       },
     );
@@ -1624,8 +1798,17 @@ export async function pruneBlobs(options: {
     advisories.push(`Current Slots protected ${protectedBlobCount} cache blob(s) (${protectedBytes} bytes); ${overBudgetBytes} bytes over budget.`);
   }
   if (backfillReason !== "") advisories.push(backfillReason);
+  if (selection.queueProtectionError !== undefined) {
+    advisories.push(`Prune stopped because backfill protection could not be established: ${selection.queueProtectionError}.`);
+  }
   if (slotProtectionBlocked !== undefined) {
     advisories.push(`Prune stopped because Current Slot protection could not be established: ${slotProtectionBlocked} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over budget).`);
+  }
+  if (activeBlobCount > 0) {
+    advisories.push(`Retained ${activeBlobCount} cache blob(s) (${activeBytes} bytes) in active Source use.`);
+  }
+  if (activeUseBlocked !== undefined) {
+    advisories.push(`Prune stopped because active Source use could not be established: ${activeUseBlocked} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over budget).`);
   }
   if (blockedUnmirroredCount > 0) {
     advisories.push(
@@ -1659,6 +1842,8 @@ export async function pruneBlobs(options: {
     blockedUnmirroredCount,
     protectedBlobCount,
     protectedBytes,
+    activeBlobCount,
+    activeBytes,
     dehydratedPackages: Array.from(dehydratedPkgDirs).sort(),
     advisories,
   };

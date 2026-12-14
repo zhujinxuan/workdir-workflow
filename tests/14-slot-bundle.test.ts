@@ -90,6 +90,10 @@ test("slot bundle seals only a manifest in Thin mode and Closure-Copies its inpu
   const result = f.call("project", "slot", "bundle", "--case", target, "--slug", "current-baseline",
     "--member", `area=${area.pkgId}`, "--member", `notes=${notes.pkgId}`);
   expect(result.error).toBeUndefined();
+  const plan = f.call("blob", "prune", "--plan");
+  expect(plan.data).toMatchObject({ candidates: expect.arrayContaining([
+    expect.objectContaining({ sha256: notes.manifest.outputs[0]!.sha256, usesInLast30Days: 0, lastUsedSource: "mtime" }),
+  ]) });
   const store = path.join(target, "store");
   expect(fs.readdirSync(store)).toContain(path.basename(area.storeDir));
   expect(fs.readdirSync(store)).toContain(path.basename(notes.storeDir));
