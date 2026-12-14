@@ -130,6 +130,8 @@ const errorDetails: DetailSchemas = {
     workdirsRoot: NonEmptyStringSchema,
     budgetBytes: CountSchema,
     initialBytes: CountSchema,
+    remainingBytes: CountSchema,
+    overBudgetBytes: CountSchema,
     blockedUnmirroredCount: CountSchema,
     onlineMirrors: z.array(NonEmptyStringSchema),
   }).strict(),

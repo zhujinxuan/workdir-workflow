@@ -81,8 +81,9 @@ export function startBlobRemoteFixture(mutate?: TargetObject) {
         headers: { "Content-Length": String(typeof bytes === "string" ? Buffer.byteLength(bytes) : bytes.length) },
       }));
     },
-    async run(args: readonly string[], envOverrides: Record<string, string | undefined> = {}) {
-      const command = [process.execPath, ENTRY, ...args, "--json", "--config", configPath];
+    async run(args: readonly string[], envOverrides: Record<string, string | undefined> = {}, preload?: string) {
+      const bunArgs = preload === undefined ? [] : ["--preload", preload];
+      const command = [process.execPath, ...bunArgs, ENTRY, ...args, "--json", "--config", configPath];
       const proc = Bun.spawn(command, {
         cwd: dir, env: { ...process.env, ...env, ...envOverrides }, stdout: "pipe", stderr: "pipe",
       });

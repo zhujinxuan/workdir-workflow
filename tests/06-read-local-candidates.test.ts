@@ -6,6 +6,7 @@ import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
+import { createRemovableMirrorFixture } from "./fixtures/removable-mirror.ts";
 
 const ENTRY = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
 
@@ -82,25 +83,77 @@ test("tries registered paths only on the named host, preserving ordered failure 
   }
 });
 
-test("reads an online legacy mirror after existing prune dehydrates the Source", async () => {
+test("a byte-exact RustFS VFS hit cannot authorize root or Case prune when the remote object is missing", async () => {
   const fixture = startBlobRemoteFixture();
   try {
+    const mount = path.join(fixture.dir, "rustfs-vfs");
+    const mounted = putFile(mount, BLOB_PATH, BYTES);
+    const sentinel = putFile(mount, ".keep", "");
+    const input = putFile(fixture.dir, "input.bin", BYTES);
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      mirrors: { rustfsRoot: mount, rustfsKeepPath: sentinel },
+      blobRemote: { ...fixture.config.blobRemote, order: ["mirrors", "cache", "managed", "shared", "locations"] },
+    }));
+    const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
+    const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+    const { storeDir } = IngestResultSchema.parse(ingested.envelope.data);
+    const output = path.join(storeDir, "out", "input.bin");
+    const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
+
+    const read = await fixture.run(["blob", "read", HEX, "--size", "22", "--to", "from-mount.bin"]);
+    expect(read.envelope).toMatchObject({ ok: true, data: {
+      location: { kind: "mirror", mirror: "rustfs", path: BLOB_PATH }, status: "verified",
+    } });
+    expect(readFileSync(path.join(fixture.dir, "from-mount.bin"), "utf8")).toBe(BYTES);
+    const direct = await fixture.run(["blob", "verify", HEX]);
+    expect(direct.envelope).toMatchObject({ ok: false, error: { code: "BLOB_NOT_VERIFIED", details: {
+      attempts: expect.arrayContaining([
+        expect.objectContaining({ location: { kind: "store", store: "managed", path: BLOB_PATH }, status: "missing" }),
+      ]),
+    } } });
+    expect(fixture.requests).toContainEqual({ method: "GET", path: `/wpkg-test/wpkg-blobs/${BLOB_PATH}` });
+    const requestsBeforePrune = [...fixture.requests];
+
+    for (const scope of [[], ["--case", caseDir]]) {
+      const pruned = await fixture.run(["blob", "prune", "--budget", "1B", ...scope]);
+      expect(pruned.envelope.ok).toBe(false);
+      expect(pruned.envelope).toMatchObject({ exitCode: 3, error: {
+        code: "PRUNE_UNMIRRORED_REFUSED", message: expect.stringMatching(/VFS.*independent/),
+        details: { budgetBytes: 1, remainingBytes: 22, overBudgetBytes: 21, blockedUnmirroredCount: 1 },
+      } });
+      for (const file of [output, cached, mounted]) {
+        expect(readFileSync(file, "utf8")).toBe(BYTES);
+      }
+    }
+    expect(fixture.requests).toEqual(requestsBeforePrune);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("reads the RustFS mount after an independent HDD authorizes dehydration", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const hdd = createRemovableMirrorFixture(fixture.dir);
     const mirror = path.join(fixture.dir, "legacy");
     const sentinel = putFile(mirror, ".keep", "");
     writeFileSync(fixture.configPath, JSON.stringify({
-      ...fixture.config, mirrors: { rustfsRoot: mirror, rustfsKeepPath: sentinel }, blobCache: { budgetBytes: 1 },
+      ...fixture.config, mirrors: { ...hdd.mirrors, rustfsRoot: mirror, rustfsKeepPath: sentinel }, blobCache: { budgetBytes: 1 },
     }));
     const input = putFile(fixture.dir, "input.bin", BYTES);
     const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
     expect(created.exitCode).toBe(0);
     const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
-    expect((await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir])).exitCode).toBe(0);
-    const pruned = await fixture.run(["blob", "prune", "--case", caseDir]);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+    hdd.seed(IngestResultSchema.parse(ingested.envelope.data));
+    const mirrored = putFile(mirror, BLOB_PATH, BYTES);
+    const pruned = await fixture.run(["blob", "prune", "--case", caseDir], hdd.options.env, hdd.options.preload);
     expect(pruned.envelope).toMatchObject({ ok: true, data: {
       remainingBytes: 0, evictedBlobs: 1, unlinkedHardlinks: 1,
     } });
     const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
-    const mirrored = path.join(mirror, BLOB_PATH);
     expect(existsSync(cached)).toBe(false);
     await fixture.disconnect();
 
@@ -115,8 +168,6 @@ test("reads an online legacy mirror after existing prune dehydrates the Source",
     expect(audit.events().filter(event => event.startsWith("body ") || event.startsWith("write "))).toEqual([`body ${BLOB_PATH}`]);
     expect(fixture.requests).toEqual([]);
   } finally {
-    const mirrored = path.join(fixture.dir, "legacy", BLOB_PATH);
-    if (process.platform === "win32" && existsSync(mirrored)) chmodSync(mirrored, 0o666);
     await fixture.close();
   }
 });

@@ -12,6 +12,7 @@ import { SlotCheckResultSchema, SlotYamlSchema } from "../src/schemas/delivery.t
 import { DraftCreateResultSchema, SealResultSchema, type SealResult } from "../src/schemas/draft.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { PackageManifestSchema, SpecYamlSchema } from "../src/schemas/package.ts";
+import { createRemovableMirrorFixture } from "./fixtures/removable-mirror.ts";
 
 const cli = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
 
@@ -38,15 +39,15 @@ function fixture(run: (f: BundleFixture) => void, mirrored = false) {
 function createFixture(root: string, mirrored: boolean): BundleFixture {
   const defaultRoot = path.join(root, "workdirs");
   const config = path.join(root, "config.json");
-  const keep = path.join(root, "mirror-online");
-  if (mirrored) fs.writeFileSync(keep, "");
+  const hdd = mirrored ? createRemovableMirrorFixture(root) : undefined;
   fs.writeFileSync(config, JSON.stringify({
     defaultRoot,
-    ...(mirrored ? { mirrors: { rustfsRoot: path.join(root, "mirror"), rustfsKeepPath: keep } } : {}),
+    ...(hdd === undefined ? {} : { mirrors: hdd.mirrors }),
   }));
-  const env = { ...process.env, WPKG_FORCE_JUNCTION: process.platform === "win32" ? "1" : "0" };
+  const preload = hdd === undefined ? [] : ["--preload", hdd.options.preload];
+  const env = { ...process.env, WPKG_MIRROR_SCAN_DIRS: "", ...hdd?.options.env, WPKG_FORCE_JUNCTION: process.platform === "win32" ? "1" : "0" };
   function callAt(cwd: string, ...tokens: string[]) {
-    const result = Bun.spawnSync(["bun", cli, ...tokens, "--config", config, "--json"], { cwd, env, stderr: "pipe", stdout: "pipe" });
+    const result = Bun.spawnSync(["bun", ...preload, cli, ...tokens, "--config", config, "--json"], { cwd, env, stderr: "pipe", stdout: "pipe" });
     const envelope = CliEnvelopeSchema.parse(JSON.parse(result.stdout.toString()));
     expect(result.exitCode).toBe(envelope.exitCode);
     return envelope;

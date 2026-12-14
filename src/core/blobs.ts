@@ -1310,6 +1310,8 @@ export function pruneBlobs(options: {
 
   const mirrors = discoverMirrors(options.config, env, workdirsRoot);
   const onlineMirrors = mirrors.filter((m) => m.online);
+  // RustFS's VFS cache can satisfy a read before the backing object exists.
+  const independentMirrors = onlineMirrors.filter((m) => m.kind === "hdd");
 
   // Oldest atime first, then mtime, then hex tiebreaker
   candidateBlobs.sort((a, b) => {
@@ -1346,7 +1348,7 @@ export function pruneBlobs(options: {
 
     // A backup must not share an inode with a local materialization.
     const verifiedMirror = isBlobVerifiedOnAnyMirror(
-      workdirsRoot, blob.sha256, blob.size, onlineMirrors,
+      workdirsRoot, blob.sha256, blob.size, independentMirrors,
       refs.filter((ref) => isInPruneScope(ref) || hasCanonicalLayout(ref.caseDir, ref.outFilePath))
         .map((ref) => ref.outFilePath),
     );
@@ -1425,15 +1427,21 @@ export function pruneBlobs(options: {
     remainingBytes -= blob.size;
   }
 
+  const unverifiedReason = onlineMirrors.some((m) => m.kind === "rustfs")
+    ? "A RustFS VFS mount hit does not prove an independent copy, and no online independent mirror verified SHA-256 and size."
+    : "No online independent mirror verified SHA-256 and size.";
+  const overBudgetBytes = Math.max(0, remainingBytes - budgetBytes);
   if (evictedBlobs === 0 && unlinkedHardlinks === 0 && blockedUnmirroredCount > 0) {
     throw new WpkgError(
       EXIT_PRECONDITION,
       "PRUNE_UNMIRRORED_REFUSED",
-      `Refused to evict ${blockedUnmirroredCount} un-mirrored or unverified blob(s): no online mirror holds a verified sha256+size copy. Run \`wpkg blob push\` with a mirror online before pruning.`,
+      `Refused to evict ${blockedUnmirroredCount} blob(s). ${unverifiedReason} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over the ${budgetBytes} byte budget).`,
       {
         workdirsRoot,
         budgetBytes,
         initialBytes,
+        remainingBytes,
+        overBudgetBytes,
         blockedUnmirroredCount,
         onlineMirrors: onlineMirrors.map((m) => m.label),
       },
@@ -1442,12 +1450,12 @@ export function pruneBlobs(options: {
 
   const advisories: string[] = [];
   const status = remainingBytes <= budgetBytes ? "pruned" : "partial";
+  if (blockedUnmirroredCount > 0) {
+    advisories.push(
+      `Skipped ${blockedUnmirroredCount} blob(s). ${unverifiedReason} ${remainingBytes} bytes remain (${overBudgetBytes} bytes over the ${budgetBytes} byte budget).`,
+    );
+  }
   if (status === "partial") {
-    if (blockedUnmirroredCount > 0) {
-      advisories.push(
-        `Skipped ${blockedUnmirroredCount} un-mirrored/unverified blob(s) to prevent data loss (${remainingBytes} bytes remain vs ${budgetBytes} byte budget). Run \`wpkg blob push\` when a mirror is online.`,
-      );
-    }
     if (retainedSharedCount > 0) {
       advisories.push(
         `Retained ${retainedSharedCount} shared cache blob(s) still linked or used outside the prune scope (${remainingBytes} bytes remain vs ${budgetBytes} byte budget).`,

@@ -16,6 +16,7 @@ import {
   PackageTraceResultSchema,
   type PackageManifest,
 } from "../src/schemas/package.ts";
+import { createRemovableMirrorFixture } from "./fixtures/removable-mirror.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli", "wpkg.ts");
@@ -34,11 +35,14 @@ function writeTempConfig(dir: string, payload: unknown, filename = "wpkg.config.
   return configPath;
 }
 
+type CliRunOptions = { cwd?: string; env?: Record<string, string | undefined>; preload?: string };
+
 function runWpkg(
   args: readonly string[],
-  options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+  options: CliRunOptions = {},
 ) {
-  const proc = Bun.spawnSync(["bun", CLI_ENTRY, ...args], {
+  const preload = options.preload === undefined ? [] : ["--preload", options.preload];
+  const proc = Bun.spawnSync(["bun", ...preload, CLI_ENTRY, ...args], {
     cwd: options.cwd ?? REPO_ROOT,
     env: { ...process.env, TZ: "UTC", WPKG_MIRROR_SCAN_DIRS: "", ...options.env },
     stdout: "pipe",
@@ -55,11 +59,8 @@ function parseEnvelope(stdout: string) {
   return CliEnvelopeSchema.parse(JSON.parse(stdout));
 }
 
-function cli(cwd: string, configPath: string, ...args: string[]) {
-  const result = runWpkg([...args, "--json", "--config", configPath], {
-    cwd,
-    env: { WPKG_MIRROR_SCAN_DIRS: "" },
-  });
+function cli(cwd: string | CliRunOptions, configPath: string, ...args: string[]) {
+  const result = runWpkg([...args, "--json", "--config", configPath], typeof cwd === "string" ? { cwd } : cwd);
   if (result.exitCode !== 0) {
     throw new Error(`${args.join(" ")} failed (${result.exitCode}): ${result.stdout}\n${result.stderr}`);
   }
@@ -181,14 +182,8 @@ function buildAndSealScripted(options: Parameters<typeof createScriptedDraft>[0]
 function closureFreezeFixture() {
   const tmp = makeTempDir();
   const root = path.join(tmp, "workdirs");
-  const mount = path.join(tmp, "mirror");
-  fs.mkdirSync(mount);
-  const keep = path.join(mount, ".keep");
-  fs.writeFileSync(keep, "");
-  const config = writeTempConfig(tmp, {
-    defaultRoot: root,
-    mirrors: { rustfsRoot: path.join(mount, "wpkg-blobs"), rustfsKeepPath: keep, removableHdds: [] },
-  });
+  const hdd = createRemovableMirrorFixture(tmp);
+  const config = writeTempConfig(tmp, { defaultRoot: root, mirrors: hdd.mirrors });
   const origin = setupCase(tmp, "origin", "closure", config);
   const rawFirst = path.join(tmp, "first.txt");
   const rawLast = path.join(tmp, "last-input");
@@ -197,6 +192,8 @@ function closureFreezeFixture() {
   fs.writeFileSync(path.join(rawLast, "nested", "last.txt"), "last Source bytes");
   const first = ingestSource(origin, "first", rawFirst, config, tmp);
   const last = ingestSource(origin, "last", rawLast, config, tmp);
+  hdd.seed(first);
+  hdd.seed(last);
   const recipe = {
     caseDir: origin,
     slug: "closure",
@@ -215,7 +212,7 @@ function closureFreezeFixture() {
   const frozen = path.join(tmp, "legacy");
   fs.mkdirSync(frozen);
   fs.writeFileSync(path.join(frozen, "workdir-dag.yaml"), "format: 4\n");
-  return { tmp, root, config, origin, first, last, recipe, build, frozen };
+  return { tmp, root, config, origin, first, last, recipe, build, frozen, hdd };
 }
 
 function blobPath(root: string, manifest: PackageManifest): string {
@@ -223,8 +220,8 @@ function blobPath(root: string, manifest: PackageManifest): string {
   return path.join(root, ".wpkg-blobs", "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
 }
 
-function expectFreeze(config: string, cwd: string, ...args: string[]) {
-  const result = runWpkg([...args, "--json", "--config", config], { cwd });
+function expectFreeze(config: string, cwd: string | CliRunOptions, ...args: string[]) {
+  const result = runWpkg([...args, "--json", "--config", config], typeof cwd === "string" ? { cwd } : cwd);
   expect(result.exitCode).toBe(2);
   expect(parseEnvelope(result.stdout).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
 }
@@ -537,13 +534,12 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
   test("draft run, seal, and closure copy hydrate Source bytes online and fail with mount guidance offline", () => {
     const tmp = makeTempDir();
     const root = path.join(tmp, "workdirs");
+    const hdd = createRemovableMirrorFixture(tmp);
     const mount = path.join(tmp, "simulated-rustfs");
     const keep = path.join(mount, ".keep");
-    fs.mkdirSync(mount);
-    fs.writeFileSync(keep, "");
     const config = writeTempConfig(tmp, {
       defaultRoot: root,
-      mirrors: { rustfsRoot: path.join(mount, "wpkg-blobs"), rustfsKeepPath: keep, removableHdds: [] },
+      mirrors: { ...hdd.mirrors, rustfsRoot: path.join(mount, "wpkg-blobs"), rustfsKeepPath: keep },
     });
     const origin = setupCase(tmp, "origin", "dehydrate", config);
     const target = setupCase(tmp, "consumer", "hydrate", config);
@@ -551,6 +547,10 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     const payload = "exact source bytes\n";
     fs.writeFileSync(raw, payload);
     const source = ingestSource(origin, "hydrate-me", raw, config, tmp, { WPKG_MIRROR_SCAN_DIRS: "" });
+    hdd.seed(source);
+    const mounted = path.join(mount, "wpkg-blobs", path.relative(path.join(root, ".wpkg-blobs"), blobPath(root, source.manifest)));
+    fs.mkdirSync(path.dirname(mounted), { recursive: true });
+    fs.copyFileSync(raw, mounted);
     const srcOut = path.join(source.storeDir, "out", "raw.txt");
     const draft = createScriptedDraft({
       caseDir: origin,
@@ -573,9 +573,8 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
       { cwd: target, args: ["case", "copy", source.pkgId] },
     ];
     for (const { cwd, args } of commands) {
-      BlobPruneResultSchema.parse(cli(tmp, config, "blob", "prune", "--budget", "0B").data);
+      BlobPruneResultSchema.parse(cli(hdd.options, config, "blob", "prune", "--budget", "0B").data);
       expect(fs.existsSync(srcOut)).toBe(false);
-      fs.unlinkSync(keep);
       const offline = runWpkg([...args, "--json", "--config", config], { cwd, env: { WPKG_MIRROR_SCAN_DIRS: "" } });
       expect(offline.exitCode).toBe(3);
       const error = parseEnvelope(offline.stdout).error;
@@ -597,11 +596,12 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
         expect(copy.targetPkgId).toBe(source.pkgId);
         expect(fs.readFileSync(path.join(target, "store", source.dirName, "out", "raw.txt"), "utf8")).toBe(payload);
       }
+      fs.unlinkSync(keep);
     }
   }, 30_000);
 
   test("Draft run, Seal, and Closure Copy refuse a later frozen Source output before rehydrating an earlier Source", () => {
-    const { tmp, root, config, origin, first, last, recipe, build, frozen } = closureFreezeFixture();
+    const { tmp, root, config, origin, first, last, recipe, build, frozen, hdd } = closureFreezeFixture();
     const target = setupCase(tmp, "target", "closure", config);
     const draft = createScriptedDraft(recipe);
     const draftOut = path.join(draft.draftDir, "out");
@@ -609,7 +609,7 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     const originStore = path.join(origin, "store");
     const originEntries = fs.readdirSync(originStore);
 
-    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    cli(hdd.options, config, "blob", "prune", "--budget", "0B");
     const firstOut = path.join(first.storeDir, "out", "first.txt");
     const firstBlob = blobPath(root, first.manifest);
     expect(fs.existsSync(firstOut)).toBe(false);
@@ -623,7 +623,7 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
       [origin, "pkg", "seal", draft.draftId],
       [target, "case", "copy", build.pkgId, "--from-case", origin],
     ] as const) {
-      expectFreeze(config, cwd, ...args);
+      expectFreeze(config, { ...hdd.options, cwd }, ...args);
       expect(fs.existsSync(firstOut)).toBe(false);
       expect(fs.existsSync(firstBlob)).toBe(false);
       expect(fs.readdirSync(originStore)).toEqual(originEntries);
@@ -636,21 +636,21 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
   }, 30_000);
 
   test("Draft run and Seal preflight a selected Input Slot path through a frozen output alias", () => {
-    const { tmp, root, config, origin, first, build, recipe, frozen } = closureFreezeFixture();
+    const { root, config, origin, first, build, recipe, frozen, hdd } = closureFreezeFixture();
     const draft = createScriptedDraft({
       ...recipe,
       inputs: { first: recipe.inputs.first, last: { pkg: build.pkgId, path: "linked/missing.txt" } },
     });
     const outAlias = path.join(build.storeDir, "out", "linked");
     fs.symlinkSync(frozen, outAlias, directoryLink);
-    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    cli(hdd.options, config, "blob", "prune", "--budget", "0B");
     const firstOut = path.join(first.storeDir, "out", "first.txt");
     const firstBlob = blobPath(root, first.manifest);
     expect(fs.existsSync(firstOut)).toBe(false);
     expect(fs.existsSync(firstBlob)).toBe(false);
 
     for (const command of [["pkg", "draft", "run"], ["pkg", "seal"]]) {
-      expectFreeze(config, origin, ...command, draft.draftId);
+      expectFreeze(config, { ...hdd.options, cwd: origin }, ...command, draft.draftId);
       expect(fs.existsSync(firstOut)).toBe(false);
       expect(fs.existsSync(firstBlob)).toBe(false);
       expect(fs.readdirSync(path.join(draft.draftDir, "out"))).toEqual([]);
@@ -659,10 +659,10 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
   }, 30_000);
 
   test("Closure Copy preflights later reused Source outputs before hydrating or installing a missing Source", () => {
-    const { tmp, root, config, origin, first, last, build, frozen } = closureFreezeFixture();
+    const { tmp, root, config, origin, first, last, build, frozen, hdd } = closureFreezeFixture();
     const target = setupCase(tmp, "target", "closure", config);
     cli(target, config, "case", "copy", last.pkgId, "--from-case", origin);
-    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    cli(hdd.options, config, "blob", "prune", "--budget", "0B");
     const targetStore = path.join(target, "store");
     const linkedOut = path.join(targetStore, last.dirName, "out", "nested");
     fs.rmdirSync(linkedOut);
@@ -672,7 +672,7 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     expect(fs.existsSync(firstOut)).toBe(false);
     expect(fs.existsSync(firstBlob)).toBe(false);
 
-    expectFreeze(config, target, "case", "copy", build.pkgId, "--from-case", origin);
+    expectFreeze(config, { ...hdd.options, cwd: target }, "case", "copy", build.pkgId, "--from-case", origin);
     expect(fs.existsSync(firstOut)).toBe(false);
     expect(fs.existsSync(firstBlob)).toBe(false);
     expect(fs.readdirSync(targetStore)).toEqual([last.dirName]);
@@ -680,20 +680,20 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
   }, 30_000);
 
   test("Closure Copy preflights the destination cache for later Sources in another Workdirs root", () => {
-    const { tmp, root, config, origin, first, last, build, frozen } = closureFreezeFixture();
+    const { tmp, root, config, origin, first, last, build, frozen, hdd } = closureFreezeFixture();
     const targetRoot = path.join(tmp, "other-workdirs");
     const targetConfig = writeTempConfig(tmp, { defaultRoot: targetRoot }, "target.config.json");
     const target = setupCase(tmp, "target", "closure", targetConfig);
     const frozenShard = path.dirname(blobPath(targetRoot, last.manifest));
     fs.mkdirSync(path.dirname(frozenShard), { recursive: true });
     fs.symlinkSync(frozen, frozenShard, directoryLink);
-    cli(tmp, config, "blob", "prune", "--budget", "0B");
+    cli(hdd.options, config, "blob", "prune", "--budget", "0B");
     const firstOut = path.join(first.storeDir, "out", "first.txt");
     expect(fs.existsSync(firstOut)).toBe(false);
     expect(fs.existsSync(blobPath(root, first.manifest))).toBe(false);
 
     // Use the online origin config: the early Source would otherwise hydrate from its verified mirror.
-    expectFreeze(config, target, "case", "copy", build.pkgId, "--from-case", origin);
+    expectFreeze(config, { ...hdd.options, cwd: target }, "case", "copy", build.pkgId, "--from-case", origin);
     expect(fs.existsSync(firstOut)).toBe(false);
     expect(fs.existsSync(blobPath(root, first.manifest))).toBe(false);
     expect(fs.existsSync(blobPath(targetRoot, first.manifest))).toBe(false);

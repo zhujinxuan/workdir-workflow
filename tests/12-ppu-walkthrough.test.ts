@@ -18,6 +18,7 @@ import {
   type SpecYaml,
 } from "../src/schemas/package.ts";
 import { StarMapSchema, TimelineSchema, ViewerSessionSchema } from "../src/schemas/viewer.ts";
+import { createRemovableMirrorFixture } from "./fixtures/removable-mirror.ts";
 
 const cli = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
 const recipe = path.join(import.meta.dir, "fixtures/ppu-walkthrough.mjs");
@@ -79,16 +80,14 @@ function fixture(root: string, project: string, onlineMirror: boolean) {
   const workdirs = path.join(root, "workdirs");
   const projectDir = path.join(workdirs, project);
   const config = path.join(root, "wpkg.json");
-  const mirror = path.join(root, "mirror", "blobs");
-  const keep = path.join(root, "mirror", ".keep");
-  fs.mkdirSync(path.dirname(keep));
-  if (onlineMirror) fs.writeFileSync(keep, "");
+  const hdd = onlineMirror ? createRemovableMirrorFixture(root) : undefined;
   fs.writeFileSync(config, JSON.stringify({
     defaultRoot: workdirs,
-    mirrors: { rustfsRoot: mirror, rustfsKeepPath: keep, removableHdds: [] },
+    ...(hdd === undefined ? {} : { mirrors: hdd.mirrors }),
   }));
-  const args = (...argv: string[]) => [process.execPath, cli, ...argv, "--json", "--config", config];
-  const env = { ...process.env, WPKG_CONFIG: config, WPKG_MIRROR_SCAN_DIRS: "", WPKG_FORCE_JUNCTION: "", TZ: "UTC" };
+  const preload = hdd === undefined ? [] : ["--preload", hdd.options.preload];
+  const args = (...argv: string[]) => [process.execPath, ...preload, cli, ...argv, "--json", "--config", config];
+  const env = { ...process.env, WPKG_CONFIG: config, WPKG_MIRROR_SCAN_DIRS: "", ...hdd?.options.env, WPKG_FORCE_JUNCTION: "", TZ: "UTC" };
   function command(cwd: string, argv: string[], options: { exit?: WpkgExitCode; forceJunction?: boolean } = {}) {
     const proc = Bun.spawnSync(args(...argv), {
       cwd, env: options.forceJunction ? { ...env, WPKG_FORCE_JUNCTION: "1" } : env, stdout: "pipe", stderr: "pipe",
@@ -133,7 +132,7 @@ function fixture(root: string, project: string, onlineMirror: boolean) {
     DeliverResultSchema.parse(command(caseDir, ["project", "deliver", pkg.pkgId, "--slug", slug]).data);
   const attach = (folder: string, pkgId: string, name: string) => AttachVerifyResultSchema.parse(
     projectCommand("deliver", "attach-verify", folder, pkgId, "--name", name).data);
-  return { root, workdirs, projectDir, env, args, createCase, command, projectCommand, ingest, create, seed, seal, deliver, attach };
+  return { root, workdirs, projectDir, env, args, createCase, command, projectCommand, ingest, create, seed, seal, deliver, attach, hdd };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -391,27 +390,35 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
   expect(prune()).toMatchObject({ status: "pruned", evictedBlobs: fileCount, unlinkedHardlinks: fileCount });
   storedSources.forEach(expectDehydrated);
 
+  // The Viewer's isolated worker can read a warm mount without inheriting fake OS volume discovery.
+  if (f.hdd === undefined) throw new Error("The walkthrough needs an independent mirror to dehydrate Sources");
+  const mount = f.hdd.mirrors.rustfsRoot;
+  fs.mkdirSync(mount);
+  fs.cpSync(path.join(f.hdd.mountRoot, "sha256"), path.join(mount, "sha256"), { recursive: true });
+  fs.writeFileSync(path.join(mount, ".keep"), "");
+
   const beforeViewer = snapshot(f.root);
   await withViewer(f, async (url) => {
-    const page = await get(url, "/");
+    const page = await get(url, url.pathname);
     expect(await page.text()).toContain('src="/assets/app.js"');
     const app = await get(url, "/assets/app.js");
     expect(app.headers.get("content-type")).toContain("javascript");
     expect((await app.text()).length).toBeGreaterThan(100);
-    const timeline = TimelineSchema.parse(await (await get(url, "/api/timeline")).json());
+    const api = `/api${url.pathname}`;
+    const timeline = TimelineSchema.parse(await (await get(url, `${api}timeline`)).json());
     expect(timeline.deliveries).toHaveLength(2);
     expect(timeline.deliveries.find((item) => item.folder === production.folderName)?.title).toBe(deliveryTitle);
     expect(timeline.chapters[0]).toMatchObject({ headingDate: "2026-11-30" });
     expect(new Set(timeline.chapters[0]?.deliveryRefs)).toEqual(new Set([baselineDelivery.folderName, production.folderName]));
     expect(timeline.slots).toMatchObject([{ slot: "n18", pkg_id: base.pkgId, linkHealthy: true }]);
-    const graph = StarMapSchema.parse(await (await get(url, `/api/star-map?focus=${production.folderName}`)).json());
+    const graph = StarMapSchema.parse(await (await get(url, `${api}star-map?focus=${production.folderName}`)).json());
     const shared = graph.nodes.filter(({ pkgId }) => pkgId === base.pkgId);
     expect(shared).toHaveLength(1);
     expect(shared[0]).toMatchObject({ title, cases: [b.caseName, a.caseName], depth: 2 });
     expect(new Set(shared[0]?.deliveryFolders)).toEqual(new Set([baselineDelivery.folderName, production.folderName]));
     const chosen = graph.nodes.find(({ pkgId }) => pkgId === variants["land-risk"].pkgId);
     expect(chosen?.verifications).toMatchObject([{ pkgId: compare.pkgId, name: "comparison" }]);
-    expect(await (await get(url, `/api/artifact/raw?path=${encodeURIComponent(chosen?.verifications[0]?.preview?.path ?? "")}`)).text()).toBe(report);
+    expect(await (await get(url, `${api}artifact/raw?path=${encodeURIComponent(chosen?.verifications[0]?.preview?.path ?? "")}`)).text()).toBe(report);
     for (const variant of Object.values(variants)) {
       expect(graph.edges).toContainEqual({ kind: "input", slot: "hourly", from: base.pkgId, to: variant.pkgId });
     }
@@ -419,7 +426,7 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
     expect(rawNodes).toHaveLength(1);
     expect(rawNodes[0]).toMatchObject({ dehydrated: true, depth: 0 });
     const raw = rawNodes[0]?.outputs.find((item) => item.path === "T01.txt");
-    const preview = await get(url, `/api/artifact/raw?path=${encodeURIComponent(raw?.projectPath ?? "")}`);
+    const preview = await get(url, `${api}artifact/raw?path=${encodeURIComponent(raw?.projectPath ?? "")}`);
     expect(await preview.text()).toBe(INPUTS["T01.txt"]);
   });
   expect(snapshot(f.root)).toEqual(beforeViewer); // Includes the mirror, CAS and both Cases, not only the served Project.

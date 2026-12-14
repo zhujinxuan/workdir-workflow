@@ -14,6 +14,7 @@ import {
 } from "../src/schemas/config.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { PackageManifestSchema } from "../src/schemas/package.ts";
+import { createRemovableMirrorFixture, mountOptions } from "./fixtures/removable-mirror.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli", "wpkg.ts");
@@ -72,13 +73,16 @@ function blobFixture(online: boolean) {
   const tmp = makeTempDir();
   const workdirsRoot = path.join(tmp, "workdirs");
   const cacheRoot = path.join(workdirsRoot, ".wpkg-blobs");
-  const mirror = path.join(tmp, "mirror");
+  const hdd = online ? createRemovableMirrorFixture(tmp) : undefined;
+  const mirror = hdd?.mountRoot ?? path.join(tmp, "mirror");
   const keep = path.join(tmp, ".keep");
-  if (online) fs.writeFileSync(keep, "");
-  const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: { rustfsRoot: mirror, rustfsKeepPath: keep } });
+  const config = writeTempConfig(tmp, {
+    defaultRoot: workdirsRoot,
+    mirrors: hdd?.mirrors ?? { rustfsRoot: mirror, rustfsKeepPath: keep },
+  });
   const caseDir = setupCase(tmp, "kangping", "blob-fixture", config);
   const run = (args: readonly string[], options?: Parameters<typeof runWpkg>[1]) =>
-    runWpkg([...args, "--json", "--config", config], { cwd: tmp, ...options });
+    runWpkg([...args, "--json", "--config", config], { cwd: tmp, ...hdd?.options, ...options });
   const ingest = (slug: string, rel: string, content: string) => {
     const source = path.join(tmp, slug);
     const file = path.join(source, rel);
@@ -108,34 +112,6 @@ function makeFrozenTree(parent: string): string {
 
 const dirLink = process.platform === "win32" ? "junction" : "dir";
 
-// Supply OS discovery output to the CLI subprocess, never infer identity from fixture markers.
-function mountOptions(
-  cwd: string,
-  volumes: readonly { mountRoot: string; uuid: string }[],
-  scanDirs = volumes.map((volume) => volume.mountRoot),
-): { cwd: string; preload: string; env: { WPKG_MIRROR_SCAN_DIRS: string } } {
-  const preload = path.join(cwd, `volumes-${crypto.randomUUID()}.mjs`);
-  const windows = volumes.map(({ mountRoot, uuid }) =>
-    [`\\\\?\\Volume{${uuid}}\\`, `    ${mountRoot}`].join("\r\n"),
-  ).join("\r\n\r\n");
-  const linux = JSON.stringify({ filesystems: volumes.map(({ mountRoot, uuid }) => ({ target: mountRoot, uuid })) });
-  const mac = Object.fromEntries(volumes.map(({ mountRoot, uuid }) =>
-    [mountRoot, JSON.stringify({ MountPoint: mountRoot, VolumeUUID: uuid })],
-  ));
-  fs.writeFileSync(preload, `
-    const spawn = Bun.spawnSync;
-    Bun.spawnSync = (command, options) => {
-      const program = command[0];
-      const stdout = program === "mountvol.exe" ? ${JSON.stringify(windows)}
-        : program === "findmnt" ? ${JSON.stringify(linux)}
-        : program === "/usr/sbin/diskutil" ? ${JSON.stringify(mac)}[command[3]] ?? ""
-        : program === "/usr/bin/plutil" ? JSON.parse(options.stdin.toString("utf8"))[command[2]] ?? ""
-        : undefined;
-      return stdout === undefined ? spawn(command, options) : { exitCode: stdout ? 0 : 1, stdout: Buffer.from(stdout) };
-    };
-  `);
-  return { cwd, preload, env: { WPKG_MIRROR_SCAN_DIRS: scanDirs.join(path.delimiter) } };
-}
 
 afterEach(() => {
   while (tempDirs.length > 0) {
@@ -512,15 +488,12 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
   test("hard-refuses evicting un-mirrored or corrupt-mirror blobs (exit 3) and rejects invalid --budget (exit 2)", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
-    const rustfsMount = path.join(tmp, "rustfs-mounted");
-    const rustfsRoot = path.join(rustfsMount, "wpkg-blobs");
-    fs.mkdirSync(workdirsRoot, { recursive: true });
-    fs.mkdirSync(rustfsMount, { recursive: true });
+    const hdd = createRemovableMirrorFixture(tmp);
 
     const configPath = writeTempConfig(tmp, {
       defaultRoot: workdirsRoot,
       blobCache: { budgetBytes: 10 },
-      mirrors: { rustfsRoot },
+      mirrors: hdd.mirrors,
     });
     const caseDir = setupCase(tmp, "kangping", "prune-safety", configPath);
 
@@ -555,11 +528,8 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     expect(fs.existsSync(localBlobPath)).toBe(true);
     expect(fs.existsSync(outFilePath)).toBe(true);
 
-    // 3. Online mirror, but mirror blob is missing -> Exit 3 PRUNE_UNMIRRORED_REFUSED
-    fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
-    const missingMirrorPrune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], {
-      cwd: tmp,
-    });
+    // 3. Online independently admitted HDD, but the digest is absent.
+    const missingMirrorPrune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], hdd.options);
     expect(missingMirrorPrune.exitCode).toBe(3);
     expect(CliEnvelopeSchema.parse(JSON.parse(missingMirrorPrune.stdout)).error?.code).toBe(
       "PRUNE_UNMIRRORED_REFUSED",
@@ -568,33 +538,38 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     expect(fs.existsSync(outFilePath)).toBe(true);
 
     // 4. Online mirror, but mirror blob is tampered/corrupt (same length, wrong bytes) -> Exit 3
-    const mirrorBlobPath = path.join(rustfsRoot, "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
+    const mirrorBlobPath = path.join(hdd.mountRoot, "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
     fs.mkdirSync(path.dirname(mirrorBlobPath), { recursive: true });
     fs.writeFileSync(mirrorBlobPath, "X".repeat(32), "utf8");
-    const corruptMirrorPrune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], {
-      cwd: tmp,
-    });
+    const corruptMirrorPrune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], hdd.options);
     expect(corruptMirrorPrune.exitCode).toBe(3);
     expect(CliEnvelopeSchema.parse(JSON.parse(corruptMirrorPrune.stdout)).error?.code).toBe(
       "PRUNE_UNMIRRORED_REFUSED",
     );
     expect(fs.existsSync(localBlobPath)).toBe(true);
     expect(fs.existsSync(outFilePath)).toBe(true);
+
+    // The same HDD authorizes prune only when a complete SHA-256 read matches.
+    fs.copyFileSync(rawFile, mirrorBlobPath);
+    const verified = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], hdd.options);
+    expect(verified.exitCode).toBe(0);
+    expect(BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(verified.stdout)).data)).toMatchObject({
+      status: "pruned", remainingBytes: 0, evictedBlobs: 1, unlinkedHardlinks: 1,
+    });
+    expect(fs.existsSync(localBlobPath)).toBe(false);
+    expect(fs.existsSync(outFilePath)).toBe(false);
+    expect(fs.readFileSync(mirrorBlobPath)).toEqual(fs.readFileSync(rawFile));
   });
 
   test("evicts oldest-atime/mtime mirrored blobs to satisfy budget, dehydrating Source out/ while preserving metadata and respecting --case", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
-    const rustfsMount = path.join(tmp, "rustfs-mounted");
-    const rustfsRoot = path.join(rustfsMount, "wpkg-blobs");
-    fs.mkdirSync(workdirsRoot, { recursive: true });
-    fs.mkdirSync(rustfsMount, { recursive: true });
-    fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
+    const hdd = createRemovableMirrorFixture(tmp);
 
     const configPath = writeTempConfig(tmp, {
       defaultRoot: workdirsRoot,
       blobCache: { budgetBytes: 150 },
-      mirrors: { rustfsRoot },
+      mirrors: hdd.mirrors,
     });
     const caseA = setupCase(tmp, "kangping", "case-lru-a", configPath);
     const caseB = setupCase(tmp, "kangping", "case-lru-b", configPath);
@@ -624,7 +599,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
             "--config",
             configPath,
           ],
-          { cwd: tmp },
+          hdd.options,
         ).stdout,
       ),
     ).data);
@@ -646,13 +621,12 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
             "--config",
             configPath,
           ],
-          { cwd: tmp },
+          hdd.options,
         ).stdout,
       ),
     ).data);
 
-    // Ingest unmirroredFile with mirror offline (.keep removed temporarily)
-    fs.unlinkSync(path.join(rustfsMount, ".keep"));
+    // Ingest unmirroredFile with the HDD offline.
     const unmirroredRes = IngestResultSchema.parse(CliEnvelopeSchema.parse(
       JSON.parse(
         runWpkg(
@@ -672,7 +646,6 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
         ).stdout,
       ),
     ).data);
-    fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
 
     const hexOf = (d: { manifest: { outputs: Array<{ sha256: string }> } }) =>
       d.manifest.outputs[0]!.sha256.slice("sha256:".length);
@@ -689,7 +662,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     fs.utimesSync(newBlob, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
 
     // Prune with config budget (150B): total is 250B -> must skip unmirroredBlob (50B), evict oldBlob (100B) leaving 150B <= 150B, keep newBlob (100B)!
-    const pruneRes = runWpkg(["blob", "prune", "--json", "--config", configPath], { cwd: tmp });
+    const pruneRes = runWpkg(["blob", "prune", "--json", "--config", configPath], hdd.options);
     expect(pruneRes.exitCode).toBe(0);
     const pruneData = BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(pruneRes.stdout)).data);
     expect(pruneData.evictedBlobs).toBe(1);
@@ -721,7 +694,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     // Scoped --case prune on caseB with --budget 0B dehydrates new-src too
     const pruneCaseB = runWpkg(
       ["blob", "prune", "--case", caseB, "--budget", "0B", "--json", "--config", configPath],
-      { cwd: tmp },
+      hdd.options,
     );
     expect(pruneCaseB.exitCode).toBe(0);
     expect(fs.existsSync(newBlob)).toBe(false);
@@ -732,10 +705,8 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
   test("case-scoped prune dehydrates only the selected Case without reclaiming shared bytes", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
-    const rustfsRoot = path.join(tmp, "mirror");
-    const keep = path.join(tmp, ".keep");
-    fs.writeFileSync(keep, "");
-    const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: { rustfsRoot, rustfsKeepPath: keep } });
+    const hdd = createRemovableMirrorFixture(tmp);
+    const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: hdd.mirrors });
     const caseA = setupCase(tmp, "kangping", "selected", config);
     const caseB = setupCase(tmp, "dingyuan", "retained", config);
     const source = path.join(tmp, "reading.txt");
@@ -744,7 +715,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
     const ingest = (caseDir: string) => {
       const result = runWpkg(
         ["pkg", "ingest", "reading", "--from", source, "--case", caseDir, "--json", "--config", config],
-        { cwd: tmp },
+        hdd.options,
       );
       expect(result.exitCode).toBe(0);
       return IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
@@ -760,7 +731,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
 
     const result = runWpkg(
       ["blob", "prune", "--case", caseA, "--budget", "0B", "--json", "--config", config],
-      { cwd: tmp },
+      hdd.options,
     );
     expect(result.exitCode).toBe(0);
     expect(BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data)).toMatchObject({
@@ -787,11 +758,12 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
       const tmp = makeTempDir();
       const workdirsRoot = path.join(tmp, "workdirs");
       const cacheRoot = path.join(workdirsRoot, ".wpkg-blobs");
-      const mirror = path.join(tmp, "mirror");
-      const keep = path.join(tmp, ".keep");
+      const mountRoot = alias === "cache-root" ? cacheRoot : path.join(tmp, "mirror");
+      const mirror = alias === "root-link" ? path.join(mountRoot, "wpkg-blobs") : mountRoot;
+      const uuid = crypto.randomUUID();
       const config = writeTempConfig(tmp, {
         defaultRoot: workdirsRoot,
-        mirrors: { rustfsRoot: alias === "cache-root" ? cacheRoot : mirror, rustfsKeepPath: keep },
+        mirrors: { rustfsRoot: path.join(tmp, "offline"), removableHdds: [{ mirror_uuid: uuid }] },
       });
       const caseDir = setupCase(tmp, "kangping", "only-copy", config);
       const source = path.join(tmp, "reading.txt");
@@ -808,10 +780,11 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
       const blob = path.join(cacheRoot, rel);
       const shard = path.join(mirror, "sha256");
       const dirLink = process.platform === "win32" ? "junction" : "dir";
+      fs.mkdirSync(mountRoot, { recursive: true });
       if (alias === "root-link") {
         fs.symlinkSync(cacheRoot, mirror, dirLink);
       } else if (alias === "shard-link") {
-        fs.mkdirSync(mirror);
+        fs.mkdirSync(mirror, { recursive: true });
         fs.symlinkSync(path.join(cacheRoot, "sha256"), shard, dirLink);
       } else if (alias === "blob-hardlink") {
         const target = path.join(mirror, rel);
@@ -819,12 +792,15 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
         fs.linkSync(blob, target);
       }
       fs.unlinkSync(source);
-      fs.writeFileSync(keep, "");
+      fs.writeFileSync(path.join(mountRoot, ".wpkg-mirror.json"), JSON.stringify({
+        schema: "wpkg-mirror/v5", mirror_uuid: uuid,
+      }));
+      const mounted = mountOptions(tmp, [{ mountRoot, uuid }]);
 
-      const status = runWpkg(["blob", "status", "--json", "--config", config], { cwd: tmp });
+      const status = runWpkg(["blob", "status", "--json", "--config", config], mounted);
       expect(status.exitCode).toBe(0);
       expect(BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(status.stdout)).data).unsyncedBlobCount).toBe(1);
-      const prune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", config], { cwd: tmp });
+      const prune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", config], mounted);
       expect(prune.exitCode).toBe(3);
       expect(CliEnvelopeSchema.parse(JSON.parse(prune.stdout)).error?.code).toBe("PRUNE_UNMIRRORED_REFUSED");
       expect(fs.readFileSync(blob, "utf8")).toBe(bytes);
@@ -916,7 +892,6 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
     fs.mkdirSync(workdirsRoot, { recursive: true });
     fs.mkdirSync(rustfsMount, { recursive: true });
     fs.mkdirSync(hddMount, { recursive: true });
-    fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
 
     const hddUuid = "99999999-8888-7777-6666-555555555555";
     fs.writeFileSync(
@@ -944,28 +919,31 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
     const singleSrc = path.join(tmp, "single.txt");
     fs.writeFileSync(singleSrc, "single-source-bytes", "utf8");
 
-    const bothOnline = mountOptions(tmp, [{ mountRoot: hddMount, uuid: hddUuid }]);
+    const hddOnline = mountOptions(tmp, [{ mountRoot: hddMount, uuid: hddUuid }]);
     const pkg1Data = IngestResultSchema.parse(CliEnvelopeSchema.parse(
       JSON.parse(
-        runWpkg(["pkg", "ingest", "pkg-one", "--from", nestedSrc, "--case", caseDir, "--json", "--config", configPath], bothOnline).stdout,
+        runWpkg(["pkg", "ingest", "pkg-one", "--from", nestedSrc, "--case", caseDir, "--json", "--config", configPath], hddOnline).stdout,
       ),
     ).data);
 
     const pkg2Data = IngestResultSchema.parse(CliEnvelopeSchema.parse(
       JSON.parse(
-        runWpkg(["pkg", "ingest", "pkg-two", "--from", singleSrc, "--case", caseDir, "--json", "--config", configPath], bothOnline).stdout,
+        runWpkg(["pkg", "ingest", "pkg-two", "--from", singleSrc, "--case", caseDir, "--json", "--config", configPath], hddOnline).stdout,
       ),
     ).data);
+    const singleHex = pkg2Data.manifest.outputs[0]!.sha256.slice("sha256:".length);
+    const mountedBlob = path.join(rustfsRoot, "sha256", singleHex.slice(0, 2), singleHex.slice(2, 4), singleHex);
+    fs.mkdirSync(path.dirname(mountedBlob), { recursive: true });
+    fs.copyFileSync(singleSrc, mountedBlob);
 
     // Dehydrate everything
-    const pruneRes = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], bothOnline);
+    const pruneRes = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], hddOnline);
     expect(pruneRes.exitCode).toBe(0);
     expect(fs.existsSync(path.join(pkg1Data.storeDir, "out", "root.txt"))).toBe(false);
     expect(fs.existsSync(path.join(pkg1Data.storeDir, "out", "sub", "a.csv"))).toBe(false);
     expect(fs.existsSync(path.join(pkg2Data.storeDir, "out", "single.txt"))).toBe(false);
 
     // 1. Offline pull -> Exit 3 MIRROR_OFFLINE (both CLI and helper)
-    fs.unlinkSync(path.join(rustfsMount, ".keep"));
     const pullOfflineRes = runWpkg(["blob", "pull", pkg1Data.dirName, "--json", "--config", configPath], {
       cwd: caseDir,
       env: { WPKG_MIRROR_SCAN_DIRS: "" },
@@ -988,7 +966,7 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
 
     // 3. HDD-only online: pull pkg1 by short pkgId prefix from outside caseDir
     const short12 = pkg1Data.pkgId.slice("sha256:".length, "sha256:".length + 12);
-    const pullPkg1Res = runWpkg(["blob", "pull", short12, "--json", "--config", configPath], bothOnline);
+    const pullPkg1Res = runWpkg(["blob", "pull", short12, "--json", "--config", configPath], hddOnline);
     expect(pullPkg1Res.exitCode).toBe(0);
     const pullPkg1Data = BlobPullResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(pullPkg1Res.stdout)).data);
     expect(pullPkg1Data.pulledBlobs).toBe(2);
@@ -1013,21 +991,21 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
 
     // 4. Bring rustfs online too and pull entire Case -> restores pkg2, idempotently keeps pkg1
     fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
-    const pullCaseRes = runWpkg(["blob", "pull", caseDir, "--json", "--config", configPath], bothOnline);
+    const pullCaseRes = runWpkg(["blob", "pull", caseDir, "--json", "--config", configPath], hddOnline);
     expect(pullCaseRes.exitCode).toBe(0);
     expect(fs.readFileSync(path.join(pkg2Data.storeDir, "out", "single.txt"), "utf8")).toBe(
       "single-source-bytes",
     );
 
     const stFinal = BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(
-      JSON.parse(runWpkg(["blob", "status", "--json", "--config", configPath], bothOnline).stdout),
+      JSON.parse(runWpkg(["blob", "status", "--json", "--config", configPath], hddOnline).stdout),
     ).data);
     expect(stFinal.dehydratedPackageCount).toBe(0);
     expect(stFinal.dehydratedFileCount).toBe(0);
 
     // 5. Direct helper rehydratePackageIfNeeded after prune
     expect(
-      runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], bothOnline).exitCode,
+      runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], hddOnline).exitCode,
     ).toBe(0);
     expect(fs.existsSync(path.join(pkg2Data.storeDir, "out", "single.txt"))).toBe(false);
     const helperRes = rehydratePackageIfNeeded(workdirsRoot, pkg2Data.storeDir, configObj, { WPKG_MIRROR_SCAN_DIRS: "" });

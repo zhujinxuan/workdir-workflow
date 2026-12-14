@@ -11,6 +11,7 @@ import { DoctorReportSchema, type DoctorReport } from "../src/schemas/doctor.ts"
 import { DraftCreateResultSchema, SealResultSchema } from "../src/schemas/draft.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { PackageManifestSchema, parseSpecYaml } from "../src/schemas/package.ts";
+import { createRemovableMirrorFixture } from "./fixtures/removable-mirror.ts";
 
 const cli = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
 
@@ -41,17 +42,15 @@ function fixture(fn: (f: Fixture) => void): void {
 function setup(root: string): Fixture {
   const config = path.join(root, "wpkg.config.json");
   const workdirs = path.join(root, "workdirs");
-  const mirror = path.join(root, "test-mirror");
-  fs.mkdirSync(mirror);
-  fs.writeFileSync(path.join(mirror, ".keep"), "");
+  const hdd = createRemovableMirrorFixture(root);
   fs.writeFileSync(config, JSON.stringify({
     defaultRoot: workdirs,
-    mirrors: { rustfsRoot: path.join(mirror, "blobs"), rustfsKeepPath: path.join(mirror, ".keep") },
+    mirrors: hdd.mirrors,
   }));
   function run(args: readonly string[], cwd = root, timeout?: number) {
-    const p = Bun.spawnSync([process.execPath, cli, ...args, "--config", config], {
+    const p = Bun.spawnSync([process.execPath, "--preload", hdd.options.preload, cli, ...args, "--config", config], {
       cwd, stdout: "pipe", stderr: "pipe",
-      env: { ...process.env, WPKG_MIRROR_SCAN_DIRS: "", TZ: "UTC" },
+      env: { ...process.env, ...hdd.options.env, TZ: "UTC" },
       ...(timeout === undefined ? {} : { timeout }),
     });
     return { exit: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
