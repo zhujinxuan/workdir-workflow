@@ -132,6 +132,10 @@ test("the worker only publishes a fully verified snapshot from the selected targ
       }],
     });
     expect(fs.readFileSync(cachePath(f.config.defaultRoot), "utf8")).toBe(BYTES);
+    const plan = ["blob", "prune", "--plan"];
+    expect((await f.run(plan)).envelope).toMatchObject({ ok: true, data: {
+      candidates: [{ sha256: DIGEST, usesInLast30Days: 0, lastUsedSource: "mtime" }],
+    } });
     expect(f.requests).toEqual([{ method: "GET", path: targetPath }]);
     f.disconnect();
     const destination = path.join(f.dir, "immediate-output");
@@ -139,6 +143,9 @@ test("the worker only publishes a fully verified snapshot from the selected targ
       ok: true, data: { status: "verified", location: { kind: "cache" } },
     });
     expect(fs.readFileSync(destination, "utf8")).toBe(BYTES);
+    expect((await f.run(plan)).envelope).toMatchObject({ ok: true, data: {
+      candidates: [{ sha256: DIGEST, usesInLast30Days: 1, lastUsedSource: "usage" }],
+    } });
     expect((await f.run(["blob", "verify", DIGEST])).envelope.ok).toBe(false);
   } finally {
     await f.close();
