@@ -89,6 +89,12 @@ A machine-local, content-addressed pool of read-only Source bytes shared across 
 **Blob Location**:
 A candidate place to retrieve a Source file’s exact bytes. It neither identifies the blob nor verifies that the bytes are currently retrievable, and it is not evidence of independent redundancy.
 
+**Cache watermarks**:
+The high-water mark is the local Source Blob Cache size at which reclamation is suggested. The low-water mark is the smaller size a confirmed round aims to reach, not a hard limit.
+
+**Confirmed prune round**:
+One user-authorized attempt to reclaim eligible Source bytes in a Workdirs root. Resumption continues the same authorization; it does not cover newly added content or waive protection of Current Slots and active work.
+
 **Dehydrated Source**:
 A Source Package retaining its identity and metadata after mirror-verified removal of local output materializations.  
 _Avoid_: Deleted Package, unbacked missing Source

@@ -1,6 +1,6 @@
 # Source Blob 的定位、补传与核验
 
-状态：第 1–7 节（01–10）已实施并通过隔离验收；[第 8 节（11–18）](#8-慢网传输与本机回收)为已确认的后续规格，尚未实施。依据：[确认 Source 远端副本与恢复约定](issues/02-replica-grilling.md#answer)、[并发写入约定](issues/10-serialize-remote-writes.md)。现行操作见 [Source 存储指南](../../references/source-storage.md#retrieve-one-source-blob)。
+状态：第 1–7 节（01–10）和[第 8 节（11–18）](#8-慢网传输与本机回收)均已实施并通过隔离验收。依据：[确认 Source 远端副本与恢复约定](issues/02-replica-grilling.md#answer)、[并发写入约定](issues/10-serialize-remote-writes.md)。操作见 [Source 存储指南](../../references/source-storage.md)。
 
 给定一个 Source 文件的完整 SHA-256 和共享存储配置，即使没有原机器的缓存、Manifest 或 `fsp` 数据库，也能在 RustFS 上找到并核验已有字节。已归档的全景照片只读原件，不在同一套 RustFS 上再存一份。
 
@@ -105,7 +105,7 @@ Wayfinder 另行决定 Package 元数据如何交接、按包恢复如何调用�
 
 ## 8. 慢网传输与本机回收
 
-本节只规划下一阶段。对第 5 节保留的旧镜像行为，新增两条约束：缓存挂载不能单独证明独立副本；向同一受管存储写入的所有入口都要遵守相同的授权、去重和并发规则。**达到水位只提示，不自动清理。** 不改旧包、Manifest、Package Identity 或 Input Slot，不引入新的常驻服务。
+本节更新第 5 节保留的旧镜像行为：缓存挂载不能单独证明独立副本；向同一受管存储写入的所有入口都要遵守相同的授权、去重和并发规则。**达到水位只提示，不自动清理。** 不改旧包、Manifest、Package Identity 或 Input Slot，不引入新的常驻服务。
 
 ### 8.1 挂载用于读取，直连用于确认
 

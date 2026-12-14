@@ -34,7 +34,7 @@ To keep the config elsewhere, use `--config /path/to/config.json` or set `WPKG_C
 | `bun-wpkg case` | `new <slug> --project <name>`, `copy <pkg_ref>`, `doctor [--case <path>]` |
 | `bun-wpkg pkg` | `ingest <slug> --from <path> [--local-only]`, `draft new/run/list/discard`, `seal <draft>`, `trace <pkg_ref>`, `diff <pkg_ref> <pkg_ref>` |
 | `bun-wpkg project` | `deliver create/attach-verify/pack/cancel`, `dispatch`, `slot set/list/check/bundle`, `retitle`, `repair-links`, `doctor`, `view [project]` |
-| `bun-wpkg blob` | `status`, `push [project-or-case]`, `pull <case-or-pkg-ref>`, `prune [--plan] [--budget <size>] [--case <path>]`, `work [--background]` |
+| `bun-wpkg blob` | `status`, `push [project-or-case]`, `pull <case-or-pkg-ref>`, `prune [--plan] [--budget <size>] [--case <path>]`, `prune --confirm`, `work [--background]` |
 | `bun-wpkg blob` by SHA-256 | `read <sha256> --to <new-file>`, `verify <sha256>`, `preview <sha256>`, `register --backend <name> --rel-path <path>`, `backfill <sha256> [--enqueue]`, `prefetch <sha256> [--store <id>]` |
 | `bun-wpkg view` | Browse active Projects under the configured workdirs root |
 
@@ -55,7 +55,7 @@ With `--help --json` or `--version --json`, read the informational text from `da
 - **Deliver:** Use the [Project delivery playbook](references/project-delivery.md) for Deliveries, Dispatch Records, Current Slots, and link repair. Author `registry/timeline.md` only from user-supplied narrative; do not infer decisions from Package activity.
 - **Retitle:** `bun-wpkg project retitle <pkg_ref> "New title"` updates the README H1 across all Case copies of that Package in the Project. With `delivery:<folder>` it updates the Delivery title instead. Neither operation changes IDs, paths, or Links. Do not edit sealed files directly.
 - **Source storage:** [Read mounted RustFS content, bind a mirror for safe local pruning or register archived photos](references/source-storage.md). Ingest and `blob push` write only to independent HDD mirrors; `--local-only` skips those too on ingest. Use `register` or `backfill` only with explicit authorization. A mount hit or upload receipt is not permission to prune.
-- **Slow connections:** [Queue a transfer](references/source-storage.md#queue-a-transfer-on-a-slow-connection), then launch `bun-wpkg blob work --background`. `blob status` reports local observations, not remote availability. Read the [reclamation plan](references/source-storage.md#plan-local-cache-reclamation) before removing local bytes.
+- **Slow connections:** [Queue a transfer](references/source-storage.md#queue-a-transfer-on-a-slow-connection), then launch `bun-wpkg blob work --background`. `blob status` reports local observations, not remote availability. A cache warning is not authorization. Review the [read-only plan](references/source-storage.md#plan-local-cache-reclamation) with `blob prune`; only `--confirm` starts a background round. An explicit `--budget` without `--plan` prunes immediately.
 - **View:** Run `bun-wpkg view` to browse Projects or `bun-wpkg project view [project]` to start at one Project. Open the printed loopback URL and stop the read-only foreground Viewer with Ctrl+C. Use `--port` for a one-off override or see [Viewer port defaults](references/project-delivery.md#inspect-retitle-or-repair).
 
 [Domain glossary](CONTEXT.md) · [jz-toolshed / PPU](references/scenarios/jz-toolshed.md) · [QGIS Cases](references/scenarios/qgis.md)
