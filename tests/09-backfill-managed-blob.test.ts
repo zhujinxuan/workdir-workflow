@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { conditionalBlobLock, startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
 const HEX = "8b3ab623e1009d5660b942fd9d1d3457c84c86fb3c1a0d7289d0ee33a6a30875";
@@ -38,7 +39,7 @@ function setupMirror(fixture: { dir: string; configPath: string; config: object 
   return putFile(mirror, BLOB_PATH, bytes);
 }
 
-function writableFixture(intercept?: (request: Request) => Response | void | Promise<Response | void>) {
+function writableFixture(intercept?: (request: Request) => Response | void | Promise<Response | void>, sessionToken?: string) {
   const locks = new Map<string, string>();
   const fixture = startBlobRemoteFixture(async request => {
     const pathname = new URL(request.url).pathname;
@@ -52,7 +53,7 @@ function writableFixture(intercept?: (request: Request) => Response | void | Pro
     if (fixture.objects.has(pathname)) return new Response(null, { status: 412 });
     fixture.setObject(pathname, body);
     return new Response(null, { headers: { ETag: '"synthetic-test-etag"' } });
-  });
+  }, sessionToken);
   return { ...fixture, locks };
 }
 
@@ -82,6 +83,88 @@ test("backfills a missing managed blob from an online legacy mirror without clai
     const verification = await fixture.run(["blob", "verify", SHA256]);
     expect(verification.envelope).toMatchObject({ ok: true, data: { status: "verified", location: TARGET } });
     expect(fixture.requests).toEqual([...BACKFILL_WRITE, LOOKUP_RECORD, READ_BACK]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("ordinary ingest, reuse, and push never use configured RustFS write credentials", async () => {
+  const fixture = writableFixture();
+  try {
+    const mount = path.join(fixture.dir, "mounted");
+    const rustfsRoot = path.join(mount, "wpkg-blobs");
+    mkdirSync(rustfsRoot, { recursive: true });
+    putFile(mount, ".keep", "");
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, mirrors: { rustfsRoot },
+      blobRemote: { ...fixture.config.blobRemote, mountBinding: { root: mount, bucket: "wpkg-test" } },
+    }));
+    const archive = path.join(fixture.dir, "survey-archive");
+    const source = putFile(archive, "photo.jpg", BYTES);
+    fixture.setObject(ARCHIVE_PATH, BYTES);
+    const record = JSON.stringify({ size: 22, locations: [{ kind: "store", store: "fsp-archive", path: "photo.jpg" }] });
+    fixture.setObject(RECORD_PATH, record);
+    const env = { WPKG_MIRROR_SCAN_DIRS: "" };
+    const created = await fixture.run(["case", "new", "source", "--project", "test"], env);
+    expect(created.exitCode).toBe(0);
+    const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
+    const ingest = ["pkg", "ingest", "photo", "--from", source, "--case", caseDir];
+    expect((await fixture.run(ingest, env)).envelope).toMatchObject({
+      ok: true, data: { status: "ingested", mirrorSync: { copiedCount: 0 } },
+    });
+    expect((await fixture.run(ingest, env)).envelope).toMatchObject({
+      ok: true, data: { status: "reused", mirrorSync: { copiedCount: 0 } },
+    });
+    expect((await fixture.run(["blob", "push", caseDir], env)).envelope).toMatchObject({
+      ok: false, exitCode: 3, error: { code: "MIRROR_OFFLINE" },
+    });
+    expect(fixture.requests).toEqual([]);
+    expect(fixture.locks.size).toBe(0);
+    expect([...fixture.objects.keys()]).toEqual([ARCHIVE_PATH, RECORD_PATH]);
+    expect(readdirSync(rustfsRoot)).toEqual([]);
+    expect(readFileSync(source, "utf8")).toBe(BYTES);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("synchronous backfill checks configured authentication before locking and uses it for the conditional upload", async () => {
+  const sessionToken = "fixture-session-token";
+  const fixture = writableFixture(undefined, sessionToken);
+  try {
+    const { endpoint, ...remote } = fixture.config.blobRemote;
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      blobRemote: {
+        ...remote,
+        endpointEnv: "WPKG_TEST_S3_ENDPOINT",
+        credentials: { ...remote.credentials, sessionTokenEnv: "WPKG_TEST_S3_TOKEN" },
+      },
+    }));
+    putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    const env = {
+      WPKG_TEST_S3_ENDPOINT: endpoint, WPKG_TEST_S3_TOKEN: sessionToken,
+      AWS_ACCESS_KEY_ID: "ambient-access", AWS_SECRET_ACCESS_KEY: "ambient-secret", AWS_SESSION_TOKEN: "ambient-token",
+      RCLONE_S3_ACCESS_KEY_ID: "ambient-rclone-access", RCLONE_S3_SECRET_ACCESS_KEY: "ambient-rclone-secret",
+      RCLONE_S3_SESSION_TOKEN: "ambient-rclone-token",
+    };
+
+    const denied = await fixture.run(BACKFILL_ARGS, { ...env, WPKG_TEST_S3_SECRET: "wrong-signing-secret" });
+    expect(denied.envelope).toMatchObject({
+      ok: false, exitCode: 3, error: { code: "BLOB_BACKFILL_TARGET_UNKNOWN", message: expect.stringContaining("403") },
+    });
+    expect(fixture.requests).toEqual([LOOKUP_RECORD]);
+    expect(fixture.locks.size).toBe(0);
+    expect(fixture.objects.size).toBe(0);
+
+    const uploaded = await fixture.run(BACKFILL_ARGS, env);
+    expect(uploaded.envelope).toMatchObject({ ok: true, data: { status: "uploaded_unverified", location: TARGET } });
+    expect(fixture.requests).toEqual([LOOKUP_RECORD, ...BACKFILL_WRITE]);
+    expect(fixture.locks.size).toBe(0);
+    const stored = fixture.objects.get(TARGET_PATH)!(new Request(endpoint + TARGET_PATH));
+    expect(await (await stored).text()).toBe(BYTES);
+    expect(denied.stdout + denied.stderr + uploaded.stdout + uploaded.stderr)
+      .not.toMatch(/test-secret|wrong-signing-secret|fixture-session-token|ambient-token/);
   } finally {
     await fixture.close();
   }

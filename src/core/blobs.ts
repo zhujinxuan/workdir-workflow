@@ -42,6 +42,15 @@ export interface MirrorDescriptor {
   readonly osVolumeUuid?: string;
 }
 
+export type OnlineHddMirror = MirrorDescriptor & {
+  readonly kind: "hdd";
+  readonly online: true;
+  readonly mirrorRoot: string;
+  readonly mountRoot: string;
+};
+
+const RUSTFS_READ_ONLY = "RustFS mounts are read-only for mirror sync. Use `wpkg blob backfill <sha256>` to explicitly upload a verified blob to the configured managed store.";
+
 export interface MirrorSyncSummary {
   readonly onlineMirrorCount: number;
   readonly onlineMirrors: readonly string[];
@@ -281,7 +290,7 @@ export function storeSourceBlobBatch(
   files: readonly { readonly srcPath: string; readonly relPath: string }[],
   config: WpkgConfig | undefined,
   env: Readonly<Record<string, string | undefined>> = process.env,
-): { readonly sourceTree: TreeEntry[]; readonly newBlobCount: number; readonly onlineMirrors: readonly MirrorDescriptor[] } {
+): { readonly sourceTree: TreeEntry[]; readonly newBlobCount: number; readonly onlineMirrors: readonly OnlineHddMirror[] } {
   const cacheRoot = getBlobStoreRoot(workdirsRoot);
   assertCacheWritePaths(workdirsRoot, [cacheRoot]);
   let stagingDir: string | undefined;
@@ -300,7 +309,8 @@ export function storeSourceBlobBatch(
       return { srcPath, entry, blobPath };
     });
 
-    const onlineMirrors = config === undefined ? [] : discoverMirrors(config, env, workdirsRoot).filter((m) => m.online);
+    // Even a .keep probe can block on the RustFS mount; discover only HDDs for ingest.
+    const onlineMirrors = config === undefined ? [] : [...discoverHddMirrorCandidates(config, env, workdirsRoot)].filter(isOnlineHddMirror);
     assertCacheWritePaths(workdirsRoot, [...cachePaths.values()]);
     assertMirrorWritePaths(workdirsRoot, cachePaths.keys(), onlineMirrors);
     const scratchRoot = fs.realpathSync(os.tmpdir());
@@ -426,20 +436,28 @@ function splitScanDirsEnv(raw: string): string[] {
   return resolved;
 }
 
-function getCandidateMountRoots(env: Readonly<Record<string, string | undefined>>): SystemVolumeMount[] {
+function getCandidateMountRoots(
+  env: Readonly<Record<string, string | undefined>>,
+  rustFsRoots: readonly string[],
+): SystemVolumeMount[] {
   const configuredScanDirs = env.WPKG_MIRROR_SCAN_DIRS;
   const roots = configuredScanDirs === undefined ? undefined : splitScanDirsEnv(configuredScanDirs);
   if (roots?.length === 0) {
     return [];
   }
+  // Reject an overlapping OS volume by path alone, before querying it or reading its marker.
+  const disjointFromRustFs = (mountRoot: string) => !rustFsRoots.some((root) =>
+    pathContains(root, mountRoot) ||
+    pathContains(path.join(mountRoot, "wpkg-blobs"), root) ||
+    pathContains(path.join(mountRoot, "sha256"), root));
   try {
     if (process.platform === "darwin") {
-      return discoverSystemVolumes(roots ?? fs.readdirSync("/Volumes").map((name) => path.join("/Volumes", name)));
+      const macRoots = roots ?? fs.readdirSync("/Volumes").map((name) => path.join("/Volumes", name));
+      return discoverSystemVolumes(macRoots.filter(disjointFromRustFs));
     }
     const mounts = discoverSystemVolumes();
-    return roots === undefined
-      ? mounts
-      : mounts.filter(({ mountRoot }) => roots.some((root) => path.relative(mountRoot, root) === ""));
+    return mounts.filter(({ mountRoot }) => disjointFromRustFs(mountRoot) &&
+      (roots === undefined || roots.some((root) => path.relative(mountRoot, root) === "")));
   } catch {
     return [];
   }
@@ -548,6 +566,11 @@ function isIndependentMirrorRoot(cacheRoot: string, mirrorRoot: string): boolean
   }
 }
 
+function rustFsContentRoot(config: WpkgConfig): string {
+  const root = config.mirrors?.rustfsRoot ?? path.join(os.homedir(), "rustfs-mounted", "wpkg-blobs");
+  return path.resolve(expandHomePath(root));
+}
+
 export function discoverMirrors(
   config: WpkgConfig,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -565,9 +588,7 @@ export function* discoverMirrorCandidates(
   if (config.mirrors === undefined) return;
 
   // Priority 1: rustfs mount gated by .keep sentinel
-  const rawRustfsRoot =
-    config.mirrors.rustfsRoot ?? path.join(os.homedir(), "rustfs-mounted", "wpkg-blobs");
-  const rustfsRoot = path.resolve(expandHomePath(rawRustfsRoot));
+  const rustfsRoot = rustFsContentRoot(config);
 
   let rustfsOnline = false;
   let keepPath: string;
@@ -609,7 +630,11 @@ function* discoverHddMirrorCandidates(
 ): Generator<MirrorDescriptor> {
   const hdds = config.mirrors?.removableHdds ?? [];
   if (hdds.length > 0) {
-    const candidateMounts = getCandidateMountRoots(env);
+    const rustFsRoots = [rustFsContentRoot(config)];
+    const bindingRoot = config.blobRemote?.mountBinding?.root;
+    const absoluteRoot = bindingRoot === undefined ? undefined : absoluteBindingPath(bindingRoot);
+    if (absoluteRoot !== undefined) rustFsRoots.push(absoluteRoot);
+    const candidateMounts = getCandidateMountRoots(env, rustFsRoots);
     for (const hdd of hdds) {
       const mirror = matchConfiguredHdd(hdd, candidateMounts);
       yield mirror.mirrorRoot !== undefined && !isIndependentMirrorRoot(getBlobStoreRoot(workdirsRoot), mirror.mirrorRoot)
@@ -617,6 +642,10 @@ function* discoverHddMirrorCandidates(
         : mirror;
     }
   }
+}
+
+function isOnlineHddMirror(mirror: MirrorDescriptor): mirror is OnlineHddMirror {
+  return mirror.kind === "hdd" && mirror.online && mirror.mirrorRoot !== undefined && mirror.mountRoot !== undefined;
 }
 
 function inspectMirrorBlob(
@@ -661,14 +690,12 @@ function inspectMirrorBlob(
 function assertMirrorWritePaths(
   workdirsRoot: string,
   digests: Iterable<Sha256Prefixed>,
-  mirrors: readonly MirrorDescriptor[],
+  mirrors: readonly OnlineHddMirror[],
 ): void {
   const targets: string[] = [];
   for (const digest of digests) {
     for (const mirror of mirrors) {
-      if (mirror.mirrorRoot !== undefined) {
-        targets.push(getMirrorBlobPath(mirror.mirrorRoot, digest));
-      }
+      targets.push(getMirrorBlobPath(mirror.mirrorRoot, digest));
     }
   }
   assertNotFrozenLegacy(targets, workdirsRoot);
@@ -676,18 +703,10 @@ function assertMirrorWritePaths(
 
 function copyLocalBlobToMirror(
   workdirsRoot: string,
-  mirror: MirrorDescriptor,
+  mirror: OnlineHddMirror,
   sha256: Sha256Prefixed,
   size: number,
 ): "copied" | "skipped" {
-  if (!mirror.online || mirror.mirrorRoot === undefined) {
-    throw new WpkgError(
-      EXIT_PRECONDITION,
-      "MIRROR_OFFLINE",
-      `Mirror "${mirror.label}" is offline.`,
-      { mirrorId: mirror.id },
-    );
-  }
   const destPath = getMirrorBlobPath(mirror.mirrorRoot, sha256);
   const state = inspectMirrorBlob(workdirsRoot, mirror, sha256, size);
   if (state === "verified") {
@@ -740,7 +759,7 @@ function copyLocalBlobToMirror(
 export function syncManifestBlobsToMirrors(
   workdirsRoot: string,
   outputs: readonly TreeEntry[],
-  onlineMirrors: readonly MirrorDescriptor[],
+  onlineMirrors: readonly OnlineHddMirror[],
 ): MirrorSyncSummary {
   if (onlineMirrors.length === 0) {
     return {
@@ -750,7 +769,8 @@ export function syncManifestBlobsToMirrors(
       skippedCount: 0,
       bytesCopied: 0,
       advisories: [
-        "No blob mirrors are online; blobs stored locally only. Run `wpkg blob push` when a mirror is connected.",
+        "No independent removable HDD mirror is online; blobs stored locally only. Run `wpkg blob push` when an HDD mirror is connected.",
+        RUSTFS_READ_ONLY,
       ],
     };
   }
@@ -1001,7 +1021,7 @@ export function pushBlobs(options: {
   readonly config: WpkgConfig;
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
-}): BlobPushResult {
+}): BlobPushResult & { readonly advisories: readonly string[] } {
   const env = options.env ?? process.env;
   let scope: "global" | "project" | "case" = "global";
   let workdirsRoot = resolveWorkdirsRoot(options.config, options.cwd);
@@ -1014,13 +1034,13 @@ export function pushBlobs(options: {
     targetCases = resolved.caseDirs;
   }
 
-  const mirrors = discoverMirrors(options.config, env, workdirsRoot);
-  const onlineMirrors = mirrors.filter((m) => m.online);
+  const mirrors = [...discoverHddMirrorCandidates(options.config, env, workdirsRoot)];
+  const onlineMirrors = mirrors.filter(isOnlineHddMirror);
   if (onlineMirrors.length === 0) {
     throw new WpkgError(
       EXIT_PRECONDITION,
       "MIRROR_OFFLINE",
-      "No blob mirrors are currently online. Connect rustfs or a configured removable HDD mirror and retry.",
+      `No independent removable HDD mirror is online. Connect a configured HDD mirror and retry. ${RUSTFS_READ_ONLY}`,
       { mirrors },
     );
   }
@@ -1050,7 +1070,7 @@ export function pushBlobs(options: {
             throw new WpkgError(
               EXIT_PRECONDITION,
               "BLOB_NOT_LOCAL",
-              `Blob ${out.sha256} for ${pkg.dirName} (${out.path}) is neither in local .wpkg-blobs nor on an online mirror.`,
+              `Blob ${out.sha256} for ${pkg.dirName} (${out.path}) is neither in local .wpkg-blobs nor on an online removable HDD mirror. Pull it before pushing.`,
               { pkgId: pkg.manifest.pkg_id, sha256: out.sha256 },
             );
           }
@@ -1086,6 +1106,7 @@ export function pushBlobs(options: {
     copiedBlobs,
     skippedBlobs,
     bytesCopied,
+    advisories: [RUSTFS_READ_ONLY],
   };
 }
 

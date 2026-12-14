@@ -45,7 +45,7 @@ interface BlobRouteDeps {
 export function buildBlobRoutes(deps: BlobRouteDeps) {
   const pushCommand = buildCommand<GlobalFlags, [target?: string], WpkgContext>({
     docs: {
-      brief: "Push locally cached Source blobs missing on online mirrors",
+      brief: "Push locally cached Source blobs missing on online removable HDD mirrors",
     },
     parameters: {
       flags: SHARED_GLOBAL_FLAGS,
@@ -63,15 +63,16 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     async func(this: WpkgContext, _flags: GlobalFlags, target?: string) {
       await deps.runCommand(this, "blob push", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const result = pushBlobs({
+        const { advisories, ...result } = pushBlobs({
           config,
           cwd: this.cwd,
           env: this.env,
           ...(target !== undefined ? { target } : {}),
         });
+        this.advisories.push(...advisories);
         return {
           data: BlobPushResultSchema.parse(result),
-          humanText: `Pushed blobs (${result.scope}): scanned ${result.scannedBlobs} blob(s), copied ${result.copiedBlobs}, skipped ${result.skippedBlobs} across ${result.onlineMirrors.length} online mirror(s) [${result.onlineMirrors.join(", ")}]`,
+          humanText: `Pushed blobs (${result.scope}): scanned ${result.scannedBlobs} blob(s), copied ${result.copiedBlobs}, skipped ${result.skippedBlobs} across ${result.onlineMirrors.length} online removable HDD mirror(s) [${result.onlineMirrors.join(", ")}]`,
         };
       });
     },

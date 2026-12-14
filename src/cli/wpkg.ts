@@ -112,7 +112,7 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
       localOnly: {
         kind: "boolean",
         default: false,
-        brief: "Ingest locally without contacting mirrors (default: sync to online mirrors)",
+        brief: "Ingest locally without contacting mirrors (default: sync to online removable HDD mirrors)",
       },
     },
     positional: {

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AwsV4Signer } from "aws4fetch";
 import type { CliEnvelope } from "../../src/schemas/cli.ts";
 
 const ENTRY = path.resolve(import.meta.dir, "../../src/cli/wpkg.ts");
@@ -34,7 +35,7 @@ export async function conditionalBlobLock(locks: Map<string, string>, request: R
   return new Response(null, { status: 400 });
 }
 
-export function startBlobRemoteFixture(mutate?: TargetObject) {
+export function startBlobRemoteFixture(mutate?: TargetObject, sessionToken?: string) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "wpkg-blob-remote-"));
   const configPath = path.join(dir, "wpkg.config.json");
   const objects = new Map<string, TargetObject>();
@@ -42,7 +43,7 @@ export function startBlobRemoteFixture(mutate?: TargetObject) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
+    async fetch(request) {
       const url = new URL(request.url);
       const requestPath = url.pathname;
       requests.push({ method: request.method, path: requestPath });
@@ -52,7 +53,23 @@ export function startBlobRemoteFixture(mutate?: TargetObject) {
       if (!auth?.startsWith(`AWS4-HMAC-SHA256 Credential=${env.WPKG_TEST_S3_ACCESS}/`) ||
           !/Signature=[0-9a-f]{64}$/.test(auth) ||
           url.search !== (request.method === "PUT" && /\/sha256\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(requestPath) ? "?x-id=PutObject" : "") ||
-          request.headers.has("x-amz-security-token")) return new Response(null, { status: 403 });
+          (request.headers.get("x-amz-security-token") ?? undefined) !== sessionToken) return new Response(null, { status: 403 });
+      if (sessionToken !== undefined) {
+        const signed = /SignedHeaders=([^,]+),/.exec(auth)?.[1];
+        const datetime = request.headers.get("x-amz-date");
+        if (signed === undefined || datetime === null) return new Response(null, { status: 403 });
+        const headers = new Headers();
+        for (const name of signed.split(";")) {
+          const value = request.headers.get(name);
+          if (value === null) return new Response(null, { status: 403 });
+          headers.set(name, value);
+        }
+        const signer = new AwsV4Signer({
+          url: request.url, method: request.method, headers, datetime, sessionToken, allHeaders: true,
+          accessKeyId: env.WPKG_TEST_S3_ACCESS, secretAccessKey: env.WPKG_TEST_S3_SECRET, region: "us-east-1", service: "s3",
+        });
+        if (auth !== await signer.authHeader()) return new Response(null, { status: 403 });
+      }
       if (request.method !== "GET" && request.method !== "HEAD" && mutate !== undefined) return mutate(request);
       return objects.get(requestPath)?.(request) ?? new Response(null, { status: 404 });
     },

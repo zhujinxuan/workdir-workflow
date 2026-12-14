@@ -11,6 +11,7 @@ import { WpkgError } from "../src/core/exit.ts";
 import { jcsStringify } from "../src/core/jcs.ts";
 import { computePackageHashesAndId, hashDirectoryTree } from "../src/core/hash.ts";
 import { resolvePkgRef } from "../src/core/store.ts";
+import { createRemovableMirrorFixture } from "./fixtures/removable-mirror.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CLI_ENTRY = path.join(REPO_ROOT, "src", "cli", "wpkg.ts");
@@ -220,10 +221,9 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const cache = path.join(workdirsRoot, ".wpkg-blobs");
-    const mirror = path.join(tmp, "mirror");
-    const keep = path.join(tmp, ".keep");
-    fs.writeFileSync(keep, "");
-    const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: { rustfsRoot: mirror, rustfsKeepPath: keep } });
+    const hdd = createRemovableMirrorFixture(tmp);
+    const mirror = hdd.mountRoot;
+    const config = writeTempConfig(tmp, { defaultRoot: workdirsRoot, mirrors: hdd.mirrors });
     const caseDir = setupCase(tmp, "kangping", "preflight", config);
     const source = path.join(tmp, "source");
     fs.mkdirSync(source);
@@ -242,6 +242,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     fs.mkdirSync(scratch);
     const preload = path.join(tmp, "guard-os-temp.mjs");
     fs.writeFileSync(preload, `
+      import ${JSON.stringify(`./${path.basename(hdd.options.preload)}`)};
       import fs from "node:fs";
       import os from "node:os";
       import path from "node:path";
@@ -258,14 +259,14 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
 
     const result = runWpkg(
       ["pkg", "ingest", "blocked", "--from", source, "--case", caseDir, "--json", "--config", config],
-      { cwd: tmp, preload, env: { TEMP: scratch, TMP: scratch, TMPDIR: scratch } },
+      { ...hdd.options, preload, env: { ...hdd.options.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch } },
     );
     if (result.exitCode !== 2) throw new Error(`Expected freeze refusal (exit 2), got ${result.exitCode}: ${result.stdout}\n${result.stderr}`);
     expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
     expect(fs.readdirSync(scratch)).toEqual([]);
     expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
     expect(fs.readdirSync(path.join(target === "cache" ? cache : mirror, "sha256"))).toEqual([path.basename(shard)]);
-    expect(fs.existsSync(target === "cache" ? mirror : cache)).toBe(false);
+    expect(fs.existsSync(target === "cache" ? path.join(mirror, "sha256") : cache)).toBe(false);
     expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
   });
 

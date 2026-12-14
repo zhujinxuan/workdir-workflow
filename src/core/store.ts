@@ -16,8 +16,8 @@ import {
   storeVerifiedBlobSnapshot,
   syncManifestBlobsToMirrors,
   unlinkReadOnlySafe,
-  type MirrorDescriptor,
   type MirrorSyncSummary,
+  type OnlineHddMirror,
 } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
@@ -298,7 +298,7 @@ function finishSourceIngest(
   { sourceTree, newBlobCount, onlineMirrors }: {
     readonly sourceTree: TreeEntry[];
     readonly newBlobCount: number;
-    readonly onlineMirrors: readonly MirrorDescriptor[];
+    readonly onlineMirrors: readonly OnlineHddMirror[];
   },
   syncMirrors: boolean,
 ): IngestSourceResult {
