@@ -2,7 +2,6 @@ import { dlopen, FFIType } from "bun:ffi";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { z } from "zod";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import {
   DEFAULT_BLOB_CACHE_BUDGET_BYTES,
@@ -26,12 +25,9 @@ import {
   resolveCaseDir,
   resolvePkgRef,
 } from "./store-ref.ts";
+import { discoverSystemVolumes, type SystemVolumeMount } from "./system-volumes.ts";
 
 export const BLOBS_DIR_NAME = ".wpkg-blobs";
-
-const LinuxMountsSchema = z.object({
-  filesystems: z.array(z.object({ target: z.string(), uuid: z.string().nullable() }).strict()),
-}).strict();
 
 export interface MirrorDescriptor {
   readonly kind: "rustfs" | "hdd";
@@ -381,11 +377,6 @@ export function materializeBlobHardlink(
   }
 }
 
-interface CandidateMount {
-  readonly mountRoot: string;
-  readonly osVolumeUuid: string;
-}
-
 function splitScanDirsEnv(raw: string): string[] {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -411,69 +402,7 @@ function splitScanDirsEnv(raw: string): string[] {
   return resolved;
 }
 
-function discoverWindowsVolumeMounts(): CandidateMount[] {
-  const proc = Bun.spawnSync(["mountvol.exe"], { stdout: "pipe", stderr: "pipe" });
-  if (proc.exitCode !== 0) {
-    return [];
-  }
-  const mounts: CandidateMount[] = [];
-  let osVolumeUuid: string | undefined;
-  for (const line of proc.stdout.toString("utf8").split(/\r?\n/)) {
-    const text = line.trim();
-    const volume = /^\\\\\?\\Volume\{([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\}\\$/i.exec(text);
-    if (volume?.[1] !== undefined) {
-      osVolumeUuid = volume[1];
-    } else if (osVolumeUuid !== undefined && /^[A-Za-z]:\\/.test(text)) {
-      mounts.push({ mountRoot: path.resolve(text), osVolumeUuid });
-    } else {
-      osVolumeUuid = undefined;
-    }
-  }
-  return mounts;
-}
-
-function discoverLinuxVolumeMounts(): CandidateMount[] {
-  const proc = Bun.spawnSync(["findmnt", "--json", "--list", "--output", "TARGET,UUID"], {
-    stdout: "pipe", stderr: "pipe",
-  });
-  if (proc.exitCode !== 0) {
-    return [];
-  }
-  const parsed = LinuxMountsSchema.parse(JSON.parse(proc.stdout.toString("utf8")));
-  return parsed.filesystems.flatMap(({ target, uuid }) =>
-    uuid && path.isAbsolute(target) ? [{ mountRoot: path.resolve(target), osVolumeUuid: uuid }] : [],
-  );
-}
-
-function discoverMacVolumeMounts(roots: readonly string[]): CandidateMount[] {
-  const mounts: CandidateMount[] = [];
-  for (const mountRoot of roots) {
-    const disk = Bun.spawnSync(["/usr/sbin/diskutil", "info", "-plist", mountRoot], {
-      stdout: "pipe", stderr: "pipe",
-    });
-    if (disk.exitCode !== 0) {
-      continue;
-    }
-    const mount = Bun.spawnSync(["/usr/bin/plutil", "-extract", "MountPoint", "raw", "-o", "-", "-"], {
-      stdin: disk.stdout, stdout: "pipe", stderr: "pipe",
-    });
-    if (mount.exitCode !== 0 || mount.stdout.toString("utf8").trim() !== mountRoot) {
-      continue;
-    }
-    const uuid = Bun.spawnSync(["/usr/bin/plutil", "-extract", "VolumeUUID", "raw", "-o", "-", "-"], {
-      stdin: disk.stdout, stdout: "pipe", stderr: "pipe",
-    });
-    if (uuid.exitCode === 0) {
-      const osVolumeUuid = uuid.stdout.toString("utf8").trim();
-      if (osVolumeUuid) {
-        mounts.push({ mountRoot, osVolumeUuid });
-      }
-    }
-  }
-  return mounts;
-}
-
-function getCandidateMountRoots(env: Readonly<Record<string, string | undefined>>): CandidateMount[] {
+function getCandidateMountRoots(env: Readonly<Record<string, string | undefined>>): SystemVolumeMount[] {
   const configuredScanDirs = env.WPKG_MIRROR_SCAN_DIRS;
   const roots = configuredScanDirs === undefined ? undefined : splitScanDirsEnv(configuredScanDirs);
   if (roots?.length === 0) {
@@ -481,13 +410,9 @@ function getCandidateMountRoots(env: Readonly<Record<string, string | undefined>
   }
   try {
     if (process.platform === "darwin") {
-      return discoverMacVolumeMounts(roots ?? fs.readdirSync("/Volumes").map((name) => path.join("/Volumes", name)));
+      return discoverSystemVolumes(roots ?? fs.readdirSync("/Volumes").map((name) => path.join("/Volumes", name)));
     }
-    const mounts = process.platform === "win32"
-      ? discoverWindowsVolumeMounts()
-      : process.platform === "linux"
-        ? discoverLinuxVolumeMounts()
-        : [];
+    const mounts = discoverSystemVolumes();
     return roots === undefined
       ? mounts
       : mounts.filter(({ mountRoot }) => roots.some((root) => path.relative(mountRoot, root) === ""));
@@ -510,11 +435,11 @@ function resolveHddMirrorRoot(mountRoot: string): string {
 
 function matchConfiguredHdd(
   configured: RemovableHddMirror,
-  mounts: readonly CandidateMount[],
+  mounts: readonly SystemVolumeMount[],
 ): MirrorDescriptor {
   const targetUuid = configured.mirror_uuid.trim().toLowerCase();
   for (const mount of mounts) {
-    const osVolumeUuid = mount.osVolumeUuid.trim().toLowerCase();
+    const osVolumeUuid = mount.volume.id.trim().toLowerCase();
     if (osVolumeUuid !== targetUuid) {
       continue;
     }

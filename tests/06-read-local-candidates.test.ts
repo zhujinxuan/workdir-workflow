@@ -51,6 +51,8 @@ test("tries registered paths only on the named host, preserving ordered failure 
   const candidates = [
     { ...own, host: `${hostname()}-not-this-host`, path: "good.bin" },
     { ...own, root: "not-configured", path: "good.bin" },
+    { kind: "volume", host: `${hostname()}-not-this-host`, path: "good.bin",
+      volume: { kind: "windows-volume-guid", id: "2eca078d-5cbc-43d3-aff8-7e8511f60d0e" } },
     { ...own, path: "missing.bin" },
     { ...own, path: "wrong.bin" },
     { ...own, path: "good.bin" },
@@ -65,11 +67,12 @@ test("tries registered paths only on the named host, preserving ordered failure 
     }));
     const result = await fixture.run(["blob", "read", SHA256, "--size", "22", "--to", "received.bin"]);
     expect(result.envelope).toMatchObject({
-      ok: true, data: { location: candidates[4], attempts: [
+      ok: true, data: { location: candidates[5], attempts: [
         { location: candidates[0], status: "unavailable", reason: expect.stringMatching(/host/i) },
         { location: candidates[1], status: "invalid_location", reason: expect.stringMatching(/root/i) },
-        { location: candidates[2], status: "missing" },
-        { location: candidates[3], status: "corrupt", reason: expect.stringContaining("SHA-256 mismatch") },
+        { location: candidates[2], status: "invalid_location", reason: expect.stringContaining("not explicitly bound") },
+        { location: candidates[3], status: "missing" },
+        { location: candidates[4], status: "corrupt", reason: expect.stringContaining("SHA-256 mismatch") },
       ] },
     });
     expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
@@ -128,11 +131,17 @@ test("configured priority can stop at RustFS before opening already-present loca
       ...fixture.config,
       blobRemote: { ...fixture.config.blobRemote, order: ["managed", "mirrors", "locations", "cache", "shared"] },
     }));
-    const result = await fixture.run(["blob", "read", HEX, "--to", "received.bin"]);
-    expect(result.envelope).toMatchObject({ ok: true, data: {
+    const audit = auditLocal(fixture.dir, fixture.config.defaultRoot, fixture.configPath);
+    const result = await audit.run(["blob", "read", HEX, "--to", "received.bin"]);
+    expect(result).toMatchObject({ ok: true, data: {
       location: { kind: "store", store: "managed", path: BLOB_PATH }, attempts: [],
     } });
-    expect(fixture.requests).toEqual([{ method: "GET", path: objectPath }]);
+    const verified = await audit.run(["blob", "verify", HEX]);
+    expect(verified).toMatchObject({ ok: true, data: {
+      location: { kind: "store", store: "managed", path: BLOB_PATH }, attempts: [],
+    } });
+    expect(fixture.requests).toEqual([{ method: "GET", path: objectPath }, { method: "GET", path: objectPath }]);
+    expect(audit.events()).toEqual([]);
     expect(readFileSync(path.join(fixture.dir, "received.bin"), "utf8")).toBe(BYTES);
     expect(readFileSync(cached, "utf8")).toBe(BYTES);
   } finally {
@@ -177,11 +186,13 @@ function auditLocal(dir: string, root: string, configPath: string, denied?: stri
         return original(...args);
       };
     }
-    const exists = fsSync.existsSync;
-    fsSync.existsSync = (...args) => {
-      record("inspect", args[0]);
-      return exists(...args);
-    };
+    for (const method of ["existsSync", "statSync"]) {
+      const original = fsSync[method];
+      fsSync[method] = (...args) => {
+        record("inspect", args[0]);
+        return original(...args);
+      };
+    }
     for (const method of ["unlink", "rename", "writeFile", "rm", "mkdir", "chmod", "copyFile", "link"]) {
       const original = fs[method];
       fs[method] = (...args) => {

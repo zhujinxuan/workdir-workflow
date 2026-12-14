@@ -1,4 +1,4 @@
-import { constants, statSync } from "node:fs";
+import fsSync, { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -6,6 +6,7 @@ import { BLOB_SOURCE_ORDER, type BlobSource } from "../schemas/blob-remote.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import { hostBlobCandidate } from "./blob-host.ts";
 import { BlobSourceError, type BlobCandidate, type BlobQuery } from "./blob-read.ts";
+import { volumeBlobCandidate } from "./blob-volume.ts";
 import { discoverMirrorCandidates, expandHomePath, getBlobPath, getBlobStoreRoot, getMirrorBlobPath, resolveWorkdirsRoot } from "./blobs.ts";
 import { relativeWithin } from "./path-containment.ts";
 
@@ -38,7 +39,7 @@ export async function openLocalBlob(root: string, relativePath: string, sameDevi
         throw new BlobSourceError("invalid_location", "Blob path changed while being opened");
       }
       if (sameDeviceAs !== undefined && actual.dev !== (await fs.stat(sameDeviceAs, { bigint: true })).dev) {
-        throw new BlobSourceError("invalid_location", "Blob path is not on its configured mirror volume");
+        throw new BlobSourceError("invalid_location", "Blob path is not on its configured volume");
       }
       return Readable.toWeb(file.createReadStream());
     } catch (error) {
@@ -49,7 +50,9 @@ export async function openLocalBlob(root: string, relativePath: string, sameDevi
     if (error instanceof BlobSourceError) throw error;
     const code = error instanceof Error && "code" in error ? error.code : undefined;
     if (code === "ENOENT" || code === "ENOTDIR") throw new BlobSourceError("missing", "Local blob file or root not found");
-    if (code === "EACCES" || code === "EPERM") throw new BlobSourceError("forbidden", "Local filesystem refused read access");
+    if (code === "EACCES" || code === "EPERM") {
+      throw new BlobSourceError("forbidden", error instanceof Error ? error.message : "Local filesystem refused read access");
+    }
     if (code === "ELOOP") throw new BlobSourceError("invalid_location", "Blob path contains an unresolved link");
     throw new BlobSourceError("unavailable", `Could not open local blob${typeof code === "string" ? ` (${code})` : ""}`);
   }
@@ -61,7 +64,7 @@ function* cacheBlobCandidates(config: WpkgConfig, query: BlobQuery, cwd: string)
   try {
     // A machine with no cache has no cache candidate. A configured but inaccessible
     // cache still gets an attempt and its reason from the normal open path.
-    if (statSync(root, { throwIfNoEntry: false }) === undefined) return;
+    if (fsSync.statSync(root, { throwIfNoEntry: false }) === undefined) return;
   } catch {
     // Report the actual failure at open time.
   }
@@ -92,8 +95,13 @@ function* registeredBlobCandidates(config: WpkgConfig, query: BlobQuery, cwd: st
   const remote = config.blobRemote;
   const locations = remote?.locations?.[query.sha256.slice("sha256:".length)];
   for (const location of locations ?? []) {
-    yield hostBlobCandidate(location, remote?.roots, (root, relative) =>
-      openLocalBlob(path.resolve(cwd, expandHomePath(root)), relative));
+    if (location.kind === "host") {
+      yield hostBlobCandidate(location, remote?.roots, (root, relative) =>
+        openLocalBlob(path.resolve(cwd, expandHomePath(root)), relative));
+    } else {
+      yield volumeBlobCandidate(location, remote?.volumeBindings, (root, relative) =>
+        openLocalBlob(root, relative, root));
+    }
   }
 }
 

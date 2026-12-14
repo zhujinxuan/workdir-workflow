@@ -1,12 +1,13 @@
 import { z } from "zod";
 import { HostBlobLocationSchema } from "./blob-host.ts";
+import { VolumeBindingSchema, VolumeBlobLocationSchema } from "./blob-volume.ts";
 
 const StoreIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "Expected a RustFS store id");
 const EnvNameSchema = z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "Expected an environment variable name");
 
 // S3 keys use literal slash-separated segments, not URL-decoded paths.
 const ObjectPathSchema = z.string().refine(value =>
-  !/[\\\x00-\x1f\x7f]/.test(value) && !/^[a-zA-Z]:/.test(value) &&
+  value.isWellFormed() && !/[\\\x00-\x1f\x7f]/.test(value) && !/^[a-zA-Z]:/.test(value) &&
   value.split("/").every(part => part !== "" && part !== "." && part !== ".."),
   "Expected an exact relative object path without empty or traversal segments",
 );
@@ -14,7 +15,7 @@ const ObjectPathSchema = z.string().refine(value =>
 export const StoreBlobLocationSchema = z.object({
   kind: z.literal("store"),
   store: StoreIdSchema,
-  path: ObjectPathSchema,
+  path: ObjectPathSchema.refine(value => !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value), "Expected a relative object path, not a URL"),
 }).strict();
 
 export type StoreBlobLocation = z.infer<typeof StoreBlobLocationSchema>;
@@ -42,7 +43,9 @@ export const BlobRemoteConfigSchema = z.object({
     prefix: ObjectPathSchema.optional(),
   }).strict()),
   roots: z.record(z.string().min(1), z.string().min(1)).optional(),
-  locations: z.record(z.string().regex(/^[0-9a-f]{64}$/), z.array(HostBlobLocationSchema)).optional(),
+  locations: z.record(z.string().regex(/^[0-9a-f]{64}$/),
+    z.array(z.discriminatedUnion("kind", [HostBlobLocationSchema, VolumeBlobLocationSchema]))).optional(),
+  volumeBindings: z.array(VolumeBindingSchema).optional(),
   order: z.array(z.enum(BLOB_SOURCE_ORDER)).length(BLOB_SOURCE_ORDER.length)
     .refine(order => new Set(order).size === BLOB_SOURCE_ORDER.length, "List each blob source exactly once").optional(),
 }).strict().refine(config => Object.hasOwn(config.stores, config.managedStore), {

@@ -2,6 +2,7 @@ import { lstat, mkdtemp, open, realpath, rm, type FileHandle } from "node:fs/pro
 import path from "node:path";
 import type { HostBlobLocation } from "../schemas/blob-host.ts";
 import type { StoreBlobLocation } from "../schemas/blob-remote.ts";
+import type { VolumeBlobLocation } from "../schemas/blob-volume.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import { Sha256PrefixedSchema, type Sha256Prefixed } from "../schemas/package.ts";
 import { publishArchiveNoReplace } from "./archive-publication.ts";
@@ -26,11 +27,12 @@ export function parseBlobQuery(digest: string, sizeFlag?: string): BlobQuery {
   return { sha256: parsed.data, size };
 }
 
-export type BlobLocation = StoreBlobLocation | HostBlobLocation |
+export type BlobLocation = StoreBlobLocation | HostBlobLocation | VolumeBlobLocation |
   { readonly kind: "cache"; readonly path: string } |
   { readonly kind: "mirror"; readonly mirror: string; readonly path: string };
 export interface BlobCandidate {
   readonly location: BlobLocation;
+  readonly size?: number;
   readonly open: () => Promise<ReadableStream<Uint8Array>>;
 }
 
@@ -52,6 +54,7 @@ export function describeBlobLocation(location: BlobLocation): string {
     case "cache": return `cache:${location.path}`;
     case "mirror": return `mirror:${location.mirror}:${location.path}`;
     case "host": return `host:${location.host}:${location.root}:${location.path}`;
+    case "volume": return `${location.host}:${location.volume.kind}:${location.volume.id}:${location.path}`;
   }
 }
 
@@ -130,6 +133,9 @@ async function consumeCandidate(query: BlobQuery, candidate: BlobCandidate, stag
   }
   if (actual !== query.sha256) {
     throw new BlobSourceError("corrupt", `SHA-256 mismatch: expected ${query.sha256}, read ${actual}`);
+  }
+  if (candidate.size !== undefined && size !== candidate.size) {
+    throw new BlobSourceError("corrupt", `Shared location record size mismatch: expected ${candidate.size} bytes, read ${size}`);
   }
   return size;
 }
