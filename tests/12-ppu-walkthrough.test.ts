@@ -6,6 +6,7 @@ import path from "node:path";
 import { inflateSync } from "node:zlib";
 import YAML from "yaml";
 import { z } from "zod";
+import { BlobPruneResultSchema } from "../src/schemas/blob.ts";
 import { CliEnvelopeSchema, type WpkgExitCode } from "../src/schemas/cli.ts";
 import {
   AttachVerifyResultSchema, DeliverResultSchema, DeliveryYamlSchema, DispatchResultSchema,
@@ -49,12 +50,6 @@ const IngestSchema = z.object({
     onlineMirrorCount: z.number().int(), onlineMirrors: z.array(z.string()), copiedCount: z.number().int(),
     skippedCount: z.number().int(), bytesCopied: z.number().int(), advisories: z.array(z.string()),
   }).strict().optional(),
-}).strict();
-const PruneSchema = z.object({
-  status: z.enum(["within-budget", "pruned", "partial"]), workdirsRoot: z.string(), caseDir: z.string().optional(),
-  budgetBytes: z.number(), initialBytes: z.number(), remainingBytes: z.number(), evictedBlobs: z.number().int(),
-  evictedBytes: z.number(), unlinkedHardlinks: z.number().int(), blockedUnmirroredCount: z.number().int(),
-  dehydratedPackages: z.array(z.string()), advisories: z.array(z.string()),
 }).strict();
 
 function walk(file: string, visit: (file: string, stat: fs.Stats) => void): void {
@@ -370,8 +365,24 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
   const timelinePath = path.join(f.projectDir, "registry", "timeline.md");
   fs.writeFileSync(timelinePath, `## 2026-11-30 — Compare loss policies\n\nReviewed [baseline](../deliveries/${baselineDelivery.folderName}) and [delivery:${production.folderName}].\n`);
 
-  const prune = () => PruneSchema.parse(f.command(f.root, ["blob", "prune", "--budget", "0B"]).data);
-  expect(prune()).toMatchObject({ status: "pruned", evictedBlobs: fileCount, unlinkedHardlinks: 2 * fileCount, remainingBytes: 0 });
+  const prune = (budget = 0) => BlobPruneResultSchema.parse(f.command(f.root, ["blob", "prune", "--budget", `${budget}B`]).data);
+  const pinnedBytes = source.manifest.outputs.reduce((total, output) => total + output.size, 0);
+  expect(prune()).toMatchObject({
+    status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0,
+    protectedBlobCount: fileCount, protectedBytes: pinnedBytes, overBudgetBytes: pinnedBytes,
+  });
+  for (const pkg of storedSources) {
+    for (const [file, bytes] of Object.entries(INPUTS)) expect(read(out(pkg, file))).toBe(bytes);
+  }
+
+  const calibration = path.join(f.root, "calibration.txt");
+  fs.writeFileSync(calibration, "alternate official calibration\n");
+  const alternate = IngestSchema.parse(f.command(a.caseDir, ["pkg", "ingest", "calibration", "--from", calibration]).data);
+  const alternateBytes = fs.statSync(calibration).size;
+  f.projectCommand("slot", "set", "n18", alternate.pkgId, "--note", "Use official calibration while reviewing the N18 baseline");
+  expect(prune(alternateBytes)).toMatchObject({
+    status: "pruned", evictedBlobs: fileCount, unlinkedHardlinks: 2 * fileCount, remainingBytes: alternateBytes,
+  });
   function expectDehydrated(pkg: { storeDir: string }) {
     for (const name of Object.keys(INPUTS)) expect(fs.existsSync(out(pkg, name))).toBe(false);
   }
@@ -387,7 +398,8 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
   for (const [file, data] of Object.entries(INPUTS)) expect(read(out(copiedSource, file))).toBe(data);
   expectDehydrated(source);
   expect(f.seal(replay)).toMatchObject({ status: "reused", pkgId: gross.pkgId });
-  expect(prune()).toMatchObject({ status: "pruned", evictedBlobs: fileCount, unlinkedHardlinks: fileCount });
+  expect(prune(alternateBytes)).toMatchObject({ status: "pruned", evictedBlobs: fileCount, unlinkedHardlinks: fileCount });
+  f.projectCommand("slot", "set", "n18", base.pkgId, "--note", "N18 baseline restored after review");
   storedSources.forEach(expectDehydrated);
 
   // The Viewer's isolated worker can read a warm mount without inheriting fake OS volume discovery.
