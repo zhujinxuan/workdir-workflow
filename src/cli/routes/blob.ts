@@ -1,4 +1,5 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
+import { backfillManagedBlob } from "../../core/blob-backfill.ts";
 import { localBlobCandidates } from "../../core/blob-local.ts";
 import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { requireBlobRemote } from "../../core/blob-remote.ts";
@@ -267,6 +268,28 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
   });
 
+  const backfillCommand = buildCommand<BlobDigestFlags, [digest: string], WpkgContext>({
+    docs: { brief: "Conditionally upload a verified local Source blob to RustFS without replacing an existing object" },
+    parameters: {
+      flags: { ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag },
+      positional: digestPositional,
+    },
+    async func(this: WpkgContext, flags, digest) {
+      await deps.runCommand(this, "blob backfill", async () => {
+        const query = parseBlobQuery(digest, flags.size);
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const data = await backfillManagedBlob(config, this.env, this.cwd, query);
+        const address = `${data.sha256} at ${describeBlobLocation(data.location)} (${data.checkedAt})`;
+        const text = data.status === "uploaded_unverified"
+          ? `Uploaded ${address} from ${describeBlobLocation(data.source)}; not read back or verified on RustFS.`
+          : data.status === "already_verified"
+            ? `Verified existing RustFS object ${address}; nothing uploaded.`
+            : `Skipped ${address}: ${data.reason}`;
+        return { data, humanText: text };
+      });
+    },
+  });
+
   return buildRouteMap({
     routes: {
       push: pushCommand,
@@ -277,6 +300,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       verify: verifyCommand,
       register: buildBlobRegisterCommand(deps.runCommand),
       preview: previewCommand,
+      backfill: backfillCommand,
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
   });

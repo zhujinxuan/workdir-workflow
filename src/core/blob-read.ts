@@ -1,5 +1,6 @@
 import { lstat, mkdtemp, open, realpath, rm, type FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import type { HostBlobLocation } from "../schemas/blob-host.ts";
 import type { StoreBlobLocation } from "../schemas/blob-remote.ts";
 import type { VolumeBlobLocation } from "../schemas/blob-volume.ts";
@@ -39,6 +40,18 @@ export interface BlobCandidate {
 export class BlobSourceError extends Error {
   constructor(readonly status: "missing" | "forbidden" | "unavailable" | "invalid_location" | "corrupt" | "read_error", reason: string) {
     super(reason);
+  }
+}
+
+export class BlobNotVerifiedError extends WpkgError {
+  constructor(query: BlobQuery, readonly attempts: readonly BlobReadFailure[]) {
+    const checkedAt = new Date().toISOString();
+    const exitCode = attempts.some(attempt => attempt.status === "corrupt" || attempt.status === "read_error")
+      ? EXIT_IO_OR_CORRUPT : EXIT_PRECONDITION;
+    const reasons = attempts.map(attempt => `${describeBlobLocation(attempt.location)}: ${attempt.reason}`).join("; ");
+    super(exitCode, "BLOB_NOT_VERIFIED",
+      `${query.sha256} was not verified at ${checkedAt}: ${reasons || "no eligible candidates"}.`,
+      { sha256: query.sha256, status: "not_verified", checkedAt, attempts });
   }
 }
 
@@ -140,46 +153,71 @@ async function consumeCandidate(query: BlobQuery, candidate: BlobCandidate, stag
   return size;
 }
 
+interface VerifiedBlobCandidate {
+  readonly sha256: BlobQuery["sha256"];
+  readonly status: "verified";
+  readonly location: BlobLocation;
+  readonly checkedAt: string;
+  readonly size: number;
+  readonly attempts: readonly BlobReadFailure[];
+}
+
+async function findVerifiedBlobCandidate(
+  query: BlobQuery,
+  candidates: Iterable<BlobCandidate> | AsyncIterable<BlobCandidate>,
+  staged?: string,
+): Promise<VerifiedBlobCandidate> {
+  const attempts: BlobReadFailure[] = [];
+  for await (const candidate of candidates) {
+    const file = staged === undefined ? undefined : await open(staged, "w", 0o600);
+    try {
+      const size = await consumeCandidate(query, candidate, file);
+      return {
+        sha256: query.sha256, status: "verified", location: candidate.location,
+        checkedAt: new Date().toISOString(), size, attempts,
+      };
+    } catch (error) {
+      if (!(error instanceof BlobSourceError)) throw error;
+      attempts.push({ location: candidate.location, status: error.status, reason: error.message });
+    } finally {
+      await file?.close();
+    }
+  }
+  throw new BlobNotVerifiedError(query, attempts);
+}
+
+/** Stage and verify the same bytes before use, then discard the private snapshot on any outcome. */
+export async function withVerifiedBlobSnapshot<T>(
+  query: BlobQuery,
+  candidates: Iterable<BlobCandidate>,
+  use: (staged: string, result: VerifiedBlobCandidate) => Promise<T>,
+): Promise<T> {
+  const stageDir = await mkdtemp(path.join(tmpdir(), "wpkg-blob-backfill-"));
+  const staged = path.join(stageDir, "blob");
+  try {
+    const result = await findVerifiedBlobCandidate(query, candidates, staged);
+    return await use(staged, result);
+  } finally {
+    await rm(stageDir, { recursive: true, force: true });
+  }
+}
+
 /** Lazily attempt ordered candidates; only matching bytes may be published. Omit output to verify without writing. */
 export async function readBlobCandidates(
   query: BlobQuery,
   candidates: Iterable<BlobCandidate> | AsyncIterable<BlobCandidate>,
   output?: { readonly destination: string; readonly cwd: string },
 ) {
-  const attempts: BlobReadFailure[] = [];
   const destination = output === undefined ? undefined : await prepareDestination(output.destination, output.cwd);
   const stageDir = destination === undefined ? undefined : await mkdtemp(path.join(path.dirname(destination), ".wpkg-blob-read-"));
   const staged = stageDir === undefined ? undefined : path.join(stageDir, "blob");
   try {
-    for await (const candidate of candidates) {
-      const file = staged === undefined ? undefined : await open(staged, "w", 0o600);
-      let size: number;
-      try {
-        size = await consumeCandidate(query, candidate, file);
-      } catch (error) {
-        if (!(error instanceof BlobSourceError)) throw error;
-        attempts.push({ location: candidate.location, status: error.status, reason: error.message });
-        continue;
-      } finally {
-        await file?.close();
-      }
-      if (staged !== undefined && destination !== undefined && !publishArchiveNoReplace(staged, destination)) {
-        throw destinationExists(destination);
-      }
-      return {
-        sha256: query.sha256, status: "verified" as const, location: candidate.location,
-        checkedAt: new Date().toISOString(), size, attempts,
-        ...(destination === undefined ? {} : { destination }),
-      };
+    const result = await findVerifiedBlobCandidate(query, candidates, staged);
+    if (staged !== undefined && destination !== undefined && !publishArchiveNoReplace(staged, destination)) {
+      throw destinationExists(destination);
     }
+    return { ...result, ...(destination === undefined ? {} : { destination }) };
   } finally {
     if (stageDir !== undefined) await rm(stageDir, { recursive: true, force: true });
   }
-  const checkedAt = new Date().toISOString();
-  const exitCode = attempts.some(attempt => attempt.status === "corrupt" || attempt.status === "read_error")
-    ? EXIT_IO_OR_CORRUPT : EXIT_PRECONDITION;
-  const reasons = attempts.map(attempt => `${describeBlobLocation(attempt.location)}: ${attempt.reason}`).join("; ");
-  throw new WpkgError(exitCode, "BLOB_NOT_VERIFIED",
-    `${query.sha256} was not verified at ${checkedAt}: ${reasons || "no eligible candidates"}.`,
-    { sha256: query.sha256, status: "not_verified", checkedAt, attempts });
 }
