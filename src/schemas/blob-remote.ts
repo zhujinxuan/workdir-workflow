@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { VolumeBindingSchema, VolumeBlobLocationSchema } from "./blob-volume.ts";
 
 const StoreIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "Expected a RustFS store id");
 const EnvNameSchema = z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "Expected an environment variable name");
@@ -37,6 +38,8 @@ export const BlobRemoteConfigSchema = z.object({
     bucket: z.string().regex(/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/, "Expected a RustFS bucket name"),
     prefix: ObjectPathSchema.optional(),
   }).strict()),
+  locations: z.record(z.string().regex(/^[0-9a-f]{64}$/), z.array(VolumeBlobLocationSchema)).optional(),
+  volumeBindings: z.array(VolumeBindingSchema).optional(),
 }).strict().refine(config => Object.hasOwn(config.stores, config.managedStore), {
   path: ["managedStore"], message: "Must name a configured RustFS store",
 });
