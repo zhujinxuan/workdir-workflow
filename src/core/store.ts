@@ -13,8 +13,10 @@ import {
   resolveWorkdirsRoot,
   storeBlobFromFile,
   storeSourceBlobBatch,
+  storeVerifiedBlobSnapshot,
   syncManifestBlobsToMirrors,
   unlinkReadOnlySafe,
+  type MirrorDescriptor,
   type MirrorSyncSummary,
 } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
@@ -74,13 +76,16 @@ export {
   type ResolvedPackageRef,
 };
 
-export interface IngestSourceInput {
+interface SourceIngestTarget {
   readonly slug: string;
-  readonly fromPath: string;
   readonly caseOption?: string;
   readonly title?: string;
-  readonly localOnly?: boolean;
   readonly cwd: string;
+}
+
+export interface IngestSourceInput extends SourceIngestTarget {
+  readonly fromPath: string;
+  readonly localOnly?: boolean;
   readonly config?: WpkgConfig;
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
@@ -234,24 +239,68 @@ export function removeTreeForce(targetDir: string): void {
   }
 }
 
-export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResult {
+interface ResolvedSourceIngestTarget {
+  readonly slug: string;
+  readonly caseDir: string;
+  readonly storeDir: string;
+  readonly workdirsRoot: string;
+}
+
+function resolveSourceIngestTarget(input: SourceIngestTarget, fromAbs?: string): ResolvedSourceIngestTarget {
   const slug = assertValidSlug(input.slug);
-  const fromAbs = path.resolve(input.cwd, input.fromPath);
   const frozenCheckTargets = [
-    fromAbs,
+    ...(fromAbs === undefined ? [] : [fromAbs]),
     ...(input.caseOption !== undefined ? [path.resolve(input.cwd, input.caseOption)] : []),
   ];
   assertNotFrozenLegacy(frozenCheckTargets, input.cwd);
-
   const caseDir = resolveCaseDir(input.caseOption, input.cwd);
   const storeDir = path.join(caseDir, "store");
   const workdirsRoot = path.resolve(caseDir, "..", "..");
+  return { slug, caseDir, storeDir, workdirsRoot };
+}
+
+export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResult {
+  const fromAbs = path.resolve(input.cwd, input.fromPath);
+  const target = resolveSourceIngestTarget(input, fromAbs);
 
   const sourceFiles = collectSourceFiles(fromAbs);
   const mirrorConfig = input.localOnly ? undefined : input.config;
-  const { sourceTree, newBlobCount, onlineMirrors } =
-    storeSourceBlobBatch(workdirsRoot, sourceFiles, mirrorConfig, input.env);
+  const blobs = storeSourceBlobBatch(target.workdirsRoot, sourceFiles, mirrorConfig, input.env);
+  return finishSourceIngest(target, fromAbs, input.title, blobs, mirrorConfig !== undefined);
+}
 
+/** Ingest the verified stream into the local CAS without reopening the remote source or syncing mirrors. */
+export async function ingestVerifiedSource<T extends Pick<TreeEntry, "sha256" | "size">>(
+  input: SourceIngestTarget,
+  outputName: string,
+  source: string,
+  fillSnapshot: (snapshot: string) => Promise<T>,
+) {
+  if (!outputName || outputName === "." || outputName === ".." || /[\\/\x00-\x1f\x7f]/.test(outputName) ||
+      (process.platform === "win32" && (/[<>:"|?*]|[ .]$/.test(outputName) || /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(outputName)))) {
+    throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_SOURCE_PATH", "The archive object's basename cannot be used as a local Source filename.");
+  }
+  const target = resolveSourceIngestTarget(input);
+  const { verified, alreadyExisted } = await storeVerifiedBlobSnapshot(target.workdirsRoot, fillSnapshot);
+  const ingest = finishSourceIngest(target, source, input.title, {
+    sourceTree: [{ path: outputName, sha256: verified.sha256, size: verified.size }],
+    newBlobCount: alreadyExisted ? 0 : 1,
+    onlineMirrors: [],
+  }, false);
+  return { verified, ingest };
+}
+
+function finishSourceIngest(
+  { slug, caseDir, storeDir, workdirsRoot }: ResolvedSourceIngestTarget,
+  fromAbs: string,
+  title: string | undefined,
+  { sourceTree, newBlobCount, onlineMirrors }: {
+    readonly sourceTree: TreeEntry[];
+    readonly newBlobCount: number;
+    readonly onlineMirrors: readonly MirrorDescriptor[];
+  },
+  syncMirrors: boolean,
+): IngestSourceResult {
   const spec = SpecYamlSchema.parse({
     schema: "workdir-pkg-spec/v5",
     role: "source",
@@ -290,7 +339,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   if (alloc.existingMatchPath !== undefined) {
     const existingManifest = readStoreManifest(alloc.existingMatchPath);
     const mirrorSync =
-      mirrorConfig !== undefined
+      syncMirrors
         ? syncManifestBlobsToMirrors(workdirsRoot, sourceTree, onlineMirrors)
         : undefined;
     return {
@@ -320,8 +369,8 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
       materializeBlobHardlink(getBlobPath(workdirsRoot, entry.sha256), path.join(stagingOutDir, entry.path));
     }
 
-    if (input.title !== undefined && input.title.trim().length > 0) {
-      fs.writeFileSync(path.join(stagingDir, "README.md"), `# ${input.title.trim()}\n`, "utf8");
+    if (title !== undefined && title.trim().length > 0) {
+      fs.writeFileSync(path.join(stagingDir, "README.md"), `# ${title.trim()}\n`, "utf8");
     }
 
     const rawManifest: PackageManifest = {
@@ -363,7 +412,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   }
 
   const mirrorSync =
-    mirrorConfig !== undefined
+    syncMirrors
       ? syncManifestBlobsToMirrors(workdirsRoot, manifest.outputs, onlineMirrors)
       : undefined;
 

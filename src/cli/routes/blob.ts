@@ -6,6 +6,7 @@ import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blob
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
+import { buildBlobRegisterCommand } from "./blob-register.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
@@ -244,6 +245,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       status: statusCommand,
       read: readCommand,
       verify: verifyCommand,
+      register: buildBlobRegisterCommand(deps.runCommand),
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
   });
