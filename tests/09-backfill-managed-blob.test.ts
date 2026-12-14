@@ -270,3 +270,18 @@ test("an empty blob survives a separate denied upload, and retry targets only th
     await fixture.close();
   }
 });
+
+test("requires rclone with conditional PUT support before trying to upload", async () => {
+  const fixture = writableFixture();
+  try {
+    setupMirror(fixture);
+    const result = await fixture.run(["blob", "backfill", SHA256], { PATH: fixture.dir });
+    expect(result.envelope).toMatchObject({ ok: false, exitCode: 3, error: {
+      code: "BLOB_BACKFILL_RCLONE_UNSUPPORTED", message: expect.stringContaining("rclone v1.72.0 or newer"),
+      details: { sha256: SHA256, location: TARGET, status: "rclone_unsupported" },
+    } });
+    expect(fixture.requests).toEqual(INSPECTION);
+  } finally {
+    await fixture.close();
+  }
+});

@@ -9,17 +9,35 @@ import { WpkgError } from "./exit.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-async function uploadSnapshot(remote: BlobRemoteConfig, env: Env, location: StoreBlobLocation, staged: string, size: number) {
+const NO_RCLONE_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
+
+function findConditionalRclone(env: Env) {
   const executable = Bun.which("rclone");
-  if (executable === null) return "rclone was not found on PATH";
+  if (executable === null) return;
+  try {
+    const result = Bun.spawnSync([executable, "version", "--config", NO_RCLONE_CONFIG], {
+      stdin: "ignore", stdout: "pipe", stderr: "ignore",
+      env: process.platform === "win32" && env.SystemRoot ? { SystemRoot: env.SystemRoot } : {},
+    });
+    const version = /^rclone v(\S+)/.exec(result.stdout.toString())?.[1];
+    // Before v1.72, rclone could accept --header-upload but omit If-None-Match from S3 PUTs.
+    if (result.exitCode === 0 && version !== undefined && Bun.semver.satisfies(version, ">=1.72.0")) return executable;
+  } catch {
+    // Treat an unreadable version as unsupported, without exposing subprocess output.
+  }
+}
+
+async function uploadSnapshot(executable: string, remote: BlobRemoteConfig, env: Env, location: StoreBlobLocation, staged: string, size: number) {
   const { bucket, key } = resolveRustFsObject(remote, location);
   const { accessKeyId, secretAccessKey, sessionToken } = resolveRustFsCredentials(remote, env);
   // A single conditional PUT is required. Multipart completion would not carry the creation precondition.
   const args = [executable, "rcat", `:s3:${bucket}/${key}`, "--size", String(size),
-    "--config", process.platform === "win32" ? "NUL" : "/dev/null",
+    "--config", NO_RCLONE_CONFIG,
     "--s3-provider", "Other", "--s3-endpoint", remote.endpoint, "--s3-region", remote.region,
     "--s3-force-path-style", "--s3-encoding", "None", "--s3-no-check-bucket", "--s3-no-head", "--s3-no-head-object",
     "--s3-use-multipart-uploads=false", "--s3-use-presigned-request=false", "--header-upload", "If-None-Match: *",
+    // rcat versions that check an upload can delete it on mismatch. Keep verification in wpkg.
+    "--ignore-size", "--ignore-checksum",
     "--retries", "1", "--low-level-retries", "1"];
   // Supply only what this transfer needs. Never surface rclone's output, which may include server-provided text.
   try {
@@ -69,12 +87,19 @@ export async function backfillManagedBlob(config: WpkgConfig, env: Env, cwd: str
   const remote = requireBlobRemote(config.blobRemote);
   const initial = await checkDestination(remote, env, query);
   if (initial.status !== "absent") return initial;
+  const executable = findConditionalRclone(env);
+  if (executable === undefined) {
+    const reason = "rclone v1.72.0 or newer is required on PATH for conditional S3 uploads";
+    throw new WpkgError(EXIT_PRECONDITION, "BLOB_BACKFILL_RCLONE_UNSUPPORTED",
+      `Cannot backfill ${query.sha256} at ${describeBlobLocation(initial.location)} (${initial.checkedAt}): ${reason}.`,
+      { ...initial, status: "rclone_unsupported", reason });
+  }
   try {
     return await withVerifiedBlobSnapshot(query, localBlobCandidates(config, query, cwd, env), async (staged, source) => {
       // Registration and managed object state may have changed while we read the local source.
       const current = await checkDestination(remote, env, query);
       if (current.status !== "absent") return current;
-      const failure = await uploadSnapshot(remote, env, current.location, staged, source.size);
+      const failure = await uploadSnapshot(executable, remote, env, current.location, staged, source.size);
       if (failure === undefined) {
         return {
           sha256: query.sha256, status: "uploaded_unverified" as const, location: current.location,
