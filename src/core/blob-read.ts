@@ -28,6 +28,7 @@ export function parseBlobQuery(digest: string, sizeFlag?: string): BlobQuery {
 export type BlobLocation = StoreBlobLocation;
 export interface BlobCandidate {
   readonly location: BlobLocation;
+  readonly size?: number;
   readonly open: () => Promise<ReadableStream<Uint8Array>>;
 }
 
@@ -122,6 +123,9 @@ async function consumeCandidate(query: BlobQuery, candidate: BlobCandidate, stag
   }
   if (actual !== query.sha256) {
     throw new BlobSourceError("corrupt", `SHA-256 mismatch: expected ${query.sha256}, read ${actual}`);
+  }
+  if (candidate.size !== undefined && size !== candidate.size) {
+    throw new BlobSourceError("corrupt", `Shared location record size mismatch: expected ${candidate.size} bytes, read ${size}`);
   }
   return size;
 }
