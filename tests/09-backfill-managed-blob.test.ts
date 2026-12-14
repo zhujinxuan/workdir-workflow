@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { conditionalBlobLock, startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
@@ -87,6 +88,262 @@ test("backfills a missing managed blob from an online legacy mirror without clai
     await fixture.close();
   }
 });
+
+test("concurrent enqueue receipts do not contact RustFS and detached work does not wait on its read-back", async () => {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = writableFixture(request => {
+    if (request.method === "DELETE" && new URL(request.url).pathname === LOCK_PATH && fixture.objects.has(TARGET_PATH)) {
+      fixture.objects.set(TARGET_PATH, async request => {
+        if (request.method === "GET") {
+          reading.resolve();
+          await release.promise;
+        }
+        return new Response(request.method === "HEAD" ? null : BYTES);
+      });
+    }
+  });
+  try {
+    putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    const args = [...BACKFILL_ARGS, "--enqueue", "--size", "22"];
+    const results = await Promise.all([fixture.run(args), fixture.run(args)]);
+    for (const { envelope } of results) expect(envelope.ok).toBe(true);
+    const receiptSchema = z.object({
+      received: z.literal(true), state: z.literal("pending"), taskId: z.string().min(1), reused: z.boolean(),
+    });
+    const receipts = results.map(result => receiptSchema.parse(result.envelope.data));
+    const [first, second] = receipts;
+    const taskId = first!.taskId;
+    expect(second!.taskId).toBe(taskId);
+    expect(receipts.map(receipt => receipt.reused).sort()).toEqual([false, true]);
+    expect(fixture.requests).toEqual([]);
+
+    // Hold the actual target read open. A worker inheriting the launching CLI's
+    // pipes would prevent fixture.run() from returning while that read waits.
+    const worker = await fixture.run(["blob", "work", "--background"]);
+    expect(worker.envelope).toMatchObject({ ok: true, data: { state: "started" } });
+    await reading.promise;
+    const during = await fixture.run(args);
+    expect(during.envelope).toMatchObject({
+      ok: true, data: { taskId, state: "uploaded_unverified", reused: true },
+    });
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { state: "busy" } });
+    release.resolve();
+    for (;;) {
+      const result = await fixture.run(["blob", "work"]);
+      expect(result.envelope.ok).toBe(true);
+      if (z.object({ state: z.string() }).parse(result.envelope.data).state === "drained") break;
+    }
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+  } finally {
+    release.resolve();
+    await fixture.close();
+  }
+});
+
+test("a backfill enqueued during prune read-back protects both cache and sealed outputs", async () => {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = writableFixture();
+  let pendingPrune: Promise<unknown> | undefined;
+  try {
+    const mount = path.join(fixture.dir, "mounted");
+    const rustfsRoot = path.join(mount, "wpkg-blobs");
+    mkdirSync(rustfsRoot, { recursive: true });
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, mirrors: { rustfsRoot },
+      blobRemote: { ...fixture.config.blobRemote, mountBinding: { root: mount, bucket: "wpkg-test" } },
+    }));
+    const source = putFile(fixture.dir, "source.bin", BYTES);
+    const env = { WPKG_MIRROR_SCAN_DIRS: "" };
+    const created = await fixture.run(["case", "new", "source", "--project", "test"], env);
+    const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", source, "--case", caseDir, "--local-only"], env);
+    const { storeDir } = z.object({ storeDir: z.string() }).parse(ingested.envelope.data);
+    const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
+    const sealed = path.join(storeDir, "out", "source.bin");
+    expect(readFileSync(sealed, "utf8")).toBe(BYTES);
+    fixture.objects.set(TARGET_PATH, async request => {
+      if (request.method === "HEAD") return new Response(null);
+      reading.resolve();
+      await release.promise;
+      return new Response(BYTES);
+    });
+
+    const pruning = fixture.run(["blob", "prune", "--budget", "0B"], env);
+    pendingPrune = pruning;
+    await Promise.race([reading.promise, pruning.then(result => { throw new Error(`Prune did not reach direct GET: ${result.stdout}`); })]);
+    expect((await fixture.run([...BACKFILL_ARGS, "--enqueue", "--size", "22"], env)).envelope)
+      .toMatchObject({ ok: true, data: { state: "pending" } });
+    release.resolve();
+    expect((await pruning).envelope).toMatchObject({ ok: true, data: {
+      status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, remainingBytes: 22,
+      advisories: [expect.stringContaining("backfill")],
+    } });
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(readFileSync(sealed, "utf8")).toBe(BYTES);
+    expect((await fixture.run(["blob", "prune", "--budget", "0B"], env)).envelope)
+      .toMatchObject({ ok: true, data: { status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0 } });
+    expect((await fixture.run(["blob", "work"], env)).envelope)
+      .toMatchObject({ ok: true, data: { tasks: [{ state: "verified" }] } });
+    expect((await fixture.run(["blob", "prune", "--budget", "0B"], env)).envelope)
+      .toMatchObject({ ok: true, data: { status: "pruned", evictedBlobs: 1, unlinkedHardlinks: 1 } });
+    expect(fixture.requests).toEqual([{ method: "HEAD", path: TARGET_PATH }, READ_BACK, ...INSPECTION, READ_BACK,
+      { method: "HEAD", path: TARGET_PATH }, READ_BACK]);
+  } finally {
+    release.resolve();
+    await pendingPrune;
+    await fixture.close();
+  }
+});
+
+test("a config redirect cannot move an accepted backfill, even while separately authorized work completes", async () => {
+  const original = writableFixture();
+  const replacement = writableFixture();
+  try {
+    const cached = putFile(original.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    const receiptSchema = z.object({ taskId: z.string().uuid() });
+    const args = [...BACKFILL_ARGS, "--enqueue"];
+    const { taskId } = receiptSchema.parse((await original.run(args)).envelope.data);
+    expect((await replacement.run(["blob", "work", "--retry", taskId])).envelope)
+      .toMatchObject({ ok: false, error: { code: "BLOB_WORK_NOT_FOUND" } });
+    const remote = original.config.blobRemote;
+    const input = { ...original.config, blobRemote: { ...remote, managedStore: "same-address", stores: {
+      ...remote.stores, "same-address": remote.stores.managed,
+    } } };
+    writeFileSync(original.configPath, JSON.stringify(input));
+    expect((await original.run(args)).envelope).toMatchObject({ ok: true, data: { taskId, reused: true } });
+
+    writeFileSync(original.configPath, JSON.stringify({
+      ...input, blobRemote: { ...input.blobRemote, endpoint: replacement.config.blobRemote.endpoint },
+    }));
+    const other = receiptSchema.parse((await original.run(args)).envelope.data).taskId;
+    expect(other).not.toBe(taskId);
+    const drained = await original.run(["blob", "work"]);
+    expect(drained.envelope).toMatchObject({ ok: true, data: { tasks: [
+      { taskId, state: "failed", error: { code: "BLOB_WORK_TARGET_CHANGED" } },
+      { taskId: other, state: "verified", result: { sha256: SHA256, size: 22 } },
+    ] } });
+    expect(original.requests).toEqual([]);
+    expect(replacement.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+
+    writeFileSync(original.configPath, JSON.stringify(original.config));
+    expect((await original.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [] } });
+    expect((await original.run(["blob", "work", "--retry", taskId])).envelope)
+      .toMatchObject({ ok: true, data: { tasks: [{ taskId, attempts: 2, state: "verified" }] } });
+    expect(original.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+  } finally {
+    await original.close();
+    await replacement.close();
+  }
+});
+
+test("upload and read-back failure stay distinct and explicit retry does not resend the bytes", async () => {
+  let canRead = false;
+  const fixture = writableFixture(request => {
+    if (request.method === "DELETE" && new URL(request.url).pathname === LOCK_PATH) {
+      fixture.objects.set(TARGET_PATH, request => request.method === "GET" && !canRead
+        ? new Response(null, { status: 403 }) : new Response(request.method === "HEAD" ? null : BYTES));
+    }
+  });
+  try {
+    putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    const { taskId } = z.object({ taskId: z.string().uuid() }).parse((await fixture.run([...BACKFILL_ARGS, "--enqueue"])).envelope.data);
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "uploaded_unverified", result: { status: "uploaded_unverified", size: 22, checkedAt: expect.any(String) },
+      error: { code: "BLOB_BACKFILL_READBACK_FAILED", message: expect.stringContaining("403"), checkedAt: expect.any(String) },
+    }] } });
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [] } });
+    canRead = true;
+    expect((await fixture.run(["blob", "work", "--retry", taskId])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "verified", result: { size: 22, sha256: SHA256 }, error: null,
+    }] } });
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK, READ_BACK]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("offline RustFS still accepts local work without claiming a transfer", async () => {
+  const fixture = writableFixture();
+  try {
+    const cached = putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    await fixture.disconnect();
+    const receipt = await fixture.run([...BACKFILL_ARGS, "--enqueue"]);
+    expect(receipt.envelope).toMatchObject({ ok: true, data: { state: "pending", received: true } });
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      state: "failed", error: { code: "BLOB_BACKFILL_TARGET_UNKNOWN" },
+    }] } });
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(fixture.requests).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test.each(["before send", "during transfer", "after storage accepted"] as const)(
+  "interrupted work %s restarts without another live worker or unsafe lock recovery", async phase => {
+    const reached = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    let firstPut = true;
+    const fixture = writableFixture(async request => {
+      if (!firstPut || phase === "before send" || request.method !== "PUT" || new URL(request.url).pathname !== TARGET_PATH) return;
+      firstPut = false;
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (phase === "after storage accepted") fixture.setObject(TARGET_PATH, body);
+      reached.resolve();
+      await proceed.promise;
+      return phase === "after storage accepted" ? new Response(null, { headers: { ETag: '"accepted"' } }) : new Response(null, { status: 500 });
+    });
+    let worker: { kill(signal: "SIGKILL"): void; readonly exited: Promise<number> } | undefined;
+    try {
+      putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+      if (phase === "before send") {
+        fixture.objects.set(RECORD_PATH, async () => {
+          fixture.objects.delete(RECORD_PATH);
+          reached.resolve();
+          await proceed.promise;
+          return new Response(null, { status: 404 });
+        });
+      }
+      const args = [...BACKFILL_ARGS, "--enqueue"];
+      const receipt = await fixture.run(args);
+      const { taskId } = z.object({ taskId: z.string().uuid() }).parse(receipt.envelope.data);
+      worker = fixture.spawnCli(["blob", "work"], { TMP: fixture.dir, TEMP: fixture.dir, TMPDIR: fixture.dir });
+      await Promise.race([reached.promise, worker.exited.then(code => { throw new Error(`Worker exited before interruption (${code}).`); })]);
+      expect((await fixture.run(args)).envelope).toMatchObject({ data: { taskId, state: "running", reused: true } });
+      expect((await fixture.run(["blob", "work", "--retry", taskId])).envelope)
+        .toMatchObject({ ok: false, error: { code: "BLOB_WORK_BUSY" } });
+      worker.kill("SIGKILL");
+      await worker.exited;
+      worker = undefined;
+      proceed.resolve();
+
+      const resumed = await fixture.run(["blob", "work"]);
+      if (phase === "during transfer") {
+        expect(resumed.envelope).toMatchObject({ ok: true, data: { tasks: [{
+          taskId, attempts: 2, state: "failed", error: { code: "BLOB_WRITE_LOCK_BUSY" },
+        }] } });
+        expect(fixture.objects.has(TARGET_PATH)).toBe(false);
+        expect(fixture.locks.has(LOCK_PATH)).toBe(true);
+      } else {
+        expect(resumed.envelope).toMatchObject({ ok: true, data: { tasks: [{ taskId, attempts: 2, state: "verified" }] } });
+        expect(fixture.objects.has(TARGET_PATH)).toBe(true);
+      }
+      expect(fixture.requests.filter(request => request.path === TARGET_PATH && request.method === "PUT")).toEqual([UPLOAD]);
+      if (phase !== "before send") expect(fixture.requests).not.toContainEqual(UNLOCK);
+    } finally {
+      if (worker !== undefined) {
+        worker.kill("SIGKILL");
+        await worker.exited;
+      }
+      proceed.resolve();
+      await fixture.close();
+    }
+  },
+  15_000,
+);
 
 test("ordinary ingest, reuse, and push never use configured RustFS write credentials", async () => {
   const fixture = writableFixture();

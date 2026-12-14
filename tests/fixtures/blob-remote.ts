@@ -87,23 +87,27 @@ export function startBlobRemoteFixture(mutate?: TargetObject, sessionToken?: str
     },
   };
   writeFileSync(configPath, JSON.stringify(config));
+  function spawnCli(args: readonly string[], envOverrides: Record<string, string | undefined> = {}, preload?: string) {
+    const bunArgs = preload === undefined ? [] : ["--preload", preload];
+    const command = [process.execPath, ...bunArgs, ENTRY, ...args, "--json", "--config", configPath];
+    return Bun.spawn(command, {
+      cwd: dir, env: { ...process.env, ...env, ...envOverrides }, stdout: "pipe", stderr: "pipe",
+    });
+  }
   return {
     dir,
     config,
     configPath,
     requests,
     objects,
+    spawnCli,
     setObject(requestPath: string, bytes: string | Uint8Array<ArrayBuffer>) {
       objects.set(requestPath, request => new Response(request.method === "HEAD" ? null : bytes, {
         headers: { "Content-Length": String(typeof bytes === "string" ? Buffer.byteLength(bytes) : bytes.length) },
       }));
     },
     async run(args: readonly string[], envOverrides: Record<string, string | undefined> = {}, preload?: string) {
-      const bunArgs = preload === undefined ? [] : ["--preload", preload];
-      const command = [process.execPath, ...bunArgs, ENTRY, ...args, "--json", "--config", configPath];
-      const proc = Bun.spawn(command, {
-        cwd: dir, env: { ...process.env, ...env, ...envOverrides }, stdout: "pipe", stderr: "pipe",
-      });
+      const proc = spawnCli(args, envOverrides, preload);
       const [exitCode, stdout, stderr] = await Promise.all([
         proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
       ]);

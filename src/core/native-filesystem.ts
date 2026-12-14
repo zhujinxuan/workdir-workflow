@@ -61,7 +61,7 @@ export function publishDirectoryPointer(staged: string, active: string): void {
 }
 
 /** An exclusive lock is released by the OS on process exit, including interruption. */
-export function tryWithWindowsFileLock<T>(filePath: string, use: () => T): { value: T } | undefined {
+export function tryAcquireWindowsFileLock(filePath: string): (() => void) | undefined {
   if (native === undefined) throw new Error("Windows file locking requires Win32");
   const file = native.CreateFileW(ptr(widePath(filePath)), GENERIC_WRITE, 0, null, OPEN_ALWAYS, OPEN_REPARSE_POINT, null);
   if (file === INVALID_HANDLE) {
@@ -69,9 +69,5 @@ export function tryWithWindowsFileLock<T>(filePath: string, use: () => T): { val
     if (status === 32) return undefined; // ERROR_SHARING_VIOLATION
     throw new Error(`Cannot open lock '${filePath}' (Win32 ${status})`);
   }
-  try {
-    return { value: use() };
-  } finally {
-    native.CloseHandle(file);
-  }
+  return () => { native.CloseHandle(file); };
 }
