@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { readdirSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
 const HEX = "8b3ab623e1009d5660b942fd9d1d3457c84c86fb3c1a0d7289d0ee33a6a30875";
@@ -134,6 +135,76 @@ test("a disconnected RustFS leaves registration status unknown and never plans b
         target: { location: TARGET, status: "not_checked" },
       },
     });
+    expect(fixture.requests).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("lists a configured volume candidate without opening the blob or requiring a mounted volume", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const volume = {
+      kind: "volume", host: "not-the-registered-host",
+      volume: { kind: "windows-volume-guid", id: "2eca078d-5cbc-43d3-aff8-7e8511f60d0e" },
+      path: "drone-pano/wt3m/offline.jpg",
+    };
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, blobRemote: { ...fixture.config.blobRemote, locations: { [HEX]: [volume] } },
+    }));
+    const result = await fixture.run(["blob", "preview", SHA256]);
+    expect(result.exitCode).toBe(0);
+    expect(result.envelope).toMatchObject({
+      data: { action: "backfill", candidates: [{ location: volume }, { location: TARGET }] },
+    });
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "HEAD", path: TARGET_PATH }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("lists cache, mirror, host and shared candidates in configured preference order", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const shared = { kind: "store", store: "fsp-archive", path: "drone-pano/wt3m/pano.jpg" };
+    const host = { kind: "host", host: "not-the-registered-host", root: "imports", path: "pano.jpg" };
+    const mirror = path.join(fixture.dir, "offline-legacy");
+    mkdirSync(path.join(fixture.config.defaultRoot, ".wpkg-blobs"), { recursive: true });
+    fixture.setObject(RECORD_PATH, JSON.stringify({ size: 22, locations: [shared] }));
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config,
+      mirrors: { rustfsRoot: mirror, rustfsKeepPath: path.join(mirror, ".keep") },
+      blobRemote: {
+        ...fixture.config.blobRemote,
+        roots: { imports: path.join(fixture.dir, "offline-imports") },
+        locations: { [HEX]: [host] },
+        order: ["mirrors", "managed", "shared", "cache", "locations"],
+      },
+    }));
+    const result = await fixture.run(["blob", "preview", SHA256], { WPKG_MIRROR_SCAN_DIRS: "" });
+    expect(result.exitCode).toBe(0);
+    expect(result.envelope).toMatchObject({
+      data: {
+        action: "skip", candidates: [
+          { location: { kind: "mirror", mirror: "rustfs", path: TARGET.path } },
+          { location: TARGET },
+          { location: shared },
+          { location: { kind: "cache", path: TARGET.path } },
+          { location: host },
+        ],
+      },
+    });
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test.each([["8b3ab623"], [SHA256, "--size", "-1"]])("rejects invalid preview arguments before contacting RustFS: %j", async (...args) => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const result = await fixture.run(["blob", "preview", ...args]);
+    expect(result.exitCode).toBe(2);
     expect(fixture.requests).toEqual([]);
   } finally {
     await fixture.close();
