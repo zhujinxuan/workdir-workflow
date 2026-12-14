@@ -271,29 +271,26 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     });
     const writeMarker = (value: string) =>
       fs.writeFileSync(marker, JSON.stringify({ schema: "wpkg-mirror/v5", mirror_uuid: value }));
-    const status = (options: { cwd: string; env: Record<string, string>; preload?: string }) => {
-      const result = runWpkg(["blob", "status", "--json", "--config", config], options);
-      expect(result.exitCode).toBe(0);
-      return BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
-    };
+    const push = (options: { cwd: string; env: Record<string, string>; preload?: string }) =>
+      runWpkg(["blob", "push", "--json", "--config", config], options);
 
     writeMarker(uuid);
-    expect(status(mountOptions(tmp, [], [mountRoot])).onlineMirrorCount).toBe(0);
-    expect(status(mountOptions(tmp, [{ mountRoot, uuid: wrongUuid }])).onlineMirrorCount).toBe(0);
+    expect(push(mountOptions(tmp, [], [mountRoot])).exitCode).toBe(3);
+    expect(push(mountOptions(tmp, [{ mountRoot, uuid: wrongUuid }])).exitCode).toBe(3);
     const mounted = mountOptions(tmp, [{ mountRoot, uuid }]);
     writeMarker(wrongUuid);
-    expect(status(mounted).onlineMirrorCount).toBe(0);
+    expect(push(mounted).exitCode).toBe(3);
     fs.unlinkSync(marker);
-    expect(status(mounted).onlineMirrorCount).toBe(0);
+    expect(push(mounted).exitCode).toBe(3);
     writeMarker(uuid.toUpperCase());
-    expect(status(mounted).mirrors.find((mirror) => mirror.kind === "hdd")).toMatchObject({
-      online: true, osVolumeUuid: uuid,
-    });
+    const accepted = push(mounted);
+    expect(accepted.exitCode).toBe(0);
+    expect(BlobPushResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(accepted.stdout)).data).onlineMirrors).toEqual([uuid]);
   });
 });
 
 describe("wpkg blob status and wpkg blob push", () => {
-  test("blob status reports cache usage, mirrors, unsynced count; blob push fails offline (exit 3) and syncs scoped/global blobs online", () => {
+  test("blob status reports local usage without probing mirrors; blob push fails offline (exit 3) and syncs scoped/global blobs online", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const rustfsMount = path.join(tmp, "rustfs-mounted");
@@ -357,10 +354,10 @@ describe("wpkg blob status and wpkg blob push", () => {
       Buffer.byteLength("kangping-blob-bytes") + Buffer.byteLength("dingyuan-blob-bytes"),
     );
     expect(stOffline.budgetBytes).toBe(4096);
-    expect(stOffline.onlineMirrorCount).toBe(0);
-    expect(stOffline.unsyncedBlobCount).toBe(2);
+    expect(stOffline.onlineMirrorCount).toBeNull();
+    expect(stOffline.unsyncedBlobCount).toBeNull();
     expect(stOffline.dehydratedPackageCount).toBe(0);
-    expect(stOffline.mirrors.map((m) => m.online)).toEqual([false, false]);
+    expect(stOffline.mirrors.map((m) => m.online)).toEqual([null, null]);
 
     // Push while offline -> Exit 3 MIRROR_OFFLINE
     const pushOfflineRes = runWpkg(["blob", "push", "--json", "--config", configPath], {
@@ -396,14 +393,13 @@ describe("wpkg blob status and wpkg blob push", () => {
     expect(pushProjectData.scannedBlobs).toBe(1);
     expect(pushProjectData.copiedBlobs).toBe(1);
 
-    // Status now shows HDD online, rustfs offline, 1 unsynced blob (dingyuan)
+    // Status still reports configured mirrors, without inspecting the reachable HDD.
     const stPartial = BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(
       runWpkg(["blob", "status", "--json", "--config", configPath], envWithHdd).stdout,
     )).data);
-    expect(stPartial.onlineMirrorCount).toBe(1);
-    expect(stPartial.unsyncedBlobCount).toBe(1);
-    expect(stPartial.mirrors.find((m) => m.kind === "hdd")?.online).toBe(true);
-    expect(stPartial.mirrors.find((m) => m.kind === "rustfs")?.online).toBe(false);
+    expect(stPartial.onlineMirrorCount).toBeNull();
+    expect(stPartial.unsyncedBlobCount).toBeNull();
+    expect(stPartial.mirrors).toEqual(stOffline.mirrors);
 
     // Bring RustFS online too. Global push still writes only to the HDD.
     fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
@@ -420,12 +416,13 @@ describe("wpkg blob status and wpkg blob push", () => {
     expect(pushAllData.skippedBlobs).toBe(1); // kp->hdd already synced
     expect(fs.readdirSync(rustfsMount)).toEqual([".keep"]);
 
-    // Status now 0 unsynced
+    // Push results, not the local-only status, report what was synced.
     const stSynced = BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(
       runWpkg(["blob", "status", "--json", "--config", configPath], envWithHdd).stdout,
     )).data);
-    expect(stSynced.onlineMirrorCount).toBe(2);
-    expect(stSynced.unsyncedBlobCount).toBe(0);
+    expect(stSynced.onlineMirrorCount).toBeNull();
+    expect(stSynced.unsyncedBlobCount).toBeNull();
+    expect(stSynced.mirrors).toEqual(stOffline.mirrors);
   });
 
   test("a RustFS mount cannot become writable by also appearing as a marked HDD", () => {
@@ -910,7 +907,7 @@ describe("wpkg blob prune (safe LRU dehydration and hard mirror verification)", 
 
       const status = runWpkg(["blob", "status", "--json", "--config", config], mounted);
       expect(status.exitCode).toBe(0);
-      expect(BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(status.stdout)).data).unsyncedBlobCount).toBe(1);
+      expect(BlobStatusResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(status.stdout)).data).unsyncedBlobCount).toBeNull();
       const prune = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", config], mounted);
       expect(prune.exitCode).toBe(3);
       expect(CliEnvelopeSchema.parse(JSON.parse(prune.stdout)).error?.code).toBe("PRUNE_UNMIRRORED_REFUSED");

@@ -1,12 +1,15 @@
+import fs from "node:fs";
 import { z } from "zod";
 import type { BlobRemoteConfig } from "../schemas/blob-remote.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import { EXIT_PRECONDITION } from "../schemas/exit-code.ts";
 import { backfillManagedBlob } from "./blob-backfill.ts";
-import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates, type BlobQuery } from "./blob-read.ts";
+import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates, verifyBlobCandidates, type BlobQuery } from "./blob-read.ts";
 import { managedBlobLocation, requireBlobRemote, resolveRustFsEndpoint, rustFsCandidate } from "./blob-remote.ts";
 import { enqueueBlobWork, type BlobWorkHandler, type BlobWorkTarget } from "./blob-work-queue.ts";
+import { resolveWorkdirsRoot, storeVerifiedBlobSnapshot } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
+import { assertNotFrozenLegacy } from "./freeze.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 const UploadCheckpoint = z.object({ status: z.literal("uploaded_unverified"), size: z.number().int().nonnegative().safe(), checkedAt: z.string() });
@@ -33,7 +36,22 @@ export function enqueueBlobBackfill(root: string, config: WpkgConfig, env: Env, 
   });
 }
 
-export function blobWorkHandlers(config: WpkgConfig, env: Env, cwd: string): Readonly<Record<string, BlobWorkHandler>> {
+export function enqueueBlobPrefetch(root: string, config: WpkgConfig, env: Env, query: BlobQuery, store?: string) {
+  const remote = requireBlobRemote(config.blobRemote);
+  if (fs.lstatSync(root, { throwIfNoEntry: false }) === undefined) {
+    assertNotFrozenLegacy([], root);
+    throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_ROOT_MISSING",
+      `Workdirs root does not exist: ${root}. Use an existing Workdirs root or start a v5 Case with wpkg case new.`);
+  }
+  return enqueueBlobWork(root, {
+    kind: "prefetch", key: query.sha256, sha256: query.sha256, size: query.size ?? null,
+    target: rustFsBlobWorkTarget(remote, env, store ?? remote.managedStore),
+  });
+}
+
+export function blobWorkHandlers(
+  config: WpkgConfig, env: Env, cwd: string, workdirsRoot = resolveWorkdirsRoot(config, cwd),
+): Readonly<Record<string, BlobWorkHandler>> {
   const backfill: BlobWorkHandler = async (task, noteUpload) => {
     const remote = requireBlobRemote(config.blobRemote);
     const current = rustFsBlobWorkTarget(remote, env, remote.managedStore);
@@ -64,5 +82,25 @@ export function blobWorkHandlers(config: WpkgConfig, env: Env, cwd: string): Rea
       throw new WpkgError(error.exitCode, conflict ? "BLOB_BACKFILL_CONFLICT" : "BLOB_BACKFILL_READBACK_FAILED", error.message);
     }
   };
-  return { backfill };
+  const prefetch: BlobWorkHandler = async task => {
+    const remote = requireBlobRemote(config.blobRemote);
+    const target = task.target;
+    if (target === null || task.sha256 === null) throw new Error("Prefetch requires a digest and RustFS target");
+    // Match the physical namespace, not an alias that may have been rebound.
+    const store = Object.keys(remote.stores).find(id => {
+      const address = remote.stores[id]!;
+      return address.bucket === target.bucket && (address.prefix ?? "") === target.prefix;
+    });
+    if (store === undefined || rustFsBlobWorkTarget(remote, env, store).origin !== target.origin) {
+      throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_TARGET_CHANGED",
+        "The captured RustFS endpoint, bucket and prefix are no longer configured. Restore the original target before retrying.");
+    }
+    const query: BlobQuery = { sha256: task.sha256, ...(task.size === null ? {} : { size: task.size }) };
+    const source = rustFsCandidate(remote, env, { ...managedBlobLocation(remote, query), store });
+    const { verified, alreadyExisted } = await storeVerifiedBlobSnapshot(
+      workdirsRoot, snapshot => verifyBlobCandidates(query, [source], snapshot), query.sha256,
+    );
+    return { state: "verified", result: { ...verified, alreadyExisted } };
+  };
+  return { backfill, prefetch };
 }

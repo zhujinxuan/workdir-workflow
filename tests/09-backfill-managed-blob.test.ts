@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { BlobStatusResultSchema } from "../src/schemas/blob.ts";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { conditionalBlobLock, startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
@@ -127,6 +128,11 @@ test("concurrent enqueue receipts do not contact RustFS and detached work does n
     expect(during.envelope).toMatchObject({
       ok: true, data: { taskId, state: "uploaded_unverified", reused: true },
     });
+    const status = BlobStatusResultSchema.parse((await fixture.run(["blob", "status"])).envelope.data);
+    expect(status).toMatchObject({ onlineMirrorCount: null, work: [{
+      taskId, sha256: SHA256, kind: "backfill", state: "uploaded_unverified", retryable: false,
+      result: { status: "uploaded_unverified", checkedAt: expect.any(String) },
+    }] });
     expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { state: "busy" } });
     release.resolve();
     for (;;) {

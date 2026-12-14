@@ -5,11 +5,11 @@ import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../
 import { requireBlobRemote } from "../../core/blob-remote.ts";
 import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { recordBlobUse } from "../../core/blob-usage.ts";
-import { enqueueBlobBackfill } from "../../core/blob-work.ts";
+import { enqueueBlobBackfill, enqueueBlobPrefetch } from "../../core/blob-work.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
-import { BLOB_SOURCE_ORDER, isRustFsBlobSource } from "../../schemas/blob-remote.ts";
+import { BLOB_SOURCE_ORDER, isRustFsBlobSource, StoreBlobLocationSchema } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 import { buildBlobRegisterCommand } from "./blob-register.ts";
 import { previewBlob } from "./blob-preview.ts";
@@ -26,6 +26,10 @@ interface BlobDigestFlags extends GlobalFlags {
 
 interface BlobBackfillFlags extends BlobDigestFlags {
   readonly enqueue: boolean;
+}
+
+interface BlobPrefetchFlags extends BlobDigestFlags {
+  readonly store?: string | undefined;
 }
 
 interface BlobReadFlags extends BlobDigestFlags {
@@ -86,9 +90,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
   });
 
   const statusCommand = buildCommand<GlobalFlags, [], WpkgContext>({
-    docs: {
-      brief: "Report Source Blob Cache usage, mirrors, and dehydration status",
-    },
+    docs: { brief: "Report local Source Blob Cache usage, dehydration, and durable work observations without probing mirrors" },
     parameters: {
       flags: SHARED_GLOBAL_FLAGS,
       positional: {
@@ -102,15 +104,25 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
         const status = getBlobStatus({
           config,
           cwd: this.cwd,
-          env: this.env,
         });
-        const mirrorLines = status.mirrors
-          .map((m) => `  - ${m.kind}:${m.label} (${m.online ? "online" : "offline"})`)
-          .join("\n");
         const humanText = [
           `Blob Cache (${status.workdirsRoot}): ${status.localBytes} / ${status.budgetBytes} bytes (${status.utilizationPercent}%), ${status.localBlobCount} blob(s)`,
-          `Online mirrors: ${status.onlineMirrorCount}/${status.configuredMirrorCount}, unsynced blobs: ${status.unsyncedBlobCount}, dehydrated packages: ${status.dehydratedPackageCount} (${status.dehydratedFileCount} file(s))`,
-          ...(mirrorLines.length > 0 ? [mirrorLines] : []),
+          `Local observation at ${status.observedAt}: ${status.dehydratedPackageCount} dehydrated package(s) (${status.dehydratedFileCount} file(s))`,
+          `Configured mirrors: ${status.configuredMirrorCount} (reachability and sync not checked)`,
+          ...status.mirrors.map(m => `  - ${m.kind}:${m.label}`),
+          `Durable work: ${status.work.length} task(s) (historical results; not current remote availability)`,
+          ...status.work.map(task => {
+            const target = task.target === null ? "" : ` ${task.target.origin}/${task.target.bucket}${task.target.prefix === "" ? "" : `/${task.target.prefix}`}`;
+            const failure = task.error === null ? "" : `; ${task.error.code}: ${task.error.message} (${task.error.checkedAt})`;
+            const retry = task.retryable ? `; retry with wpkg blob work --retry ${task.taskId}` : "";
+            const result = task.result;
+            const location = typeof result === "object" && result !== null && "location" in result
+              ? StoreBlobLocationSchema.safeParse(result.location) : undefined;
+            const source = task.kind === "prefetch" && location?.success ? ` from ${describeBlobLocation(location.data)}` : "";
+            const last = typeof result === "object" && result !== null && "checkedAt" in result && typeof result.checkedAt === "string"
+              ? `; last result${source} at ${result.checkedAt}` : "";
+            return `  - ${task.taskId} ${task.kind} ${task.sha256 ?? ""}${target}: ${task.state} (${task.updatedAt})${last}${failure}${retry}`;
+          }),
         ].join("\n");
         return {
           data: BlobStatusResultSchema.parse(status),
@@ -303,6 +315,28 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
   });
 
+  const prefetchCommand = buildCommand<BlobPrefetchFlags, [digest: string], WpkgContext>({
+    docs: {
+      brief: "Durably enqueue a RustFS blob read without contacting the remote",
+      fullDescription: "Queue the exact content-addressed SHA-256 object in the selected RustFS store (default: managedStore). Run wpkg blob work or wpkg blob work --background to verify and cache the bytes; inspect progress with wpkg blob status. Use wpkg blob read <sha256> --to <file> to obtain bytes immediately or read from registered custom paths. Use wpkg blob verify for immediate RustFS verification.",
+    },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag,
+        store: { kind: "parsed", parse: (value: string) => value, optional: true, brief: "Configured RustFS store alias (default: managedStore)" },
+      },
+      positional: digestPositional,
+    },
+    async func(this: WpkgContext, flags, digest) {
+      await deps.runCommand(this, "blob prefetch", () => {
+        const query = parseBlobQuery(digest, flags.size);
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const data = enqueueBlobPrefetch(resolveWorkdirsRoot(config, this.cwd), config, this.env, query, flags.store);
+        return { data, humanText: `Received prefetch ${data.taskId} for ${query.sha256} (${data.state}); run wpkg blob work to process the queue.` };
+      });
+    },
+  });
+
   return buildRouteMap({
     routes: {
       push: pushCommand,
@@ -314,6 +348,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       register: buildBlobRegisterCommand(deps.runCommand),
       preview: previewCommand,
       backfill: backfillCommand,
+      prefetch: prefetchCommand,
       work: buildBlobWorkCommand(deps.runCommand),
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },

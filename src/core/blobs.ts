@@ -2,6 +2,8 @@ import { dlopen, FFIType } from "bun:ffi";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { z } from "zod";
+import type { BlobStatusResultSchema } from "../schemas/blob.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import {
   DEFAULT_BLOB_CACHE_BUDGET_BYTES,
@@ -13,10 +15,10 @@ import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/pack
 import { BLOBS_DIR_NAME } from "./blob-policy.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blob-read.ts";
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
-import { readBlobWorkProtectedDigests, withBlobWorkPruneGuard } from "./blob-work-queue.ts";
+import { listBlobWork, readBlobWorkProtectedDigests, withBlobWorkPruneGuard } from "./blob-work-queue.ts";
 import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard } from "./current-slot-blobs.ts";
 import { WpkgError } from "./exit.ts";
-import { assertNotFrozenLegacy } from "./freeze.ts";
+import { assertNotFrozenLegacy, findFrozenLegacyAncestor } from "./freeze.ts";
 import { hashFileBytes, stripSha256Prefix } from "./hash.ts";
 import { pathContains, relativeWithin } from "./path-containment.ts";
 import {
@@ -167,10 +169,17 @@ function assertCacheWritePaths(workdirsRoot: string, paths: readonly string[]): 
 
 function removeBlobSnapshot(stagingDir: string): void {
   const snapshot = path.join(stagingDir, "blob");
-  if (fs.existsSync(snapshot)) {
+  if (fs.lstatSync(snapshot, { throwIfNoEntry: false }) !== undefined) {
     unlinkReadOnlySafe(snapshot);
   }
   fs.rmdirSync(stagingDir);
+}
+
+function assertRegularCacheBlob(blobPath: string): void {
+  const entry = fs.lstatSync(blobPath, { throwIfNoEntry: false });
+  if (entry !== undefined && !entry.isFile()) {
+    throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_BLOB", `Cached blob path is not a regular file: ${blobPath}.`, { blobPath });
+  }
 }
 
 function publishBlobSnapshot(
@@ -203,6 +212,7 @@ function publishBlobSnapshot(
     if (!isErrnoException(err) || err.code !== "EEXIST") {
       throw err;
     }
+    assertRegularCacheBlob(blobPath);
     const existing = hashFileBytes(blobPath);
     if (existing.size !== size || existing.sha256 !== sha256) {
       throw new WpkgError(
@@ -271,18 +281,39 @@ export async function storeVerifiedBlobSnapshot<T extends Pick<TreeEntry, "sha25
   expectedSha256: Sha256Prefixed | undefined,
 ): Promise<{ readonly verified: T; readonly alreadyExisted: boolean }> {
   const cacheRoot = getBlobStoreRoot(workdirsRoot);
-  assertCacheWritePaths(workdirsRoot, expectedSha256 === undefined ? [cacheRoot] : [cacheRoot, getBlobPath(workdirsRoot, expectedSha256)]);
-  fs.mkdirSync(cacheRoot, { recursive: true });
+  const expectedPath = expectedSha256 === undefined ? undefined : getBlobPath(workdirsRoot, expectedSha256);
+  assertCacheWritePaths(workdirsRoot, expectedPath === undefined ? [cacheRoot] : [cacheRoot, expectedPath]);
+  if (expectedPath !== undefined) assertRegularCacheBlob(expectedPath);
+  // Do not recreate a missing Workdirs root as a side effect of publishing a snapshot.
+  if (fs.lstatSync(cacheRoot, { throwIfNoEntry: false }) === undefined) {
+    try {
+      fs.mkdirSync(cacheRoot);
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "EEXIST") throw error;
+      assertCacheWritePaths(workdirsRoot, [cacheRoot]);
+    }
+  }
   const stagingDir = fs.mkdtempSync(path.join(cacheRoot, ".staging-"));
+  const stagingIdentity = fs.lstatSync(stagingDir, { bigint: true });
   try {
     const snapshot = path.join(stagingDir, "blob");
     const verified = await fillSnapshot(snapshot);
     const blobPath = getBlobPath(workdirsRoot, verified.sha256);
-    assertCacheWritePaths(workdirsRoot, [blobPath]);
+    assertCacheWritePaths(workdirsRoot, [snapshot, blobPath]);
+    const snapshotEntry = fs.lstatSync(snapshot, { throwIfNoEntry: false });
+    if (!sameFile(stagingIdentity, fs.lstatSync(stagingDir, { bigint: true, throwIfNoEntry: false })) ||
+        !snapshotEntry?.isFile() || snapshotEntry.size !== verified.size) {
+      throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_BLOB", `The verified cache snapshot changed before publication: ${snapshot}.`);
+    }
+    assertRegularCacheBlob(blobPath);
     const { alreadyExisted } = publishBlobSnapshot(snapshot, blobPath, verified);
     return { verified, alreadyExisted };
   } finally {
-    removeBlobSnapshot(stagingDir);
+    if (hasCanonicalLayout(workdirsRoot, stagingDir) &&
+        sameFile(stagingIdentity, fs.lstatSync(stagingDir, { bigint: true, throwIfNoEntry: false })) &&
+        findFrozenLegacyAncestor(stagingDir) === undefined) {
+      removeBlobSnapshot(stagingDir);
+    }
   }
 }
 
@@ -823,14 +854,6 @@ export interface SourcePackageRecord {
   readonly manifest: PackageManifest;
 }
 
-export interface DehydratedPackageSummary {
-  readonly pkgId: Sha256Prefixed;
-  readonly dirName: string;
-  readonly pkgDir: string;
-  readonly caseDir: string;
-  readonly missingFiles: readonly string[];
-}
-
 export interface BlobPushResult {
   readonly scope: "global" | "project" | "case";
   readonly workdirsRoot: string;
@@ -839,22 +862,6 @@ export interface BlobPushResult {
   readonly copiedBlobs: number;
   readonly skippedBlobs: number;
   readonly bytesCopied: number;
-}
-
-export interface BlobStatusResult {
-  readonly workdirsRoot: string;
-  readonly localBlobCount: number;
-  readonly localBytes: number;
-  readonly budgetBytes: number;
-  readonly overBudget: boolean;
-  readonly utilizationPercent: number;
-  readonly configuredMirrorCount: number;
-  readonly onlineMirrorCount: number;
-  readonly unsyncedBlobCount: number;
-  readonly dehydratedPackageCount: number;
-  readonly dehydratedFileCount: number;
-  readonly dehydratedPackages: readonly DehydratedPackageSummary[];
-  readonly mirrors: readonly MirrorDescriptor[];
 }
 
 export function resolveWorkdirsRoot(config: WpkgConfig, cwd: string): string {
@@ -867,7 +874,7 @@ export function resolveWorkdirsRoot(config: WpkgConfig, cwd: string): string {
 
 export function scanLocalBlobs(workdirsRoot: string): LocalBlobEntry[] {
   const sha256Dir = path.join(getBlobStoreRoot(workdirsRoot), "sha256");
-  if (!isDirectory(sha256Dir)) {
+  if (!fs.lstatSync(sha256Dir, { throwIfNoEntry: false })?.isDirectory()) {
     return [];
   }
   const blobs: LocalBlobEntry[] = [];
@@ -886,7 +893,8 @@ export function scanLocalBlobs(workdirsRoot: string): LocalBlobEntry[] {
           continue;
         }
         const blobPath = path.join(bbPath, fileEntry.name);
-        const stat = fs.statSync(blobPath);
+        const stat = fs.lstatSync(blobPath, { throwIfNoEntry: false });
+        if (!stat?.isFile()) continue;
         const hex = fileEntry.name;
         const sha256: Sha256Prefixed = `sha256:${hex}`;
         blobs.push({
@@ -1114,29 +1122,29 @@ export function pushBlobs(options: {
 export function getBlobStatus(options: {
   readonly config: WpkgConfig;
   readonly cwd: string;
-  readonly env?: Readonly<Record<string, string | undefined>>;
-}): BlobStatusResult {
-  const env = options.env ?? process.env;
+}): z.input<typeof BlobStatusResultSchema> {
   const workdirsRoot = resolveWorkdirsRoot(options.config, options.cwd);
+  const work = listBlobWork(workdirsRoot);
   const budgetBytes = options.config.blobCache?.budgetBytes ?? DEFAULT_BLOB_CACHE_BUDGET_BYTES;
   const localBlobs = scanLocalBlobs(workdirsRoot);
   const localBytes = localBlobs.reduce((sum, item) => sum + item.size, 0);
 
-  const mirrors = discoverMirrors(options.config, env, workdirsRoot);
-  const onlineMirrors = mirrors.filter((m) => m.online);
-
-  let unsyncedBlobCount = 0;
-  if (onlineMirrors.length === 0) {
-    unsyncedBlobCount = localBlobs.length;
-  } else {
-    for (const blob of localBlobs) {
-      if (isBlobVerifiedOnAnyMirror(workdirsRoot, blob.sha256, blob.size, onlineMirrors) === undefined) {
-        unsyncedBlobCount += 1;
-      }
-    }
+  // Configuration is local; even existence or UUID checks of mounted mirrors can block.
+  const mirrors: z.input<typeof BlobStatusResultSchema>["mirrors"] = [];
+  const binding = options.config.blobRemote?.mountBinding;
+  const configured = options.config.mirrors;
+  if (configured !== undefined || binding !== undefined) {
+    mirrors.push({
+      kind: "rustfs", id: "rustfs", label: "rustfs", online: null,
+      mirrorRoot: binding?.root ?? rustFsContentRoot(options.config),
+      ...(configured?.rustfsKeepPath === undefined ? {} : { keepPath: configured.rustfsKeepPath }),
+    });
+  }
+  for (const hdd of configured?.removableHdds ?? []) {
+    mirrors.push({ kind: "hdd", id: hdd.mirror_uuid, label: hdd.label ?? hdd.mirror_uuid, online: null });
   }
 
-  const dehydratedPackages: DehydratedPackageSummary[] = [];
+  const dehydratedPackages: z.input<typeof BlobStatusResultSchema>["dehydratedPackages"] = [];
   let dehydratedFileCount = 0;
   for (const caseDir of listCasesInRoot(workdirsRoot)) {
     for (const pkg of listCaseSourcePackages(caseDir)) {
@@ -1165,12 +1173,18 @@ export function getBlobStatus(options: {
     overBudget: localBytes > budgetBytes,
     utilizationPercent,
     configuredMirrorCount: mirrors.length,
-    onlineMirrorCount: onlineMirrors.length,
-    unsyncedBlobCount,
+    onlineMirrorCount: null,
+    unsyncedBlobCount: null,
     dehydratedPackageCount: dehydratedPackages.length,
     dehydratedFileCount,
     dehydratedPackages,
     mirrors,
+    observedAt: new Date().toISOString(),
+    work: work.map(({ key: _key, payload: _payload, ...task }) => ({
+      ...task,
+      retryable: task.state === "failed" || task.state === "conflict" ||
+        (task.state === "uploaded_unverified" && task.error !== null),
+    })),
   };
 }
 

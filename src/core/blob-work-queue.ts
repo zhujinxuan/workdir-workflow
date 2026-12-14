@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import path from "node:path";
 import { z } from "zod";
-import { RustFsEndpointSchema } from "../schemas/blob-remote.ts";
+import { BlobWorkIntentSchema, BlobWorkTargetSchema, BlobWorkTaskSchema } from "../schemas/blob-work.ts";
 import { EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import { Sha256PrefixedSchema, type Sha256Prefixed } from "../schemas/package.ts";
 import { BLOBS_DIR_NAME, openBlobPolicyDb } from "./blob-policy.ts";
@@ -9,30 +9,9 @@ import { WpkgError } from "./exit.ts";
 import { tryAcquireFileLock } from "./file-lock.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
 
-const TargetSchema = z.object({ origin: RustFsEndpointSchema, bucket: z.string().min(1), prefix: z.string() }).strict();
-export type BlobWorkTarget = z.infer<typeof TargetSchema>;
-
-const IntentSchema = z.object({
-  kind: z.string().min(1),
-  key: z.string().min(1),
-  target: TargetSchema.nullable(),
-  sha256: Sha256PrefixedSchema.nullable(),
-  size: z.number().int().nonnegative().safe().nullable(),
-  payload: z.unknown().optional(),
-});
-export type BlobWorkIntent = z.infer<typeof IntentSchema>;
-
-const StateSchema = z.enum(["pending", "running", "failed", "conflict", "uploaded_unverified", "verified", "registered", "completed"]);
-const TaskSchema = IntentSchema.extend({
-  taskId: z.string().uuid(),
-  state: StateSchema,
-  queuedAt: z.string(),
-  updatedAt: z.string(),
-  attempts: z.number().int().nonnegative(),
-  result: z.unknown().optional(),
-  error: z.object({ code: z.string(), message: z.string(), checkedAt: z.string() }).nullable(),
-});
-export type BlobWorkTask = z.infer<typeof TaskSchema>;
+export type BlobWorkTarget = z.infer<typeof BlobWorkTargetSchema>;
+export type BlobWorkIntent = z.infer<typeof BlobWorkIntentSchema>;
+export type BlobWorkTask = z.infer<typeof BlobWorkTaskSchema>;
 
 type BlobWorkFinish = { readonly state: "verified" | "registered" | "completed"; readonly result?: unknown };
 export type BlobWorkHandler = (task: BlobWorkTask, noteUpload: (result: unknown) => void) => Promise<BlobWorkFinish>;
@@ -49,7 +28,7 @@ function hasWorkTable(db: Database): boolean {
 
 function decodeTask(row: unknown): BlobWorkTask {
   const encoded = z.object({ target: z.string(), payload: z.string(), result: z.string().nullable(), error: z.string().nullable() }).passthrough().parse(row);
-  return TaskSchema.parse({ ...encoded,
+  return BlobWorkTaskSchema.parse({ ...encoded,
     target: JSON.parse(encoded.target), payload: JSON.parse(encoded.payload),
     result: encoded.result === null ? null : JSON.parse(encoded.result),
     error: encoded.error === null ? null : JSON.parse(encoded.error),
@@ -67,7 +46,7 @@ function writeWorkDb<T>(root: string, run: (db: Database) => T): T {
 
 /** Accept local intent; target identity excludes aliases and all credentials. */
 export function enqueueBlobWork(root: string, input: BlobWorkIntent) {
-  const intent = IntentSchema.parse(input);
+  const intent = BlobWorkIntentSchema.parse(input);
   return writeWorkDb(root, db => db.transaction(() => {
     if (!hasWorkTable(db)) db.exec(`
       CREATE TABLE blob_work (

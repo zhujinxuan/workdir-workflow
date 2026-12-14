@@ -1,4 +1,5 @@
 import fs, { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import type { HostBlobLocation } from "../schemas/blob-host.ts";
@@ -184,14 +185,17 @@ interface VerifiedBlobCandidate {
   readonly attempts: readonly BlobReadFailure[];
 }
 
-async function findVerifiedBlobCandidate(
+/** Verify candidates in order, optionally filling a private staging path owned by the caller. */
+export async function verifyBlobCandidates(
   query: BlobQuery,
   candidates: Iterable<BlobCandidate> | AsyncIterable<BlobCandidate>,
   staged?: string,
 ): Promise<VerifiedBlobCandidate> {
   const attempts: BlobReadFailure[] = [];
   for await (const candidate of candidates) {
-    const file = staged === undefined ? undefined : await open(staged, "w", 0o600);
+    const file = staged === undefined ? undefined : await open(
+      staged, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o600,
+    );
     try {
       const size = await consumeCandidate(query, candidate, file);
       return {
@@ -219,7 +223,7 @@ export async function withVerifiedBlobSnapshot<T>(
   const stageDir = await fs.mkdtemp(path.join(scratchRoot, "wpkg-blob-backfill-"));
   const staged = path.join(stageDir, "blob");
   try {
-    const result = await findVerifiedBlobCandidate(query, candidates, staged);
+    const result = await verifyBlobCandidates(query, candidates, staged);
     return await use(staged, result);
   } finally {
     await rm(stageDir, { recursive: true, force: true });
@@ -236,7 +240,7 @@ export async function readBlobCandidates(
   const stageDir = destination === undefined ? undefined : await fs.mkdtemp(path.join(path.dirname(destination), ".wpkg-blob-read-"));
   const staged = stageDir === undefined ? undefined : path.join(stageDir, "blob");
   try {
-    const result = await findVerifiedBlobCandidate(query, candidates, staged);
+    const result = await verifyBlobCandidates(query, candidates, staged);
     if (staged !== undefined && destination !== undefined && !publishArchiveNoReplace(staged, destination)) {
       throw destinationExists(destination);
     }

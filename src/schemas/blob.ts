@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BlobWorkObservationSchema } from "./blob-work.ts";
 import { PackageRoleSchema, Sha256PrefixedSchema } from "./package.ts";
 
 const CountSchema = z.number().int().nonnegative();
@@ -40,12 +41,14 @@ export const BlobStatusResultSchema = z.object({
   overBudget: z.boolean(),
   utilizationPercent: z.number().finite().nonnegative(),
   configuredMirrorCount: CountSchema,
-  onlineMirrorCount: CountSchema,
-  unsyncedBlobCount: CountSchema,
+  onlineMirrorCount: z.null(),
+  unsyncedBlobCount: z.null(),
   dehydratedPackageCount: CountSchema,
   dehydratedFileCount: CountSchema,
   dehydratedPackages: z.array(DehydratedPackageSummarySchema),
-  mirrors: z.array(BlobMirrorDescriptorSchema),
+  mirrors: z.array(BlobMirrorDescriptorSchema.extend({ online: z.null() })),
+  observedAt: z.string().datetime(),
+  work: z.array(BlobWorkObservationSchema),
 }).strict();
 
 export const BlobPushResultSchema = z.object({

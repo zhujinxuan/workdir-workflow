@@ -223,7 +223,7 @@ test("two archived Source paths share one cached blob and an over-budget prune r
   expect(events.some((event) => /^\S+ \S+ (?:wpkg-blobs(?:\/|$)|\.keep$)/.test(event)), events.join("\n")).toBe(false);
 
   const status = BlobStatusResultSchema.parse(f.run(["blob", "status"]).data);
-  expect(status).toMatchObject({ budgetBytes: 1, overBudget: true, localBlobCount: 1, onlineMirrorCount: 1 });
+  expect(status).toMatchObject({ budgetBytes: 1, overBudget: true, localBlobCount: 1, onlineMirrorCount: null });
   const prune = f.run(["blob", "prune"], { exitCode: 3 });
   expect(prune.error).toMatchObject({
     code: "PRUNE_UNMIRRORED_REFUSED",

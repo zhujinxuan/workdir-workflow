@@ -61,7 +61,7 @@ export function buildBlobWorkCommand(
           const data = await startBlobWorkInBackground(configPath, root, this.cwd, this.env);
           return { data, humanText: `Started a one-shot blob worker (PID ${data.pid}).` };
         }
-        const data = await drainBlobWork(root, blobWorkHandlers(config, this.env, this.cwd), flags.retry);
+        const data = await drainBlobWork(root, blobWorkHandlers(config, this.env, this.cwd, root), flags.retry);
         if (data.state === "busy") return { data, humanText: "A worker is already active for this Workdirs root." };
         const lines = data.tasks.map(task => `  ${task.taskId} ${task.kind} ${task.sha256 ?? task.key}: ${task.state}${task.error === null ? "" : ` (${task.error.code}: ${task.error.message})`}`);
         return { data, humanText: [`Blob work drained (${data.tasks.length} task(s)).`, ...lines].join("\n") };
