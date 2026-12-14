@@ -32,9 +32,10 @@ To keep the config elsewhere, use `--config /path/to/config.json` or set `WPKG_C
 | Group | Scope and entry points |
 |---|---|
 | `bun-wpkg case` | `new <slug> --project <name>`, `copy <pkg_ref>`, `doctor [--case <path>]` |
-| `bun-wpkg pkg` | `ingest <slug> --from <path>`, `draft new/run/list/discard`, `seal <draft>`, `trace <pkg_ref>`, `diff <pkg_ref> <pkg_ref>` |
+| `bun-wpkg pkg` | `ingest <slug> --from <path> [--local-only]`, `draft new/run/list/discard`, `seal <draft>`, `trace <pkg_ref>`, `diff <pkg_ref> <pkg_ref>` |
 | `bun-wpkg project` | `deliver create/attach-verify/pack/cancel`, `dispatch`, `slot set/list/check/bundle`, `retitle`, `repair-links`, `doctor`, `view [project]` |
 | `bun-wpkg blob` | `status`, `push [project-or-case]`, `pull <case-or-pkg-ref>`, `prune [--budget <size>] [--case <path>]` |
+| `bun-wpkg blob` by SHA-256 | `read <sha256> --to <new-file>`, `verify <sha256>`, `preview <sha256>`, `register --backend <name> --rel-path <path>`, `backfill <sha256>` |
 | `bun-wpkg view` | Browse active Projects under the configured workdirs root |
 
 `<pkg_ref>` accepts a full `sha256:` Package ID, unique hexadecimal prefix, Store directory name, `delivery:<folder>`, or `current:<slot>` in the relevant scope. Resolve those references to full IDs for Recipe Input Slots; a mutable Current Slot is not a compute dependency.
@@ -53,7 +54,7 @@ With `--help --json` or `--version --json`, read the informational text from `da
 
 - **Deliver:** Use the [Project delivery playbook](references/project-delivery.md) for Deliveries, Dispatch Records, Current Slots, and link repair. Author `registry/timeline.md` only from user-supplied narrative; do not infer decisions from Package activity.
 - **Retitle:** `bun-wpkg project retitle <pkg_ref> "New title"` updates the README H1 across all Case copies of that Package in the Project. With `delivery:<folder>` it updates the Delivery title instead. Neither operation changes IDs, paths, or Links. Do not edit sealed files directly.
-- **Source storage:** `bun-wpkg pkg ingest` preserves originals and deduplicates files in the [Source Blob Cache](references/source-storage.md). Only CLI-managed, mirror-verified dehydration may remove local Source materializations.
+- **Source storage:** For [per-blob RustFS access or archived photos](references/source-storage.md#retrieve-one-source-blob), ingest with `--local-only` to avoid automatic mirror writes. Use `register` or `backfill` only with explicit authorization. An upload is not a verified read or permission to prune. Only CLI-managed, mirror-verified dehydration may remove local Source materializations.
 - **View:** Run `bun-wpkg view` to browse Projects or `bun-wpkg project view [project]` to start at one Project. Open the printed loopback URL and stop the read-only foreground Viewer with Ctrl+C. Use `--port` for a one-off override or see [Viewer port defaults](references/project-delivery.md#inspect-retitle-or-repair).
 
 [Domain glossary](CONTEXT.md) · [jz-toolshed / PPU](references/scenarios/jz-toolshed.md) · [QGIS Cases](references/scenarios/qgis.md)

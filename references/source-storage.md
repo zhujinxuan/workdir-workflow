@@ -9,3 +9,79 @@
 - `bun-wpkg blob pull <case-or-pkg-ref>` restores local outputs from verified bytes. Draft run, Seal, and Closure Copy can pull when they need a Dehydrated Source; if required bytes cannot be recovered, restore mirror access or supply the missing authoritative input in a new Source instead of patching its Store directory.
 - Ingest, push, pull, and prune check the actual paths they could change, including linked ancestors of missing destinations. If any is in a frozen v1–v4 tree, the command refuses before writing. Ingest checks digest-specific cache and mirror destinations before creating OS temporary snapshots. Using a verified mirror only as a read source is still allowed.
 - The Viewer can serve verified bytes from cache or an online mirror without writing cache files, Links, or timestamps. Doctor also reads without writing. Use explicit pull when a local consumer needs materialized files.
+
+## Retrieve one Source blob
+
+Use a complete SHA-256 (64 lowercase hex digits, with or without `sha256:`), not a Package ID. On the receiving machine you need the digest, storage configuration and read access, not the original Case, Manifest or photo database.
+
+```bash
+bun-wpkg blob read "$sha256" --to "$new_file" --size "$bytes"
+bun-wpkg blob verify "$sha256"
+```
+
+`read` verifies as it streams, then publishes to a **new** file in an existing directory. Omit `--size` when unknown. `verify` always reads RustFS itself; it cannot succeed on a local copy. A separate verification costs another full read, with possible request, retrieval and egress fees. Neither command writes to RustFS. With `--json`, inspect the actual location and time, and the reasons for earlier failed attempts. A successful read proves only what was read then.
+
+Add `blobRemote` to the local config. Use the same logical store IDs on both machines. Set the named environment variables outside the config; for temporary credentials, also set `credentials.sessionTokenEnv` to the token variable name. Use the RustFS S3 endpoint, not the web console. The region defaults to `us-east-1`.
+
+```json
+{
+  "defaultRoot": "./workdirs",
+  "blobRemote": {
+    "endpoint": "https://rustfs.example.org",
+    "credentials": {
+      "accessKeyIdEnv": "WPKG_ACCESS_KEY",
+      "secretAccessKeyEnv": "WPKG_SECRET_KEY"
+    },
+    "managedStore": "managed",
+    "stores": {
+      "managed": { "bucket": "engineering", "prefix": "wpkg-blobs" },
+      "fsp-archive": { "bucket": "field-survey-photos" }
+    }
+  }
+}
+```
+
+### Read-only local locations
+
+`read` tries the cache, local locations, online mirrors, shared record and managed address, in that order. To change it, set `blobRemote.order` to a permutation of `["cache", "locations", "mirrors", "shared", "managed"]`. An unavailable or corrupt candidate is skipped. The first match ends the search. `verify` only uses `shared` and `managed`.
+
+Keep `blobRemote.locations` on the reading machine. Each key is the full lowercase SHA-256 **without** `sha256:`. Values are ordered lists of exact paths relative to a configured root. For example, an external disk entry looks like this:
+
+```json
+{
+  "kind": "volume",
+  "host": "asus",
+  "volume": { "kind": "windows-volume-guid", "id": "2eca078d-5cbc-43d3-aff8-7e8511f60d0e" },
+  "path": "field-survey-photos/pano.jpg"
+}
+```
+
+Use the registering machine's hostname and the OS-reported `windows-volume-guid` or `linux-filesystem-uuid`, not the current drive letter. On another machine, explicitly add the entry's `host` and `volume` pair to that machine's `blobRemote.volumeBindings` array. A missing or ambiguous mount is skipped. No disk marker is created. This does **not** make the disk a writable mirror or authorize `prune`.
+
+For a fixed directory, set `blobRemote.roots` to a mapping such as `{"imports":"D:/imports"}` and use `{"kind":"host","host":"asus","root":"imports","path":"pano.jpg"}` in the same list. A host name restricts local use; it never initiates a remote connection. Neither local location type is published to RustFS.
+
+### Register an existing `fsp` photo
+
+On the sending machine, bind the actual RustFS backend to its logical archive store, e.g. set `blobRemote.fspBackends` to `{"rustfs":"fsp-archive"}`. Keep the archive separate from the managed root. Do not map an external disk backend to RustFS. Use the exact `backend` and `rel_path` from `fsp`, never a path guessed from dates or short hashes.
+
+```bash
+bun-wpkg blob register --backend "$backend" --rel-path "$rel_path" \
+  --blake3 "$full_blake3" --sha256 "$sha256"
+```
+
+Pass each known digest; omit only unknown ones. Registration reads the original once to compute SHA-256 and size and check the supplied digests. To also ingest a local Source from that download, add `--ingest "$slug" --case "$case_dir"`. Plain `pkg ingest` does not register anything.
+
+Registration requires archive and location-record read access and explicit permission to create a JSON record under the managed `locations/sha256/` prefix. Matching records are reused; conflicting records aren't overwritten. The receiver only needs the shared stores and read access. The record is a lookup hint, **not** another copy or proof the original remains available.
+
+### Preview or backfill an ordinary blob
+
+```bash
+bun-wpkg blob preview "$sha256"
+bun-wpkg blob backfill "$sha256"
+```
+
+`preview` lists candidates and checks registration and target metadata. It can incur request charges. It neither downloads the blob nor probes write access. A same-size object is not proof of matching content. An inaccessible target is not a missing one.
+
+`backfill` is a separate write authorization. It checks the target afresh, verifies a source such as the cache or an online older mirror, and uses **rclone 1.72+** on `PATH` to conditionally create the missing managed object. Allow read access and conditional writes only to the managed content prefix. Registered photos are excluded even if the originals are missing. Do not use a mirror push as a substitute.
+
+An upload receipt means **uploaded, not read back**. Use `read` when you need the bytes or `verify` for an explicit remote check. Retry only the failed digest: existing content is checked, not blindly uploaded again. A conflict requires investigation; backfill never repairs or deletes either copy. These operations do not publish a Package or change the rules for `pull`, automatic restoration or `prune`.
