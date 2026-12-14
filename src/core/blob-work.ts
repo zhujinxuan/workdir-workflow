@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import { z } from "zod";
+import { ConfirmedPruneIntent } from "../schemas/blob-work.ts";
 import type { BlobRemoteConfig } from "../schemas/blob-remote.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
 import { EXIT_PRECONDITION } from "../schemas/exit-code.ts";
 import { backfillManagedBlob } from "./blob-backfill.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates, verifyBlobCandidates, type BlobQuery } from "./blob-read.ts";
 import { managedBlobLocation, requireBlobRemote, resolveRustFsEndpoint, rustFsCandidate } from "./blob-remote.ts";
-import { ConfirmedPruneIntent, PruneRoundProgress, pruneFileIdentity } from "./blob-prune-round.ts";
+import { PruneRoundProgress, pruneFileIdentity } from "./blob-prune-round.ts";
+import { sharedBlobCandidates } from "./blob-shared.ts";
 import { enqueueBlobWork, latestPruneWork, PRUNE_WORK_KIND, type BlobWorkHandler, type BlobWorkTarget } from "./blob-work-queue.ts";
 import { bindRustFsPruneTarget, blobCacheWatermarks, pruneBlobs, resolveWorkdirsRoot, scanLocalBlobs, storeVerifiedBlobSnapshot } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
@@ -14,6 +16,11 @@ import { assertNotFrozenLegacy } from "./freeze.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 const UploadCheckpoint = z.object({ status: z.literal("uploaded_unverified"), size: z.number().int().nonnegative().safe(), checkedAt: z.string() });
+
+function sameTarget(left: BlobWorkTarget | null, right: BlobWorkTarget | null): boolean {
+  return left !== null && right !== null &&
+    left.origin === right.origin && left.bucket === right.bucket && left.prefix === right.prefix;
+}
 
 /** Only local configuration is used to identify the exact RustFS namespace. */
 export function rustFsBlobWorkTarget(remote: BlobRemoteConfig, env: Env, store: string): BlobWorkTarget {
@@ -62,6 +69,7 @@ function pruneReadbackTarget(config: WpkgConfig, env: Env, root: string): BlobWo
 }
 
 export function confirmBlobPrune(root: string, config: WpkgConfig, env: Env, cwd: string) {
+  assertNotFrozenLegacy([root], cwd);
   const latest = latestPruneWork(root);
   if (latest !== null && (latest.state === "pending" || latest.state === "running")) {
     return { ...latest, workdirsRoot: root, received: true as const, reused: true };
@@ -73,7 +81,6 @@ export function confirmBlobPrune(root: string, config: WpkgConfig, env: Env, cwd
     return { state: "below-high-water" as const, workdirsRoot: root, localBytes, ...watermarks };
   }
   const rootStat = fs.lstatSync(root, { bigint: true });
-  assertNotFrozenLegacy([root], cwd);
   const intent = ConfirmedPruneIntent.parse({
     ...watermarks, rootIdentity: pruneFileIdentity(rootStat), readbackTarget: pruneReadbackTarget(config, env, root),
     hddIds: (config.mirrors?.removableHdds ?? []).map(hdd => hdd.mirror_uuid.trim().toLowerCase()),
@@ -97,50 +104,58 @@ export function blobWorkHandlers(
   const backfill: BlobWorkHandler = async (task, noteUpload) => {
     const remote = requireBlobRemote(config.blobRemote);
     const current = rustFsBlobWorkTarget(remote, env, remote.managedStore);
-    if (task.target === null || task.target.origin !== current.origin || task.target.bucket !== current.bucket || task.target.prefix !== current.prefix) {
+    if (!sameTarget(task.target, current)) {
       throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_TARGET_CHANGED",
         "The configured managed RustFS target no longer matches this task. Restore the originally authorized endpoint, bucket and prefix before retrying.");
     }
     if (task.sha256 === null) throw new Error("Backfill requires a digest");
-    const query: BlobQuery = { sha256: task.sha256, ...(task.size === null ? {} : { size: task.size }) };
-    let size: number;
-    if (task.result === null) {
-      const result = await backfillManagedBlob(config, env, cwd, query, (size, checkedAt) =>
-        noteUpload({ status: "uploaded_unverified", size, checkedAt }));
-      if (result.status === "registered") return { state: "registered", result };
-      if (result.status === "already_verified") return { state: "verified", result: { ...result, status: "verified" } };
-      size = result.size;
-    } else {
-      // A recorded upload needs direct read-back, never another PUT on retry.
-      size = UploadCheckpoint.parse(task.result).size;
-    }
+    const previousUpload = task.result === null ? null : UploadCheckpoint.parse(task.result);
+    const size = previousUpload?.size ?? task.size;
+    const query: BlobQuery = { sha256: task.sha256, ...(size === null ? {} : { size }) };
     const location = managedBlobLocation(remote, query);
-    try {
-      const result = await readBlobCandidates({ ...query, size }, [rustFsCandidate(remote, env, location)]);
-      return { state: "verified", result };
-    } catch (error) {
-      if (!(error instanceof BlobNotVerifiedError)) throw error;
-      const conflict = error.attempts.some(attempt => attempt.status === "corrupt");
-      throw new WpkgError(error.exitCode, conflict ? "BLOB_BACKFILL_CONFLICT" : "BLOB_BACKFILL_READBACK_FAILED", error.message);
+    if (previousUpload !== null) {
+      // A checkpointed upload is only claimed on explicit retry. Recreate
+      // only after the exact GET says missing AND normal backfill rechecks
+      // the shared record and HEAD (both before and under the write lock).
+      try {
+        const result = await readBlobCandidates(query, [rustFsCandidate(remote, env, location)]);
+        return { state: "verified", result };
+      } catch (error) {
+        if (!(error instanceof BlobNotVerifiedError)) throw error;
+        const status = error.attempts[0]?.status;
+        if (status !== "missing") {
+          throw new WpkgError(error.exitCode, status === "corrupt" ? "BLOB_BACKFILL_CONFLICT" : "BLOB_BACKFILL_READBACK_FAILED", error.message);
+        }
+      }
     }
+    const result = await backfillManagedBlob(config, env, cwd, query, (size, checkedAt) =>
+      noteUpload({ status: "uploaded_unverified", sha256: query.sha256, location, size, checkedAt }));
+    if (result.status === "registered") return { state: "registered", result };
+    if (result.status === "already_verified") return { state: "verified", result: { ...result, status: "verified" } };
+    return { state: "uploaded_unverified", result };
   };
   const prefetch: BlobWorkHandler = async task => {
     const remote = requireBlobRemote(config.blobRemote);
     const target = task.target;
     if (target === null || task.sha256 === null) throw new Error("Prefetch requires a digest and RustFS target");
     // Match the physical namespace, not an alias that may have been rebound.
-    const store = Object.keys(remote.stores).find(id => {
+    const stores = Object.keys(remote.stores).filter(id => {
       const address = remote.stores[id]!;
       return address.bucket === target.bucket && (address.prefix ?? "") === target.prefix;
     });
+    const [store] = stores;
     if (store === undefined || rustFsBlobWorkTarget(remote, env, store).origin !== target.origin) {
       throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_TARGET_CHANGED",
         "The captured RustFS endpoint, bucket and prefix are no longer configured. Restore the original target before retrying.");
     }
     const query: BlobQuery = { sha256: task.sha256, ...(task.size === null ? {} : { size: task.size }) };
-    const source = rustFsCandidate(remote, env, { ...managedBlobLocation(remote, query), store });
+    const candidates = async function* () {
+      // Preserve the direct content-addressed path as the no-lookup fast path.
+      yield rustFsCandidate(remote, env, { ...managedBlobLocation(remote, query), store });
+      yield* sharedBlobCandidates(remote, env, query, location => stores.includes(location.store));
+    };
     const { verified, alreadyExisted } = await storeVerifiedBlobSnapshot(
-      workdirsRoot, snapshot => verifyBlobCandidates(query, [source], snapshot), query.sha256,
+      workdirsRoot, snapshot => verifyBlobCandidates(query, candidates(), snapshot), query.sha256,
     );
     return { state: "verified", result: { ...verified, alreadyExisted } };
   };
@@ -158,8 +173,7 @@ export function blobWorkHandlers(
       round: {
         taskId: task.taskId, intent, progress,
         checkpoint: (next, candidates) => checkpoint(next, candidates === undefined ? undefined : { ...intent, candidates }),
-        readbackStillMatches: expected !== null && target !== null &&
-          target.origin === expected.origin && target.bucket === expected.bucket && target.prefix === expected.prefix,
+        readbackStillMatches: sameTarget(target, expected),
       },
     });
     return { state: "completed", result: { ...result, checkedAt: new Date().toISOString() } };

@@ -90,18 +90,13 @@ test("backfills a missing managed blob from an online legacy mirror without clai
   }
 });
 
-test("concurrent enqueue receipts do not contact RustFS and detached work does not wait on its read-back", async () => {
-  const reading = Promise.withResolvers<void>();
+test("concurrent enqueue is offline and detached work returns without waiting on the transfer", async () => {
+  const unlocking = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const fixture = writableFixture(request => {
+  const fixture = writableFixture(async request => {
     if (request.method === "DELETE" && new URL(request.url).pathname === LOCK_PATH && fixture.objects.has(TARGET_PATH)) {
-      fixture.objects.set(TARGET_PATH, async request => {
-        if (request.method === "GET") {
-          reading.resolve();
-          await release.promise;
-        }
-        return new Response(request.method === "HEAD" ? null : BYTES);
-      });
+      unlocking.resolve();
+      await release.promise;
     }
   });
   try {
@@ -119,18 +114,18 @@ test("concurrent enqueue receipts do not contact RustFS and detached work does n
     expect(receipts.map(receipt => receipt.reused).sort()).toEqual([false, true]);
     expect(fixture.requests).toEqual([]);
 
-    // Hold the actual target read open. A worker inheriting the launching CLI's
-    // pipes would prevent fixture.run() from returning while that read waits.
+    // Hold the transfer's lock release open. The launcher must not inherit
+    // the worker's pipes or wait for the worker to complete.
     const worker = await fixture.run(["blob", "work", "--background"]);
     expect(worker.envelope).toMatchObject({ ok: true, data: { state: "started" } });
-    await reading.promise;
+    await unlocking.promise;
     const during = await fixture.run(args);
     expect(during.envelope).toMatchObject({
       ok: true, data: { taskId, state: "uploaded_unverified", reused: true },
     });
     const status = BlobStatusResultSchema.parse((await fixture.run(["blob", "status"])).envelope.data);
     expect(status).toMatchObject({ onlineMirrorCount: null, work: [{
-      taskId, sha256: SHA256, kind: "backfill", state: "uploaded_unverified", retryable: false,
+      taskId, sha256: SHA256, kind: "backfill", state: "uploaded_unverified", retryable: true,
       result: { status: "uploaded_unverified", checkedAt: expect.any(String) },
     }] });
     expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { state: "busy" } });
@@ -140,12 +135,12 @@ test("concurrent enqueue receipts do not contact RustFS and detached work does n
       expect(result.envelope.ok).toBe(true);
       if (z.object({ state: z.string() }).parse(result.envelope.data).state === "drained") break;
     }
-    expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+    expect(fixture.requests).toEqual(BACKFILL_WRITE);
   } finally {
     release.resolve();
     await fixture.close();
   }
-});
+}, 15_000);
 
 test("a backfill enqueued during prune read-back protects both cache and sealed outputs", async () => {
   const reading = Promise.withResolvers<void>();
@@ -232,22 +227,22 @@ test("a config redirect cannot move an accepted backfill, even while separately 
     const drained = await original.run(["blob", "work"]);
     expect(drained.envelope).toMatchObject({ ok: true, data: { tasks: [
       { taskId, state: "failed", error: { code: "BLOB_WORK_TARGET_CHANGED" } },
-      { taskId: other, state: "verified", result: { sha256: SHA256, size: 22 } },
+      { taskId: other, state: "uploaded_unverified", result: { sha256: SHA256, size: 22 } },
     ] } });
     expect(original.requests).toEqual([]);
-    expect(replacement.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+    expect(replacement.requests).toEqual(BACKFILL_WRITE);
     expect(readFileSync(cached, "utf8")).toBe(BYTES);
 
     writeFileSync(original.configPath, JSON.stringify(original.config));
     expect((await original.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [] } });
     expect((await original.run(["blob", "work", "--retry", taskId])).envelope)
-      .toMatchObject({ ok: true, data: { tasks: [{ taskId, attempts: 2, state: "verified" }] } });
-    expect(original.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+      .toMatchObject({ ok: true, data: { tasks: [{ taskId, attempts: 2, state: "uploaded_unverified" }] } });
+    expect(original.requests).toEqual(BACKFILL_WRITE);
   } finally {
     await original.close();
     await replacement.close();
   }
-});
+}, 15_000);
 
 test("upload and read-back failure stay distinct and explicit retry does not resend the bytes", async () => {
   let canRead = false;
@@ -262,6 +257,12 @@ test("upload and read-back failure stay distinct and explicit retry does not res
     const { taskId } = z.object({ taskId: z.string().uuid() }).parse((await fixture.run([...BACKFILL_ARGS, "--enqueue"])).envelope.data);
     expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [{
       taskId, state: "uploaded_unverified", result: { status: "uploaded_unverified", size: 22, checkedAt: expect.any(String) },
+      error: null,
+    }] } });
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [] } });
+    expect(fixture.requests).toEqual(BACKFILL_WRITE);
+    expect((await fixture.run(["blob", "work", "--retry", taskId])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "uploaded_unverified", result: { status: "uploaded_unverified", size: 22 },
       error: { code: "BLOB_BACKFILL_READBACK_FAILED", message: expect.stringContaining("403"), checkedAt: expect.any(String) },
     }] } });
     expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [] } });
@@ -270,6 +271,100 @@ test("upload and read-back failure stay distinct and explicit retry does not res
       taskId, state: "verified", result: { size: 22, sha256: SHA256 }, error: null,
     }] } });
     expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK, READ_BACK]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("ambiguous lock release preserves a readback-only upload checkpoint across worker restarts", async () => {
+  const fixture = writableFixture(request => {
+    if (request.method === "DELETE" && new URL(request.url).pathname === LOCK_PATH) {
+      return new Response(null, { status: 500 });
+    }
+  });
+  try {
+    putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    const { taskId } = z.object({ taskId: z.string().uuid() }).parse((await fixture.run([...BACKFILL_ARGS, "--enqueue"])).envelope.data);
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "uploaded_unverified", result: { status: "uploaded_unverified", size: 22 },
+      error: { code: "BLOB_WRITE_LOCK_RELEASE_FAILED" },
+    }] } });
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [] } });
+    expect(fixture.requests).toEqual(BACKFILL_WRITE);
+    expect((await fixture.run(["blob", "work", "--retry", taskId])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "verified", attempts: 2, error: null,
+    }] } });
+    expect(fixture.locks.has(LOCK_PATH)).toBe(true);
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a completed upload receipt never substitutes for fresh prune evidence or pins independently verified bytes", async () => {
+  const fixture = writableFixture();
+  try {
+    const mount = path.join(fixture.dir, "mounted");
+    const rustfsRoot = path.join(mount, "wpkg-blobs");
+    mkdirSync(rustfsRoot, { recursive: true });
+    writeFileSync(fixture.configPath, JSON.stringify({
+      ...fixture.config, mirrors: { rustfsRoot },
+      blobRemote: { ...fixture.config.blobRemote, mountBinding: { root: mount, bucket: "wpkg-test" } },
+    }));
+    const env = { WPKG_MIRROR_SCAN_DIRS: "" };
+    const source = putFile(fixture.dir, "source.bin", BYTES);
+    const { caseDir } = CaseNewResultSchema.parse((await fixture.run(["case", "new", "source", "--project", "test"], env)).envelope.data);
+    const ingest = await fixture.run(["pkg", "ingest", "source", "--from", source, "--case", caseDir, "--local-only"], env);
+    const { storeDir } = z.object({ storeDir: z.string() }).parse(ingest.envelope.data);
+    const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
+    const sealed = path.join(storeDir, "out", "source.bin");
+    expect((await fixture.run([...BACKFILL_ARGS, "--enqueue"], env)).envelope.ok).toBe(true);
+    expect((await fixture.run(["blob", "work"], env)).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      state: "uploaded_unverified", error: null,
+    }] } });
+    fixture.setObject(TARGET_PATH, "x".repeat(22));
+    const prune = ["blob", "prune", "--budget", "0B"];
+    expect((await fixture.run(prune, env)).envelope).toMatchObject({ ok: false, error: { code: "PRUNE_UNMIRRORED_REFUSED" } });
+    expect(readFileSync(cached, "utf8")).toBe(BYTES);
+    expect(readFileSync(sealed, "utf8")).toBe(BYTES);
+    fixture.setObject(TARGET_PATH, BYTES);
+    expect((await fixture.run(prune, env)).envelope).toMatchObject({ ok: true, data: { evictedBlobs: 1, unlinkedHardlinks: 1 } });
+    expect(existsSync(cached)).toBe(false);
+    expect(existsSync(sealed)).toBe(false);
+    const readback = [{ method: "HEAD", path: TARGET_PATH }, READ_BACK];
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, ...readback, ...readback]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("explicit retry only touches the named task and recreates a lost upload only after confirmed absence", async () => {
+  const fixture = writableFixture();
+  try {
+    putFile(fixture.config.defaultRoot, `.wpkg-blobs/${BLOB_PATH}`, BYTES);
+    const backfill = [...BACKFILL_ARGS, "--enqueue"];
+    const parseReceipt = z.object({ taskId: z.string().uuid() });
+    const { taskId } = parseReceipt.parse((await fixture.run(backfill)).envelope.data);
+    expect((await fixture.run(["blob", "work"])).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "uploaded_unverified",
+    }] } });
+    const other = parseReceipt.parse((await fixture.run(["blob", "prefetch", SHA256, "--store", "fsp-archive"])).envelope.data);
+    let headStatus = 403;
+    fixture.objects.set(TARGET_PATH, request => new Response(null, { status: request.method === "HEAD" ? headStatus : 404 }));
+    const retry = ["blob", "work", "--retry", taskId];
+    expect((await fixture.run(retry)).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "uploaded_unverified", error: { code: "BLOB_BACKFILL_TARGET_UNKNOWN" },
+    }] } });
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK, ...INSPECTION]);
+    headStatus = 404;
+    fixture.objects.delete(TARGET_PATH);
+    expect((await fixture.run(retry)).envelope).toMatchObject({ ok: true, data: { tasks: [{
+      taskId, state: "uploaded_unverified", attempts: 3, error: null,
+    }] } });
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, READ_BACK, ...INSPECTION, READ_BACK, ...BACKFILL_WRITE]);
+    expect(BlobStatusResultSchema.parse((await fixture.run(["blob", "status"])).envelope.data).work).toContainEqual(
+      expect.objectContaining({ taskId: other.taskId, state: "pending", attempts: 0 }),
+    );
   } finally {
     await fixture.close();
   }
@@ -338,7 +433,9 @@ test.each(["before send", "during transfer", "after storage accepted"] as const)
         expect(fixture.objects.has(TARGET_PATH)).toBe(false);
         expect(fixture.locks.has(LOCK_PATH)).toBe(true);
       } else {
-        expect(resumed.envelope).toMatchObject({ ok: true, data: { tasks: [{ taskId, attempts: 2, state: "verified" }] } });
+        expect(resumed.envelope).toMatchObject({ ok: true, data: { tasks: [{
+          taskId, attempts: 2, state: phase === "before send" ? "uploaded_unverified" : "verified",
+        }] } });
         expect(fixture.objects.has(TARGET_PATH)).toBe(true);
       }
       expect(fixture.requests.filter(request => request.path === TARGET_PATH && request.method === "PUT")).toEqual([UPLOAD]);

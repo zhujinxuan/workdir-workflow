@@ -12,7 +12,7 @@ import {
   type WpkgConfig,
 } from "../schemas/config.ts";
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
-import { readActiveBlobUses, type ActiveBlobUses } from "./blob-in-use.ts";
+import { acquireBlobUseLease, readActiveBlobUses, type ActiveBlobUses } from "./blob-in-use.ts";
 import { BLOBS_DIR_NAME } from "./blob-policy.ts";
 import { pruneFileIdentity, type ConfirmedPruneRound } from "./blob-prune-round.ts";
 import { collectBlobCacheChange, flushBlobCacheChanges, trackedBlobCacheBytes } from "./blob-cache-usage.ts";
@@ -20,6 +20,7 @@ import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blo
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
 import { rankBlobsByUse } from "./blob-usage.ts";
 import { listBlobWork, readBlobWorkProtectedDigests, withBlobWorkPruneGuard } from "./blob-work-queue.ts";
+import { withCurrentSlotPublicationLock } from "./current-slot.ts";
 import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard, type CurrentSlotBlobProtection } from "./current-slot-blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy, findFrozenLegacyAncestor } from "./freeze.ts";
@@ -925,17 +926,32 @@ export function blobCacheWatermarks(config: WpkgConfig) {
   return { highWaterBytes, lowWaterBytes: config.blobCache?.lowWaterBytes ?? Math.floor(highWaterBytes / 2) };
 }
 
-/** Foreground growth reports a cheap local count; status supplies the protection and reclaim estimate. */
+/** Measure local metadata for the estimate only on a high-water growth event. */
 export function takeBlobCacheGrowthAdvisories(loadConfig: () => WpkgConfig): string[] {
   const growth = flushBlobCacheChanges(scanLocalBlobs);
   if (growth.length === 0) return [];
+  let config: WpkgConfig;
   try {
-    const { highWaterBytes, lowWaterBytes } = blobCacheWatermarks(loadConfig());
-    return growth.filter(({ bytes }) => bytes >= highWaterBytes).map(({ root, bytes }) =>
-      `Source Blob Cache high-water reached at ${root}: ${bytes} bytes (high ${highWaterBytes}, target ${lowWaterBytes}). Run wpkg blob status for local reclaim, protection, and readback estimates; use wpkg blob prune --confirm to authorize one background round.`);
+    config = loadConfig();
   } catch {
     return ["Source Blob Cache grew; its local watermark config could not be reloaded. Use wpkg blob status to inspect usage."];
   }
+  const { highWaterBytes, lowWaterBytes } = blobCacheWatermarks(config);
+  const advisories: string[] = [];
+  for (const { root, bytes } of growth) {
+    if (bytes < highWaterBytes) continue;
+    const summary = `Source Blob Cache high-water reached at ${root}: ${bytes} bytes (high ${highWaterBytes}, target ${lowWaterBytes}).`;
+    try {
+      const estimate = estimateBlobWatermark({ config, cwd: root }, root, scanLocalBlobs(root),
+        indexSourceHardlinks(listCasesInRoot(root)), lowWaterBytes);
+      advisories.push(`${summary} ${estimate.protectedBytes} protected bytes, up to ${estimate.potentialReclaimBytes} bytes reclaimable, ` +
+        `up to ${estimate.potentialReadbackBytes} remote bytes to verify. Use wpkg blob prune --confirm to authorize one background round.`,
+        ...estimate.advisories);
+    } catch (error) {
+      advisories.push(`${summary} Cannot estimate safe reclamation: ${error instanceof Error ? error.message : String(error)}.`);
+    }
+  }
+  return advisories;
 }
 
 export function listCaseSourcePackages(caseDir: string): SourcePackageRecord[] {
@@ -1216,11 +1232,7 @@ export function getBlobStatus(options: {
         options, workdirsRoot, localBlobs, estimateRefs, watermarks.lowWaterBytes,
       ),
     },
-    work: work.map(({ key: _key, payload: _payload, ...task }) => ({
-      ...task,
-      retryable: task.kind !== "prune" && (task.state === "failed" || task.state === "conflict" ||
-        (task.state === "uploaded_unverified" && task.error !== null)),
-    })),
+    work,
   };
 }
 
@@ -1379,15 +1391,25 @@ interface BlobPruneOptions {
   readonly caseOption?: string;
 }
 
+interface BlobTally {
+  count: number;
+  bytes: number;
+}
+
+function protectionCounts(slotProtected: BlobTally, activeProtected: BlobTally) {
+  return {
+    protectedBlobCount: slotProtected.count, protectedBytes: slotProtected.bytes,
+    activeBlobCount: activeProtected.count, activeBytes: activeProtected.bytes,
+  };
+}
+
 interface BlobPruneScope {
   readonly workdirsRoot: string;
   readonly scopedCaseDir: string | undefined;
   readonly budgetBytes: number;
   readonly initialBytes: number;
-  readonly protectedBlobCount: number;
-  readonly protectedBytes: number;
-  readonly activeBlobCount: number;
-  readonly activeBytes: number;
+  readonly slotProtected: BlobTally;
+  readonly activeProtected: BlobTally;
   readonly active: ActiveBlobUses;
   readonly candidateBlobs: readonly LocalBlobEntry[];
   readonly protection: CurrentSlotBlobProtection;
@@ -1413,6 +1435,7 @@ function localPruneStat(root: string, filename: string): fs.BigIntStats | undefi
 }
 
 function readPruneScope(options: BlobPruneOptions, observed?: {
+  readonly root: string;
   readonly blobs: readonly LocalBlobEntry[];
   readonly refs: Map<Sha256Prefixed, SourceHardlinkRef[]>;
 }): BlobPruneScope {
@@ -1426,7 +1449,7 @@ function readPruneScope(options: BlobPruneOptions, observed?: {
   const workdirsRoot =
     scopedCaseDir !== undefined
       ? path.resolve(scopedCaseDir, "..", "..")
-      : resolveWorkdirsRoot(options.config, options.cwd);
+      : observed?.root ?? resolveWorkdirsRoot(options.config, options.cwd);
 
   const cacheIndex = path.join(getBlobStoreRoot(workdirsRoot), "sha256");
   const indexStat = localPruneStat(workdirsRoot, cacheIndex);
@@ -1468,28 +1491,26 @@ function readPruneScope(options: BlobPruneOptions, observed?: {
       : allLocalBlobs;
 
   const initialBytes = candidateBlobs.reduce((sum, b) => sum + b.size, 0);
-  let protectedBlobCount = 0;
-  let protectedBytes = 0;
+  const slotProtected: BlobTally = { count: 0, bytes: 0 };
   if (protection.state === "known") {
     for (const blob of candidateBlobs) {
       if (protection.protectedDigests.has(blob.sha256)) {
-        protectedBlobCount += 1;
-        protectedBytes += blob.size;
+        slotProtected.count++;
+        slotProtected.bytes += blob.size;
       }
     }
   }
-  let activeBlobCount = 0;
-  let activeBytes = 0;
+  const activeProtected: BlobTally = { count: 0, bytes: 0 };
   if (active.state === "known") {
     for (const blob of candidateBlobs) {
       if (active.digests.has(blob.sha256)) {
-        activeBlobCount++;
-        activeBytes += blob.size;
+        activeProtected.count++;
+        activeProtected.bytes += blob.size;
       }
     }
   }
   return { workdirsRoot, budgetBytes, scopedCaseDir, candidateBlobs, initialBytes, protection,
-    refsBySha, isInPruneScope, protectedBlobCount, protectedBytes, active, activeBlobCount, activeBytes };
+    refsBySha, isInPruneScope, active, slotProtected, activeProtected };
 }
 
 function localPruneCandidates(scope: BlobPruneScope, metadataOnly = false) {
@@ -1564,7 +1585,7 @@ function localPruneCandidates(scope: BlobPruneScope, metadataOnly = false) {
 
 function estimateBlobWatermark(options: BlobPruneOptions, root: string, blobs: readonly LocalBlobEntry[],
   refs: Map<Sha256Prefixed, SourceHardlinkRef[]>, lowWaterBytes: number) {
-  const scope = readPruneScope({ ...options, budget: `${lowWaterBytes}B` }, { blobs, refs });
+  const scope = readPruneScope({ ...options, budget: `${lowWaterBytes}B` }, { root, blobs, refs });
   const selection = localPruneCandidates(scope, true);
   const { eligible, totalProtectedBytes, queueProtectionError } = selection;
   const advisory = scope.protection.state === "unknown" ? scope.protection.reason
@@ -1619,10 +1640,7 @@ export function planBlobPrune(options: BlobPruneOptions): BlobPrunePlan {
     budgetBytes: scope.budgetBytes,
     initialBytes: scope.initialBytes,
     overBudgetBytes,
-    protectedBlobCount: scope.protectedBlobCount,
-    protectedBytes: scope.protectedBytes,
-    activeBlobCount: scope.activeBlobCount,
-    activeBytes: scope.activeBytes,
+    ...protectionCounts(scope.slotProtected, scope.activeProtected),
     pendingBlobCount: candidates.retainedBackfillCount,
     pendingBytes: candidates.pendingBytes,
     usageHistory: history,
@@ -1651,7 +1669,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
   const round = options.round;
   const resumed = round?.progress;
   const initialBytes = resumed?.initialBytes ?? observedBytes;
-  let { protectedBlobCount, protectedBytes, activeBlobCount, activeBytes } = scope;
+  const { slotProtected, activeProtected } = scope;
   if (!resumed && (observedBytes <= budgetBytes || (round !== undefined && observedBytes < round.intent.highWaterBytes))) {
     return {
       status: round === undefined ? "within-budget" : "below-high-water",
@@ -1665,10 +1683,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
       evictedBytes: 0,
       unlinkedHardlinks: 0,
       blockedUnmirroredCount: 0,
-      protectedBlobCount,
-      protectedBytes,
-      activeBlobCount,
-      activeBytes,
+      ...protectionCounts(slotProtected, activeProtected),
       dehydratedPackages: [],
       advisories: round === undefined ? [] : [
         `No new prune round ran: ${observedBytes} bytes are below the confirmed ${round.intent.highWaterBytes} byte high-water mark.`,
@@ -1689,7 +1704,9 @@ export async function pruneBlobs(options: BlobPruneOptions & {
 
   const selection = localPruneCandidates(scope);
   let snapshot = round?.intent.candidates;
-  const tombstone = round === undefined ? undefined : path.join(getBlobStoreRoot(workdirsRoot), `.prune-${round.taskId}.retiring`);
+  // Each candidate gets a fresh name. Reusing a recently deleted name can
+  // transplant another file's creation time on NTFS (file-system tunneling).
+  const retirementPath = (index: number) => path.join(getBlobStoreRoot(workdirsRoot), `.prune-${round!.taskId}-${index}.retiring`);
   let cursor = resumed?.cursor ?? 0;
   let remainingBytes = observedBytes;
   let evictedBlobs = resumed?.evictedBlobs ?? 0;
@@ -1697,30 +1714,95 @@ export async function pruneBlobs(options: BlobPruneOptions & {
   let unlinkedHardlinks = resumed?.unlinkedHardlinks ?? 0;
   let blockedUnmirroredCount = resumed?.blockedUnmirroredCount ?? 0;
   const directFailures = new Map(Object.entries(resumed?.verificationFailures ?? {}));
-  const save = (status: "checking" | "unlinking", candidates?: typeof snapshot, nextCursor = cursor) => {
+  let retirementAdvisory: string | undefined;
+  const save = (status: "checking" | "unlinking" | "restoring", candidates?: typeof snapshot, nextCursor = cursor) => {
     if (round === undefined) return;
     round.checkpoint({
       status, checkedAt: new Date().toISOString(), cursor: nextCursor, candidateCount: snapshot?.length ?? 0, initialBytes, remainingBytes,
       evictedBlobs, evictedBytes, unlinkedHardlinks, blockedUnmirroredCount, verificationFailures: Object.fromEntries(directFailures),
     }, candidates);
   };
-  if (tombstone !== undefined) {
-    const record = localPruneStat(workdirsRoot, tombstone);
-    if (record !== undefined) {
-      const interruptedUnlink = resumed?.status === "unlinking";
-      const candidate = snapshot?.[interruptedUnlink ? cursor : cursor - 1];
+  const assertConfirmedRoot = () => {
+    const rootStat = fs.lstatSync(workdirsRoot, { bigint: true, throwIfNoEntry: false });
+    if (!rootStat?.isDirectory() || pruneFileIdentity(rootStat) !== round!.intent.rootIdentity) {
+      throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_ROOT_CHANGED", "The confirmed Workdirs root changed during mirror verification.");
+    }
+  };
+  const settleRetirement = (file: string, index: number, status: "checking" | "unlinking" | "restoring") =>
+    withCurrentSlotPublicationLock(workdirsRoot, options.cwd, () => {
+      assertConfirmedRoot();
+      const record = localPruneStat(workdirsRoot, file);
+      const candidate = snapshot?.[index];
       if (!record?.isFile() || candidate === undefined || pruneFileIdentity(record) !== candidate.identity ||
           record.size !== BigInt(candidate.size)) {
         throw new WpkgError(EXIT_IO_OR_CORRUPT, "INVALID_PRUNE_CHECKPOINT", "Refused to remove an unrecognized prune retirement file.");
       }
-      if (interruptedUnlink) {
-        evictedBlobs++;
-        evictedBytes += candidate.size;
-        cursor++;
-        save("checking");
+      const blobPath = getBlobPath(workdirsRoot, candidate.sha256);
+      const cacheFile = localPruneStat(workdirsRoot, blobPath);
+      const slots = readCurrentSlotBlobProtection(workdirsRoot);
+      const active = readActiveBlobUses(workdirsRoot);
+      let retain: string | undefined;
+      if (slots.state === "unknown") retain = `Current Slot protection could not be established: ${slots.reason}`;
+      else if (slots.protectedDigests.has(candidate.sha256)) {
+        if (cacheFile === undefined || protection.state !== "known" || !protection.protectedDigests.has(candidate.sha256)) {
+          slotProtected.count++;
+          slotProtected.bytes += candidate.size;
+        }
+        retain = "an active Current Slot now protects it";
+      } else if (active.state === "unknown") retain = `active Source use could not be established: ${active.reason}`;
+      else if (active.digests.has(candidate.sha256)) {
+        if (cacheFile === undefined || scope.active.state !== "known" || !scope.active.digests.has(candidate.sha256)) {
+          activeProtected.count++;
+          activeProtected.bytes += candidate.size;
+        }
+        retain = "an active Source operation now needs it";
+      } else if (cacheFile !== undefined || status === "restoring") retain = "its cache path is being restored or was recreated";
+      if (retain === undefined) {
+        if (status === "unlinking") {
+          evictedBlobs++;
+          evictedBytes += candidate.size;
+          save("checking", undefined, index + 1);
+          status = "checking";
+        }
+        const cleared = withBlobWorkPruneGuard(workdirsRoot, candidate.sha256, () => {
+          unlinkReadOnlySafe(file);
+          return true;
+        });
+        if (cleared) {
+          collectBlobCacheChange(workdirsRoot, candidate.sha256, blobPath, false);
+          return;
+        }
+        retain = "backfill work now needs it";
       }
-      unlinkReadOnlySafe(tombstone);
-      collectBlobCacheChange(workdirsRoot, candidate.sha256, getBlobPath(workdirsRoot, candidate.sha256), false);
+      // Reinstall the retirement inode without replacing any cache path. A
+      // crash either leaves the durable retirement file or a canonical copy.
+      if (status === "checking") {
+        evictedBlobs--;
+        evictedBytes -= candidate.size;
+      }
+      save("restoring", undefined, index);
+      if (cacheFile === undefined) {
+        assertCacheWritePaths(workdirsRoot, [blobPath]);
+        fs.linkSync(file, blobPath);
+        remainingBytes += candidate.size;
+      } else if (!cacheFile?.isFile() || (pruneFileIdentity(cacheFile) !== candidate.identity && !matchesBlob(blobPath, candidate))) {
+        throw new WpkgError(EXIT_IO_OR_CORRUPT, "INVALID_PRUNE_CHECKPOINT", "Retained the retirement file because its cache path is not a verified copy.");
+      }
+      unlinkReadOnlySafe(file);
+      collectBlobCacheChange(workdirsRoot, candidate.sha256, blobPath, false);
+      save("checking", undefined, index + 1);
+      retirementAdvisory = `Retained ${candidate.sha256} during eviction recovery because ${retain}.`;
+    });
+  if (resumed !== undefined && resumed !== null) {
+    const index = resumed.status === "checking" ? cursor - 1 : cursor;
+    const retirement = retirementPath(index);
+    if (index >= 0 && localPruneStat(workdirsRoot, retirement) !== undefined) {
+      settleRetirement(retirement, index, resumed.status);
+      cursor = index + 1;
+    } else if (resumed.status === "restoring") {
+      // Restoration finished before the worker could advance the checkpoint.
+      cursor++;
+      save("checking");
     }
   }
   let ordered: (LocalBlobEntry | undefined)[];
@@ -1769,6 +1851,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
     const blob = ordered[cursor];
     if (blob === undefined) continue;
     save("checking");
+    const tombstone = round === undefined ? undefined : retirementPath(cursor);
     let retired = false;
 
     const refs = refsBySha.get(blob.sha256) ?? [];
@@ -1840,15 +1923,11 @@ export async function pruneBlobs(options: BlobPruneOptions & {
       retainedDriftedCount += 1;
       continue;
     }
-    if (round !== undefined && (trackedBlobCacheBytes(workdirsRoot) ?? Infinity) <= budgetBytes) {
-      remainingBytes = actualRemainingBytes();
-      if (remainingBytes <= budgetBytes) break;
-    }
     const unlink = (): true | undefined => {
       if (round !== undefined) {
-        const rootStat = fs.lstatSync(workdirsRoot, { bigint: true, throwIfNoEntry: false });
-        if (!rootStat?.isDirectory() || pruneFileIdentity(rootStat) !== round.intent.rootIdentity) {
-          throw new WpkgError(EXIT_PRECONDITION, "BLOB_WORK_ROOT_CHANGED", "The confirmed Workdirs root changed during mirror verification.");
+        assertConfirmedRoot();
+        if (tombstone !== undefined && localPruneStat(workdirsRoot, tombstone) !== undefined) {
+          throw new WpkgError(EXIT_IO_OR_CORRUPT, "INVALID_PRUNE_CHECKPOINT", "Refused to overwrite an existing prune retirement file.");
         }
         const current = localPruneStat(workdirsRoot, blob.blobPath);
         const authorized = snapshot?.[cursor];
@@ -1913,24 +1992,33 @@ export async function pruneBlobs(options: BlobPruneOptions & {
     // The publication lock and the work database guard cover the same local
     // unlinks. Neither was held while verifying the independent copy.
     let workProtected = false;
+    let reachedBudget = false;
     save("unlinking");
     const guard = withCurrentSlotBlobPruneGuard(workdirsRoot, options.cwd, blob.sha256, () => {
+      if (round !== undefined && (trackedBlobCacheBytes(workdirsRoot) ?? 0) <= budgetBytes) {
+        remainingBytes = actualRemainingBytes();
+        if (remainingBytes <= budgetBytes) {
+          reachedBudget = true;
+          return;
+        }
+      }
       const active = readActiveBlobUses(workdirsRoot);
       if (active.state === "unknown") {
         activeUseBlocked = active.reason;
         return;
       }
       if (active.digests.has(blob.sha256)) {
-        activeBlobCount++;
-        activeBytes += blob.size;
+        activeProtected.count++;
+        activeProtected.bytes += blob.size;
         return;
       }
       workProtected = !withBlobWorkPruneGuard(workdirsRoot, blob.sha256, unlink);
     });
     if (retired && tombstone !== undefined) {
       save("checking", undefined, cursor + 1);
-      unlinkReadOnlySafe(tombstone);
+      settleRetirement(tombstone, cursor, "checking");
     }
+    if (reachedBudget) break;
     if (activeUseBlocked !== undefined) break;
     if (workProtected) retainedBackfillCount += 1;
     if (guard.state === "unknown") {
@@ -1938,8 +2026,8 @@ export async function pruneBlobs(options: BlobPruneOptions & {
       break;
     }
     if (guard.state === "protected") {
-      protectedBlobCount += 1;
-      protectedBytes += blob.size;
+      slotProtected.count++;
+      slotProtected.bytes += blob.size;
     }
   }
   if (round !== undefined) remainingBytes = actualRemainingBytes();
@@ -1953,7 +2041,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
       EXIT_PRECONDITION,
       "PRUNE_UNMIRRORED_REFUSED",
       `Refused to evict ${blockedUnmirroredCount} blob(s). ${unverifiedReason} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over the ${budgetBytes} byte budget).` +
-        (protectedBlobCount === 0 ? "" : ` Current Slots protected ${protectedBlobCount} cache blob(s) (${protectedBytes} bytes).`) +
+        (slotProtected.count === 0 ? "" : ` Current Slots protected ${slotProtected.count} cache blob(s) (${slotProtected.bytes} bytes).`) +
         (backfillReason === "" ? "" : ` ${backfillReason}`),
       {
         workdirsRoot,
@@ -1962,19 +2050,16 @@ export async function pruneBlobs(options: BlobPruneOptions & {
         remainingBytes,
         overBudgetBytes,
         blockedUnmirroredCount,
-        protectedBlobCount,
-        protectedBytes,
-        activeBlobCount,
-        activeBytes,
+        ...protectionCounts(slotProtected, activeProtected),
         onlineMirrors: independentMirrors.map((m) => m.label),
       },
     );
   }
 
-  const advisories: string[] = [];
+  const advisories: string[] = retirementAdvisory === undefined ? [] : [retirementAdvisory];
   const status = remainingBytes <= budgetBytes ? "pruned" : "partial";
-  if (protectedBlobCount !== 0) {
-    advisories.push(`Current Slots protected ${protectedBlobCount} cache blob(s) (${protectedBytes} bytes); ${overBudgetBytes} bytes over budget.`);
+  if (slotProtected.count !== 0) {
+    advisories.push(`Current Slots protected ${slotProtected.count} cache blob(s) (${slotProtected.bytes} bytes); ${overBudgetBytes} bytes over budget.`);
   }
   if (backfillReason !== "") advisories.push(backfillReason);
   if (selection.queueProtectionError !== undefined) {
@@ -1983,8 +2068,8 @@ export async function pruneBlobs(options: BlobPruneOptions & {
   if (slotProtectionBlocked !== undefined) {
     advisories.push(`Prune stopped because Current Slot protection could not be established: ${slotProtectionBlocked} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over budget).`);
   }
-  if (activeBlobCount > 0) {
-    advisories.push(`Retained ${activeBlobCount} cache blob(s) (${activeBytes} bytes) in active Source use.`);
+  if (activeProtected.count > 0) {
+    advisories.push(`Retained ${activeProtected.count} cache blob(s) (${activeProtected.bytes} bytes) in active Source use.`);
   }
   if (activeUseBlocked !== undefined) {
     advisories.push(`Prune stopped because active Source use could not be established: ${activeUseBlocked} ${remainingBytes} bytes retained (${overBudgetBytes} bytes over budget).`);
@@ -2022,10 +2107,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
     evictedBytes,
     unlinkedHardlinks,
     blockedUnmirroredCount,
-    protectedBlobCount,
-    protectedBytes,
-    activeBlobCount,
-    activeBytes,
+    ...protectionCounts(slotProtected, activeProtected),
     dehydratedPackages: Array.from(dehydratedPkgDirs).sort(),
     advisories,
   };
@@ -2263,6 +2345,13 @@ export function pullBlobs(options: {
   for (const target of targets) {
     assertRehydrationPaths(workdirsRoot, target);
   }
+
+  const inUse = new Set<Sha256Prefixed>();
+  for (const { manifest } of targets) {
+    if (manifest.identity.role !== "source") continue;
+    for (const { sha256 } of manifest.outputs) inUse.add(sha256);
+  }
+  using sourceUse = acquireBlobUseLease(workdirsRoot, options.cwd, inUse);
 
   const packages: RehydratePackageResult[] = [];
   let pulledBlobs = 0;

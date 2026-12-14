@@ -43,7 +43,7 @@ export function buildBlobWorkCommand(
     parameters: {
       flags: {
         ...SHARED_GLOBAL_FLAGS,
-        retry: { kind: "parsed", parse: (value: string) => value, optional: true, brief: "Explicitly retry this task ID" },
+        retry: { kind: "parsed", parse: (value: string) => value, optional: true, brief: "Run only this task ID; explicitly read back a prior upload" },
         background: { kind: "boolean", default: false, brief: "Start one detached drain without waiting for it" },
       },
       positional: { kind: "tuple", parameters: [] },

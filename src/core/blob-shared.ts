@@ -42,11 +42,14 @@ export async function lookupSharedBlobRecord(config: BlobRemoteConfig, env: Env,
 }
 
 /** Do not look up the record until this source is reached in the caller's order. */
-export async function* sharedBlobCandidates(config: BlobRemoteConfig, env: Env, query: BlobQuery): AsyncGenerator<BlobCandidate> {
+export async function* sharedBlobCandidates(
+  config: BlobRemoteConfig, env: Env, query: BlobQuery, accepts?: (location: StoreBlobLocation) => boolean,
+): AsyncGenerator<BlobCandidate> {
   const lookup = await lookupSharedBlobRecord(config, env, query);
   switch (lookup.status) {
     case "found":
       for (const location of lookup.record.locations) {
+        if (accepts !== undefined && !accepts(location)) continue;
         yield { ...rustFsCandidate(config, env, location), size: lookup.record.size };
       }
       break;

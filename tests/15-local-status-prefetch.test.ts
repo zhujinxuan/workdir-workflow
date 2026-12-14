@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +12,7 @@ const BLOB_KEY = `sha256/8b/3a/${HEX}`;
 const BYTES = "managed fixture bytes\n";
 const PREFETCH = ["blob", "prefetch", DIGEST];
 const MANAGED_PATH = `/wpkg-test/wpkg-blobs/${BLOB_KEY}`;
+const RECORD_PATH = `/wpkg-test/wpkg-blobs/locations/sha256/${HEX}.json`;
 const STATUS = ["blob", "status"];
 const WORK = ["blob", "work"];
 const ReceiptSchema = z.object({ received: z.literal(true), taskId: z.string().uuid(), state: z.string(), reused: z.boolean() });
@@ -18,6 +20,29 @@ const ReceiptSchema = z.object({ received: z.literal(true), taskId: z.string().u
 function cachePath(root: string) {
   return path.join(root, ".wpkg-blobs", BLOB_KEY);
 }
+
+test.each([
+  ["an unknown job kind", "UPDATE blob_work SET kind = 'unknown'"],
+  ["an unexpected transfer payload", `UPDATE blob_work SET payload = '{"unexpected":true}'`],
+] as const)("the worker refuses %s in durable local state without remote access", async (_kind, corrupt) => {
+  const f = startBlobRemoteFixture();
+  try {
+    fs.mkdirSync(f.config.defaultRoot);
+    expect((await f.run(PREFETCH)).envelope.ok).toBe(true);
+    const db = new Database(path.join(f.config.defaultRoot, ".wpkg-blobs", "policy.sqlite"));
+    try {
+      db.exec(corrupt);
+    } finally {
+      db.close();
+    }
+    const result = await f.run(WORK);
+    expect(result.envelope).toMatchObject({ ok: false, exitCode: 4, error: { code: "INVALID_BLOB_WORK" } });
+    expect(fs.existsSync(cachePath(f.config.defaultRoot))).toBe(false);
+    expect(f.requests).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
 
 test("status and prefetch receipts neither contact RustFS nor probe any configured mount", async () => {
   const f = startBlobRemoteFixture();
@@ -152,6 +177,54 @@ test("the worker only publishes a fully verified snapshot from the selected targ
   }
 });
 
+test.each([22, 21])("prefetch follows exact registered paths in the selected namespace (record size %d)", async size => {
+  const f = startBlobRemoteFixture();
+  const remote = f.config.blobRemote;
+  const targetPath = `/wpkg-test/test-archive/${BLOB_KEY}`;
+  const archiveLocation = { kind: "store", store: "archive-alias", path: "survey/第二 #? %2e%2e.jpg" };
+  const badLocation = { kind: "store", store: "fsp-archive", path: "survey/corrupt.jpg" };
+  const unrelatedLocation = { kind: "store", store: "managed", path: "survey/wrong-store.jpg" };
+  const badPath = "/wpkg-test/test-archive/survey/corrupt.jpg";
+  const photoPath = "/wpkg-test/test-archive/survey/%E7%AC%AC%E4%BA%8C%20%23%3F%20%252e%252e.jpg";
+  try {
+    fs.mkdirSync(f.config.defaultRoot);
+    fs.writeFileSync(f.configPath, JSON.stringify({
+      ...f.config, blobRemote: { ...remote, stores: {
+        ...remote.stores, "archive-alias": remote.stores["fsp-archive"],
+      } },
+    }));
+    f.setObject(RECORD_PATH, JSON.stringify({ size, locations: [unrelatedLocation, badLocation, archiveLocation] }));
+    f.setObject("/wpkg-test/wpkg-blobs/survey/wrong-store.jpg", BYTES);
+    f.setObject(badPath, "x".repeat(22));
+    f.setObject(photoPath, BYTES);
+    const { taskId } = ReceiptSchema.parse((await f.run([...PREFETCH, "--store", "fsp-archive"])).envelope.data);
+    expect(f.requests).toEqual([]);
+    const work = await f.run(WORK);
+    if (size === 22) {
+      expect(work.envelope).toMatchObject({ ok: true, data: { tasks: [{
+        taskId, state: "verified", result: {
+          size, location: archiveLocation,
+          attempts: [
+            { location: { kind: "store", store: "fsp-archive", path: BLOB_KEY }, status: "missing" },
+            { location: badLocation, status: "corrupt", reason: expect.stringContaining("SHA-256 mismatch") },
+          ],
+        },
+      }] } });
+      expect(fs.readFileSync(cachePath(f.config.defaultRoot), "utf8")).toBe(BYTES);
+    } else {
+      expect(work.envelope).toMatchObject({ ok: true, data: { tasks: [{
+        taskId, state: "failed", error: {
+          code: "BLOB_NOT_VERIFIED", message: expect.stringContaining("Shared location record size mismatch"),
+        },
+      }] } });
+      expect(fs.existsSync(cachePath(f.config.defaultRoot))).toBe(false);
+    }
+    expect(f.requests).toEqual([targetPath, RECORD_PATH, badPath, photoPath].map(path => ({ method: "GET", path })));
+  } finally {
+    await f.close();
+  }
+});
+
 test("prefetch does not initialize or write into a missing or frozen Workdirs root", async () => {
   const f = startBlobRemoteFixture();
   try {
@@ -221,7 +294,7 @@ test.each([
     const after = fs.statSync(cached, { bigint: true });
     expect(after.ino).toBe(before.ino);
     expect(after.mtimeNs).toBe(before.mtimeNs);
-    expect(f.requests).toEqual(row.reason === "offline endpoint" ? [] : [{ method: "GET", path: MANAGED_PATH }]);
+    expect(f.requests).toEqual(row.reason === "offline endpoint" ? [] : [MANAGED_PATH, RECORD_PATH].map(path => ({ method: "GET", path })));
   } finally {
     await f.close();
   }

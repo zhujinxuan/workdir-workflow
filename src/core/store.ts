@@ -4,6 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/cli.ts";
 import type { WpkgConfig } from "../schemas/config.ts";
+import { acquireBlobUseLease } from "./blob-in-use.ts";
 import {
   assertRehydrationPaths,
   assertSourceCachePaths,
@@ -738,6 +739,18 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
     plan.push({ node, pkgDir, manifest, hydrationRoot, reused, finalStoreDir, dirName: alloc.dirName });
   }
   assertSourceCachePaths(targetWorkdirsRoot, destinationDigests);
+
+  // Keep the hydrated source and destination CAS bytes out of prune until
+  // each copy's staging links become visible in the destination Store.
+  const digestsByRoot = new Map([[targetWorkdirsRoot, destinationDigests]]);
+  for (const { manifest, hydrationRoot } of plan) {
+    if (hydrationRoot === undefined) continue;
+    let digests = digestsByRoot.get(hydrationRoot);
+    if (digests === undefined) digestsByRoot.set(hydrationRoot, digests = new Set());
+    for (const { sha256 } of manifest.outputs) digests.add(sha256);
+  }
+  using sourceUses = new DisposableStack();
+  for (const [root, digests] of digestsByRoot) sourceUses.use(acquireBlobUseLease(root, input.cwd, digests));
 
   const packages: CaseCopyPackage[] = [];
   let copiedCount = 0;

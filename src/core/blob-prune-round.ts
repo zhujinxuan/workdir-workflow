@@ -1,20 +1,10 @@
 import { z } from "zod";
-import { BlobWorkTargetSchema } from "../schemas/blob-work.ts";
-import { Sha256PrefixedSchema } from "../schemas/package.ts";
+import type { ConfirmedPruneIntent } from "../schemas/blob-work.ts";
 
 const bytes = z.number().int().nonnegative().safe();
-const Candidate = z.object({ sha256: Sha256PrefixedSchema, size: bytes, identity: z.string() }).strict();
-export const ConfirmedPruneIntent = z.object({
-  rootIdentity: z.string(),
-  highWaterBytes: bytes.positive(),
-  lowWaterBytes: bytes,
-  hddIds: z.array(z.string()),
-  readbackTarget: BlobWorkTargetSchema.nullable(),
-  candidates: z.array(Candidate),
-}).strict().refine(intent => intent.lowWaterBytes < intent.highWaterBytes);
 
 export const PruneRoundProgress = z.object({
-  status: z.enum(["checking", "unlinking"]),
+  status: z.enum(["checking", "unlinking", "restoring"]),
   checkedAt: z.string(),
   cursor: bytes,
   candidateCount: bytes,
@@ -31,7 +21,7 @@ export interface ConfirmedPruneRound {
   readonly taskId: string;
   readonly intent: z.infer<typeof ConfirmedPruneIntent>;
   readonly progress: z.infer<typeof PruneRoundProgress> | null;
-  readonly checkpoint: (progress: z.infer<typeof PruneRoundProgress>, candidates?: readonly z.infer<typeof Candidate>[]) => void;
+  readonly checkpoint: (progress: z.infer<typeof PruneRoundProgress>, candidates?: readonly z.infer<typeof ConfirmedPruneIntent>["candidates"][number][]) => void;
   readonly readbackStillMatches: boolean;
 }
 
