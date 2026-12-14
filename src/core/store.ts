@@ -79,6 +79,7 @@ export interface IngestSourceInput {
   readonly fromPath: string;
   readonly caseOption?: string;
   readonly title?: string;
+  readonly localOnly?: boolean;
   readonly cwd: string;
   readonly config?: WpkgConfig;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -247,8 +248,9 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   const workdirsRoot = path.resolve(caseDir, "..", "..");
 
   const sourceFiles = collectSourceFiles(fromAbs);
+  const mirrorConfig = input.localOnly ? undefined : input.config;
   const { sourceTree, newBlobCount, onlineMirrors } =
-    storeSourceBlobBatch(workdirsRoot, sourceFiles, input.config, input.env);
+    storeSourceBlobBatch(workdirsRoot, sourceFiles, mirrorConfig, input.env);
 
   const spec = SpecYamlSchema.parse({
     schema: "workdir-pkg-spec/v5",
@@ -288,7 +290,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   if (alloc.existingMatchPath !== undefined) {
     const existingManifest = readStoreManifest(alloc.existingMatchPath);
     const mirrorSync =
-      input.config !== undefined
+      mirrorConfig !== undefined
         ? syncManifestBlobsToMirrors(workdirsRoot, sourceTree, onlineMirrors)
         : undefined;
     return {
@@ -361,7 +363,7 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   }
 
   const mirrorSync =
-    input.config !== undefined
+    mirrorConfig !== undefined
       ? syncManifestBlobsToMirrors(workdirsRoot, manifest.outputs, onlineMirrors)
       : undefined;
 

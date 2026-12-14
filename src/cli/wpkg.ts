@@ -36,6 +36,7 @@ interface PkgIngestFlags extends GlobalFlags {
   readonly from: string;
   readonly case?: string | undefined;
   readonly title?: string | undefined;
+  readonly localOnly: boolean;
 }
 
 async function runWpkgCommand(
@@ -108,6 +109,11 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
         brief: "Optional human-readable README.md H1 title (does not affect pkg_id)",
         optional: true,
       },
+      localOnly: {
+        kind: "boolean",
+        default: false,
+        brief: "Ingest locally without contacting mirrors (default: sync to online mirrors)",
+      },
     },
     positional: {
       kind: "tuple",
@@ -128,9 +134,13 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
         cwd: this.cwd,
         config,
         env: this.env,
+        localOnly: flags.localOnly,
         ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
         ...(flags.title !== undefined ? { title: flags.title } : {}),
       });
+      if (flags.localOnly) {
+        this.advisories.push("Local-only ingest: mirrors were not contacted.");
+      }
       if (result.advisories !== undefined && result.advisories.length > 0) {
         this.advisories.push(...result.advisories);
       }
