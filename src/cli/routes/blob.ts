@@ -1,9 +1,11 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
+import { localBlobCandidates } from "../../core/blob-local.ts";
 import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { managedBlobLocation, requireBlobRemote, rustFsCandidate } from "../../core/blob-remote.ts";
 import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
+import { BLOB_SOURCE_ORDER } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
@@ -199,8 +201,23 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       await deps.runCommand(this, "blob read", async () => {
         const query = parseBlobQuery(digest, flags.size);
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const remote = requireBlobRemote(config.blobRemote);
-        const result = await readBlobCandidates(query, [rustFsCandidate(remote, this.env, managedBlobLocation(remote, query))], {
+        const { cwd, env } = this;
+        const remote = config.blobRemote;
+        function* candidates() {
+          for (const source of remote?.order ?? BLOB_SOURCE_ORDER) {
+            switch (source) {
+              case "managed":
+                if (remote !== undefined) yield rustFsCandidate(remote, env, managedBlobLocation(remote, query));
+                break;
+              case "cache":
+              case "locations":
+              case "mirrors":
+                yield* localBlobCandidates(config, query, cwd, env, source);
+                break;
+            }
+          }
+        }
+        const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,
         });
         return {

@@ -604,11 +604,16 @@ export function discoverMirrors(
   env: Readonly<Record<string, string | undefined>> = process.env,
   workdirsRoot = path.resolve(expandHomePath(config.defaultRoot)),
 ): MirrorDescriptor[] {
-  if (config.mirrors === undefined) {
-    return [];
-  }
+  return [...discoverMirrorCandidates(config, env, workdirsRoot)];
+}
 
-  const mirrors: MirrorDescriptor[] = [];
+/** Discover mirrors in legacy priority order, without probing a later mirror early. */
+export function* discoverMirrorCandidates(
+  config: WpkgConfig,
+  env: Readonly<Record<string, string | undefined>>,
+  workdirsRoot: string,
+): Generator<MirrorDescriptor> {
+  if (config.mirrors === undefined) return;
 
   // Priority 1: rustfs mount gated by .keep sentinel
   const rawRustfsRoot =
@@ -635,14 +640,14 @@ export function discoverMirrors(
     }
   }
 
-  mirrors.push({
+  yield {
     kind: "rustfs",
     id: "rustfs",
     label: "rustfs",
     online: rustfsOnline && isIndependentMirrorRoot(getBlobStoreRoot(workdirsRoot), rustfsRoot),
     mirrorRoot: rustfsRoot,
     keepPath,
-  });
+  };
 
   // Priority 2: removable HDDs matched via OS volume mounts + .wpkg-mirror.json
   const hdds = config.mirrors.removableHdds ?? [];
@@ -650,13 +655,11 @@ export function discoverMirrors(
     const candidateMounts = getCandidateMountRoots(env);
     for (const hdd of hdds) {
       const mirror = matchConfiguredHdd(hdd, candidateMounts);
-      mirrors.push(mirror.mirrorRoot !== undefined && !isIndependentMirrorRoot(getBlobStoreRoot(workdirsRoot), mirror.mirrorRoot)
+      yield mirror.mirrorRoot !== undefined && !isIndependentMirrorRoot(getBlobStoreRoot(workdirsRoot), mirror.mirrorRoot)
         ? { ...mirror, online: false }
-        : mirror);
+        : mirror;
     }
   }
-
-  return mirrors;
 }
 
 function inspectMirrorBlob(
