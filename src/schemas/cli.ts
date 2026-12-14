@@ -133,7 +133,15 @@ const errorDetails: DetailSchemas = {
     remainingBytes: CountSchema,
     overBudgetBytes: CountSchema,
     blockedUnmirroredCount: CountSchema,
+    protectedBlobCount: CountSchema,
+    protectedBytes: CountSchema,
     onlineMirrors: z.array(NonEmptyStringSchema),
+  }).strict(),
+  PRUNE_SLOT_PROTECTION_UNPROVEN: z.object({
+    workdirsRoot: NonEmptyStringSchema,
+    caseDir: NonEmptyStringSchema.optional(),
+    budgetBytes: CountSchema,
+    slotProtectionReason: NonEmptyStringSchema,
   }).strict(),
 };
 
