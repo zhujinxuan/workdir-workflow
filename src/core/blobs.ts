@@ -461,7 +461,7 @@ function matchConfiguredHdd(
 ): MirrorDescriptor {
   const targetUuid = configured.mirror_uuid.trim().toLowerCase();
   for (const mount of mounts) {
-    const osVolumeUuid = mount.volume.id.trim().toLowerCase();
+    const osVolumeUuid = mount.volume?.id.trim().toLowerCase();
     if (osVolumeUuid !== targetUuid) {
       continue;
     }

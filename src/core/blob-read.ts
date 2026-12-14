@@ -9,6 +9,7 @@ import { Sha256PrefixedSchema, type Sha256Prefixed } from "../schemas/package.ts
 import { publishArchiveNoReplace } from "./archive-publication.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
+import { isCaseDirectory, readStoreManifest } from "./store-ref.ts";
 
 export interface BlobQuery {
   readonly sha256: Sha256Prefixed;
@@ -88,6 +89,22 @@ function destinationExists(destination: string): WpkgError {
   return new WpkgError(EXIT_PRECONDITION, "BLOB_DESTINATION_EXISTS", `Blob destination already exists: "${destination}". Choose a new --to path.`, { destination });
 }
 
+async function isSealedPackageDir(dir: string): Promise<boolean> {
+  if (!await exists(path.join(dir, "manifest.json")) || !await exists(path.join(dir, "spec.yaml"))) return false;
+  const store = path.dirname(dir);
+  if (path.basename(store) === "store" && isCaseDirectory(path.dirname(store))) return true;
+
+  try {
+    readStoreManifest(dir);
+    return true;
+  } catch (error) {
+    if (error instanceof WpkgError && (error.code === "MANIFEST_CORRUPT_JSON" || error.code === "INVALID_MANIFEST_SCHEMA")) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 async function prepareDestination(requested: string, cwd: string): Promise<string> {
   const absolute = path.resolve(cwd, requested);
   if (requested.trim() === "" || requested.includes("\0") ||
@@ -99,8 +116,7 @@ async function prepareDestination(requested: string, cwd: string): Promise<strin
   if (await exists(absolute)) throw destinationExists(absolute);
   const parent = await realpath(path.dirname(absolute));
   for (let dir = parent;; dir = path.dirname(dir)) {
-    if (path.basename(dir) === ".wpkg-blobs" ||
-        (await exists(path.join(dir, "manifest.json")) && await exists(path.join(dir, "spec.yaml")))) {
+    if (path.basename(dir) === ".wpkg-blobs" || await isSealedPackageDir(dir)) {
       throw new WpkgError(EXIT_PRECONDITION, "BLOB_DESTINATION_PROTECTED", `Cannot write into a sealed Package or Source Blob Cache: "${absolute}".`, { destination: absolute });
     }
     if (path.dirname(dir) === dir) break;

@@ -8,7 +8,7 @@ const LinuxMountsSchema = z.object({
 
 export interface SystemVolumeMount {
   readonly mountRoot: string;
-  readonly volume: VolumeIdentifier | { readonly kind: "macos-volume-uuid"; readonly id: string };
+  readonly volume: VolumeIdentifier | { readonly kind: "macos-volume-uuid"; readonly id: string } | null;
 }
 
 function discoverWindowsVolumeMounts(): SystemVolumeMount[] {
@@ -37,8 +37,8 @@ function discoverLinuxVolumeMounts(): SystemVolumeMount[] {
   if (proc.exitCode !== 0) throw new Error(`findmnt failed (exit ${proc.exitCode})`);
   const parsed = LinuxMountsSchema.parse(JSON.parse(proc.stdout.toString("utf8")));
   return parsed.filesystems.flatMap(({ target, uuid }) =>
-    uuid && path.isAbsolute(target)
-      ? [{ mountRoot: path.resolve(target), volume: { kind: "linux-filesystem-uuid", id: uuid } }]
+    path.isAbsolute(target)
+      ? [{ mountRoot: path.resolve(target), volume: uuid ? { kind: "linux-filesystem-uuid", id: uuid } : null }]
       : [],
   );
 }

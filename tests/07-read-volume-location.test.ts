@@ -63,7 +63,7 @@ function volumeFixture() {
     writeFileSync(file, bytes);
     return mountRoot;
   };
-  const mountTable = (mounts: readonly (readonly [string, string])[]) => {
+  const mountTable = (mounts: readonly (readonly [string, string | null])[]) => {
     writeFileSync(table, JSON.stringify(mounts.map(([mountRoot, uuid]) => ({ mountRoot, uuid }))));
   };
   async function run(...args: string[]) {
@@ -187,6 +187,26 @@ onSupportedOs("fails closed for a foreign volume type, a replaced drive, and amb
     expect(existsSync(path.join(fixture.dir, "not-created"))).toBe(false);
     expect(openedSourcePaths(fixture.log, firstMount)).toEqual([]);
     expect(openedSourcePaths(fixture.log, secondMount)).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test.skipIf(process.platform !== "linux")("a Linux overmount without a UUID makes the registered mount unavailable even if it has matching bytes", async () => {
+  const fixture = volumeFixture();
+  try {
+    const linuxLocation = { ...location, volume: { kind: "linux-filesystem-uuid", id: VOLUME_ID } };
+    fixture.configure([linuxLocation]);
+    const root = fixture.mount("overmounted", BYTES);
+    fixture.mountTable([[root, VOLUME_ID], [root, null]]);
+    fixture.setObject(MANAGED_OBJECT, BYTES);
+    const result = await fixture.run("blob", "read", HEX, "--to", "received");
+    expect(result.envelope).toMatchObject({ ok: true, data: { status: "verified", location: { kind: "store", store: "managed" } } });
+    expect(attemptsOfKind(result.envelope, "volume")).toMatchObject([
+      { location: linuxLocation, status: "invalid_location", reason: expect.stringContaining("ambiguous") },
+    ]);
+    expect(openedSourcePaths(fixture.log, root)).toEqual([]);
+    expect(readFileSync(path.join(fixture.dir, "received"), "utf8")).toBe(BYTES);
   } finally {
     await fixture.close();
   }

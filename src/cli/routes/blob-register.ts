@@ -20,7 +20,7 @@ export function buildBlobRegisterCommand(runCommand: (ctx: WpkgContext, command:
   return buildCommand<RegisterFlags, [], WpkgContext>({
     docs: {
       brief: "Verify an existing fsp archive photo and register only its location; requires a full archive read",
-      fullDescription: "Use the backend and rel_path exactly as recorded by fsp. This command reads the archive through the configured RustFS store and only writes a managed location record. --ingest additionally creates a local-only Source using that same read.",
+      fullDescription: "Use the backend and rel_path exactly as recorded by fsp. The archive is read-only. Registration requires permissions to create and release a temporary managed lock and conditionally write a location record. --ingest additionally creates a local-only Source using that same read.",
     },
     parameters: {
       flags: {

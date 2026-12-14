@@ -82,7 +82,7 @@ test("lists registered photo locations without checking the unreachable original
 test.each([
   ["denied", 403, null, "inaccessible", "forbidden", "403"],
   ["malformed", 200, "{broken JSON", "malformed", "corrupt", "valid UTF-8 JSON"],
-  ["untrusted", 200, '{"size":22,"locations":[{"kind":"store","store":"other","path":"photo.jpg"}]}', "malformed", "corrupt", "configured RustFS stores"],
+  ["untrusted", 200, '{"size":22,"locations":[{"kind":"store","store":"other","path":"https://example.invalid/photo.jpg"}]}', "malformed", "corrupt", "exact relative RustFS store locations"],
 ] as const)("does not treat a %s shared record as absent", async (_description, httpStatus, body, status, failure, reason) => {
   const fixture = startBlobRemoteFixture();
   try {
@@ -93,6 +93,23 @@ test.each([
       data: {
         action: "skip",
         sharedRecord: { status, failure: { status: failure, reason: expect.stringContaining(reason) } },
+        target: { location: TARGET, status: "not_checked" },
+      },
+    });
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a valid record with an unconfigured archive store still prevents backfill", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const location = { kind: "store", store: "other", path: "photo.jpg" };
+    fixture.setObject(RECORD_PATH, JSON.stringify({ size: 22, locations: [location] }));
+    expect((await fixture.run(["blob", "preview", SHA256])).envelope).toMatchObject({
+      ok: true, data: {
+        action: "skip", sharedRecord: { status: "found", record: { size: 22, locations: [location] } },
         target: { location: TARGET, status: "not_checked" },
       },
     });

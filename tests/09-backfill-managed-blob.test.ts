@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
+import { conditionalBlobLock, startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
 const HEX = "8b3ab623e1009d5660b942fd9d1d3457c84c86fb3c1a0d7289d0ee33a6a30875";
 const SHA256 = `sha256:${HEX}`;
@@ -14,6 +14,13 @@ const LOOKUP_RECORD = { method: "GET", path: RECORD_PATH };
 const INSPECTION = [LOOKUP_RECORD, { method: "HEAD", path: TARGET_PATH }];
 const UPLOAD = { method: "PUT", path: TARGET_PATH };
 const READ_BACK = { method: "GET", path: TARGET_PATH };
+const LOCK_PATH = `/wpkg-test/wpkg-blobs/locks/sha256/${HEX}`;
+const LOCK = { method: "PUT", path: LOCK_PATH };
+const UNLOCK = { method: "DELETE", path: LOCK_PATH };
+const BACKFILL_WRITE = [...INSPECTION, LOCK, ...INSPECTION, UPLOAD, UNLOCK];
+const ARCHIVE_PATH = "/wpkg-test/test-archive/photo.jpg";
+const REGISTER_ARGS = ["blob", "register", "--backend", "rustfs", "--rel-path", "photo.jpg", "--sha256", HEX];
+const BACKFILL_ARGS = ["blob", "backfill", HEX];
 
 function putFile(root: string, relative: string, contents: string) {
   const filename = path.join(root, relative);
@@ -31,10 +38,14 @@ function setupMirror(fixture: { dir: string; configPath: string; config: object 
   return putFile(mirror, BLOB_PATH, bytes);
 }
 
-function writableFixture() {
+function writableFixture(intercept?: (request: Request) => Response | void | Promise<Response | void>) {
+  const locks = new Map<string, string>();
   const fixture = startBlobRemoteFixture(async request => {
     const pathname = new URL(request.url).pathname;
-    if (request.headers.get("if-none-match") !== "*" || request.headers.has("x-ambient")) {
+    const response = await intercept?.(request);
+    if (response !== undefined) return response;
+    if (/\/locks\/sha256\/[0-9a-f]{64}$/.test(pathname)) return conditionalBlobLock(locks, request);
+    if (request.method !== "PUT" || request.headers.get("if-none-match") !== "*" || request.headers.has("x-ambient")) {
       return new Response(null, { status: 400 });
     }
     const body = new Uint8Array(await request.arrayBuffer());
@@ -42,7 +53,7 @@ function writableFixture() {
     fixture.setObject(pathname, body);
     return new Response(null, { headers: { ETag: '"synthetic-test-etag"' } });
   });
-  return fixture;
+  return { ...fixture, locks };
 }
 
 test("backfills a missing managed blob from an online legacy mirror without claiming read-back", async () => {
@@ -57,7 +68,7 @@ test("backfills a missing managed blob from an online legacy mirror without clai
       AWS_SESSION_TOKEN: "ambient-token",
     });
     expect({ calls: fixture.requests, result: result.envelope }).toMatchObject({
-      calls: [...INSPECTION, ...INSPECTION, UPLOAD], result: { ok: true, exitCode: 0 },
+      calls: BACKFILL_WRITE, result: { ok: true, exitCode: 0 },
     });
     expect(result.envelope).toMatchObject({ ok: true, command: "blob backfill", data: {
       sha256: SHA256, status: "uploaded_unverified", checkedAt: expect.any(String), size: 22, location: TARGET,
@@ -70,7 +81,7 @@ test("backfills a missing managed blob from an online legacy mirror without clai
 
     const verification = await fixture.run(["blob", "verify", SHA256]);
     expect(verification.envelope).toMatchObject({ ok: true, data: { status: "verified", location: TARGET } });
-    expect(fixture.requests).toEqual([...INSPECTION, ...INSPECTION, UPLOAD, LOOKUP_RECORD, READ_BACK]);
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, LOOKUP_RECORD, READ_BACK]);
   } finally {
     await fixture.close();
   }
@@ -97,7 +108,7 @@ test("uploads the verified snapshot even if the local mirror changes, and does n
       ok: true, data: { status: "already_verified", sha256: SHA256, location: TARGET, size: 22 },
     });
     expect(readFileSync(source, "utf8")).toBe(replacement);
-    expect(fixture.requests).toEqual([...INSPECTION, ...INSPECTION, UPLOAD, ...INSPECTION, READ_BACK]);
+    expect(fixture.requests).toEqual([...BACKFILL_WRITE, ...INSPECTION, READ_BACK]);
   } finally {
     await fixture.close();
   }
@@ -121,9 +132,11 @@ test.each(["after preview", "during final inspection", "after final inspection"]
           return new Response(null, { status: timing === "during final inspection" ? 200 : 404 });
         });
       }
+      if (timing !== "after preview") calls.push(LOCK);
       calls.push(...INSPECTION);
       if (timing === "after final inspection") calls.push(UPLOAD, ...INSPECTION);
       calls.push(READ_BACK);
+      if (timing !== "after preview") calls.push(UNLOCK);
       const result = await fixture.run(["blob", "backfill", SHA256, "--size", "22"]);
       expect(result.envelope).toMatchObject({
         ok: false, exitCode: 4, error: { code: "BLOB_BACKFILL_CONFLICT", details: {
@@ -155,9 +168,8 @@ test.each(["already present", "newly registered"] as const)(
         status: "registered", location: TARGET,
         recordLocation: { store: "managed", path: `locations/sha256/${HEX}.json` },
       } });
-      expect(fixture.requests).toEqual([
-        ...(timing === "newly registered" ? INSPECTION : []), LOOKUP_RECORD,
-      ]);
+      expect(fixture.requests).toEqual(timing === "newly registered"
+        ? [...INSPECTION, LOCK, LOOKUP_RECORD, UNLOCK] : [LOOKUP_RECORD]);
       expect(fixture.objects.size).toBe(1);
     } finally {
       await fixture.close();
@@ -198,7 +210,7 @@ test.each(["record", "managed HEAD", "rechecked HEAD", "managed read"] as const)
       if (denied === "rechecked HEAD") {
         let checks = 0;
         fixture.objects.set(TARGET_PATH, () => ++checks === 1 ? new Response(null, { status: 404 }) : deny());
-        calls.push(...INSPECTION);
+        calls.push(LOCK, ...INSPECTION, UNLOCK);
       } else if (denied === "managed read") {
         fixture.objects.set(TARGET_PATH, request => request.method === "HEAD" ? new Response(null) : deny());
         calls.push(READ_BACK);
@@ -239,12 +251,8 @@ test("an empty blob survives a separate denied upload, and retry targets only th
   const emptyPath = `sha256/e3/b0/${empty}`;
   const emptyTarget = `/wpkg-test/wpkg-blobs/${emptyPath}`;
   let denied = false;
-  const fixture = startBlobRemoteFixture(async request => {
-    if (denied) return new Response("<Error><Code>AccessDenied</Code><Message>synthetic-secret</Message></Error>", { status: 403 });
-    const pathname = new URL(request.url).pathname;
-    fixture.setObject(pathname, new Uint8Array(await request.arrayBuffer()));
-    return new Response(null);
-  });
+  const fixture = writableFixture(request => denied && request.method === "PUT" && new URL(request.url).pathname === TARGET_PATH
+    ? new Response("<Error><Code>AccessDenied</Code><Message>synthetic-secret</Message></Error>", { status: 403 }) : undefined);
   try {
     setupMirror(fixture);
     putFile(path.join(fixture.dir, "legacy"), emptyPath, "");
@@ -252,7 +260,9 @@ test("an empty blob survives a separate denied upload, and retry targets only th
     expect(first.envelope).toMatchObject({ ok: true, data: { status: "uploaded_unverified", size: 0 } });
     const emptyInspection = [{ method: "GET", path: `/wpkg-test/wpkg-blobs/locations/sha256/${empty}.json` },
       { method: "HEAD", path: emptyTarget }];
-    const initialCalls = [...emptyInspection, ...emptyInspection, { method: "PUT", path: emptyTarget }];
+    const emptyLock = `/wpkg-test/wpkg-blobs/locks/sha256/${empty}`;
+    const initialCalls = [...emptyInspection, { method: "PUT", path: emptyLock }, ...emptyInspection,
+      { method: "PUT", path: emptyTarget }, { method: "DELETE", path: emptyLock }];
     expect(fixture.requests).toEqual(initialCalls);
     denied = true;
     const args = ["blob", "backfill", SHA256];
@@ -261,12 +271,12 @@ test("an empty blob survives a separate denied upload, and retry targets only th
       ok: false, exitCode: 4, error: { code: "BLOB_BACKFILL_UPLOAD_FAILED", details: { status: "upload_failed" } },
     });
     expect(failure.stdout + failure.stderr).not.toMatch(/synthetic-secret|test-secret|test-access/);
-    const failedCalls = [...initialCalls, ...INSPECTION, ...INSPECTION, UPLOAD, ...INSPECTION];
+    const failedCalls = [...initialCalls, ...INSPECTION, LOCK, ...INSPECTION, UPLOAD, ...INSPECTION, UNLOCK];
     expect(fixture.requests).toEqual(failedCalls);
     expect([...fixture.objects.keys()]).toEqual([emptyTarget]);
     denied = false;
     expect((await fixture.run(args)).envelope).toMatchObject({ ok: true, data: { status: "uploaded_unverified" } });
-    expect(fixture.requests).toEqual([...failedCalls, ...INSPECTION, ...INSPECTION, UPLOAD]);
+    expect(fixture.requests).toEqual([...failedCalls, ...BACKFILL_WRITE]);
   } finally {
     await fixture.close();
   }
@@ -307,6 +317,91 @@ test("refuses a frozen system temporary directory before creating a backfill sna
     expect(fixture.requests).toEqual(INSPECTION);
     expect(readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
     expect(readFileSync(source, "utf8")).toBe(BYTES);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test.each(["register", "backfill"] as const)("one digest cannot be registered and backfilled while %s holds the lock", async winningCommand => {
+  const registrationWins = winningCommand === "register";
+  const ready = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const winningKey = registrationWins ? RECORD_PATH : TARGET_PATH;
+  const fixture = writableFixture(async request => {
+    if (request.method === "PUT" && new URL(request.url).pathname === winningKey) {
+      ready.resolve();
+      await resume.promise;
+    }
+  });
+  const winnerArgs = registrationWins ? REGISTER_ARGS : BACKFILL_ARGS;
+  const loserArgs = registrationWins ? BACKFILL_ARGS : REGISTER_ARGS;
+  const { config } = fixture;
+  setupMirror({
+    ...fixture, config: { ...config, blobRemote: { ...config.blobRemote, fspBackends: { rustfs: "fsp-archive" } } },
+  });
+  fixture.setObject(ARCHIVE_PATH, BYTES);
+  const winningResult = fixture.run(winnerArgs);
+  try {
+    await Promise.race([ready.promise, winningResult.then(result => { throw new Error(`Winner never reached its conditional write: ${result.stdout}`); })]);
+    expect((await fixture.run(loserArgs)).envelope).toMatchObject({
+      ok: false, exitCode: 3, error: { code: "BLOB_WRITE_LOCK_BUSY" },
+    });
+    resume.resolve();
+    expect((await winningResult).envelope).toMatchObject({
+      ok: true, data: { status: registrationWins ? "registered" : "uploaded_unverified" },
+    });
+    expect([...fixture.objects.keys()]).toEqual([ARCHIVE_PATH, winningKey]);
+    expect(fixture.requests.filter(call => call.path === LOCK_PATH)).toEqual([LOCK, LOCK, UNLOCK]);
+    expect(fixture.locks.size).toBe(0);
+    const retry = await fixture.run(loserArgs);
+    if (registrationWins) {
+      expect(retry.envelope).toMatchObject({ ok: true, data: { status: "registered" } });
+    } else {
+      expect(retry.envelope).toMatchObject({ ok: false, exitCode: 3, error: { code: "FSP_MANAGED_BLOB_CONFLICT" } });
+    }
+    expect([...fixture.objects.keys()]).toEqual([ARCHIVE_PATH, winningKey]);
+    expect(fixture.locks.size).toBe(0);
+  } finally {
+    resume.resolve();
+    await winningResult;
+    await fixture.close();
+  }
+});
+
+test.each(["stale", "denied"] as const)("a %s write lock acquisition never authorizes backfill or lock deletion", async outcome => {
+  const fixture = writableFixture(request => outcome === "denied" && new URL(request.url).pathname === LOCK_PATH
+    ? new Response(null, { status: 403 }) : undefined);
+  try {
+    setupMirror(fixture);
+    if (outcome === "stale") fixture.locks.set(LOCK_PATH, '"stale-owner"');
+    expect((await fixture.run(BACKFILL_ARGS)).envelope).toMatchObject({
+      ok: false, exitCode: 3, error: { code: outcome === "stale" ? "BLOB_WRITE_LOCK_BUSY" : "BLOB_WRITE_LOCK_UNAVAILABLE" },
+    });
+    expect(fixture.requests).toEqual([...INSPECTION, LOCK]);
+    expect(fixture.locks.get(LOCK_PATH)).toBe(outcome === "stale" ? '"stale-owner"' : undefined);
+    expect(fixture.objects.size).toBe(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a lock release failure reports the completed write and does not delete the replacement lock", async () => {
+  const fixture = writableFixture(request => {
+    if (request.method === "DELETE" && new URL(request.url).pathname === LOCK_PATH) {
+      fixture.locks.set(LOCK_PATH, '"another-owner"');
+    }
+  });
+  try {
+    setupMirror(fixture);
+    expect((await fixture.run(BACKFILL_ARGS)).envelope).toMatchObject({
+      ok: false, exitCode: 4, error: { code: "BLOB_WRITE_LOCK_RELEASE_FAILED", message: expect.stringContaining("manually"), details: {
+        lockLocation: { store: "managed", path: `locks/sha256/${HEX}` },
+        writeResult: { status: "uploaded_unverified", location: TARGET },
+      } },
+    });
+    expect(fixture.requests).toEqual([...INSPECTION, LOCK, ...INSPECTION, UPLOAD, UNLOCK]);
+    expect(fixture.locks.get(LOCK_PATH)).toBe('"another-owner"');
+    expect(fixture.objects.has(TARGET_PATH)).toBe(true);
   } finally {
     await fixture.close();
   }

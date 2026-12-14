@@ -35,8 +35,8 @@ export async function lookupSharedBlobRecord(config: BlobRemoteConfig, env: Env,
     return { status: "malformed", location, error: new BlobSourceError("corrupt", "Shared location record is not valid UTF-8 JSON") };
   }
   const record = SharedBlobRecordSchema.safeParse(value);
-  if (!record.success || record.data.locations.some(entry => !Object.hasOwn(config.stores, entry.store))) {
-    return { status: "malformed", location, error: new BlobSourceError("corrupt", "Expected size and an ordered list of exact relative locations in configured RustFS stores") };
+  if (!record.success) {
+    return { status: "malformed", location, error: new BlobSourceError("corrupt", "Expected size and an ordered list of exact relative RustFS store locations") };
   }
   return { status: "found", location, record: record.data };
 }

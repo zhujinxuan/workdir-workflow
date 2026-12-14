@@ -75,10 +75,28 @@ test.each([
   }
 });
 
+test.each(["before", "after"] as const)("an unconfigured store %s a verified candidate cannot stop resolution", async order => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const unroutable = { ...PHOTO, store: "constructor" };
+    const locations = order === "before" ? [unroutable, PHOTO] : [PHOTO, unroutable];
+    fixture.setObject(RECORD_PATH, JSON.stringify({ size: SIZE, locations }));
+    fixture.setObject(`${ARCHIVE_PATH}/photo.jpg`, BYTES);
+    const result = await fixture.run(["blob", "verify", HEX]);
+    expect(result.envelope).toMatchObject({
+      ok: true, data: { status: "verified", location: PHOTO, attempts: order === "before" ? [
+        { location: unroutable, status: "invalid_location", reason: expect.stringContaining("configured RustFS store") },
+      ] : [] },
+    });
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "GET", path: `${ARCHIVE_PATH}/photo.jpg` }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test.each([
   ["a host location", { kind: "host", host: "old-host", root: "old-disk", path: "photo.jpg" }],
   ["a volume location", { kind: "volume", host: "old-host", volume: { kind: "linux-fs-uuid", id: "test" }, path: "photo.jpg" }],
-  ["an unconfigured store", { ...PHOTO, store: "constructor" }],
   ["an arbitrary network address", { ...PHOTO, path: "http://127.0.0.1:1/photo.jpg" }],
   ["a URL without slashes", { ...PHOTO, path: "https:127.0.0.1/photo.jpg" }],
   ["a store that is a URL", { ...PHOTO, store: "http://127.0.0.1:1" }],

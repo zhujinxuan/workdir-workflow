@@ -5,7 +5,7 @@ import { BlobSourceError, type BlobByteReader, type BlobCandidate } from "./blob
 import { discoverSystemVolumes, type SystemVolumeMount } from "./system-volumes.ts";
 
 function sameVolume(a: SystemVolumeMount["volume"], b: VolumeIdentifier): boolean {
-  return a.kind === b.kind && a.id.toLowerCase() === b.id.toLowerCase();
+  return a?.kind === b.kind && a.id.toLowerCase() === b.id.toLowerCase();
 }
 
 export function volumeBlobCandidate(

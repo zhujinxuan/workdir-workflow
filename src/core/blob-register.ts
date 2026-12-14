@@ -6,8 +6,9 @@ import type { SharedBlobRecord } from "../schemas/blob-shared.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import type { Sha256Prefixed } from "../schemas/package.ts";
 import { BlobSourceError, describeBlobLocation, parseBlobQuery, writeBlobChunk } from "./blob-read.ts";
-import { openRustFsBlob, signRustFsObject } from "./blob-remote.ts";
+import { managedBlobLocation, openRustFsBlob, requestRustFsObject, signRustFsObject } from "./blob-remote.ts";
 import { lookupSharedBlobRecord, sharedBlobRecordLocation, type SharedBlobRecordLookup } from "./blob-shared.ts";
+import { withBlobWriteLock } from "./blob-write-lock.ts";
 import { WpkgError } from "./exit.ts";
 import { ingestVerifiedSource, type IngestSourceResult } from "./store.ts";
 
@@ -110,6 +111,20 @@ function checkPriorRegistration(lookup: SharedBlobRecordLookup, record: SharedBl
   }
 }
 
+async function assertNoManagedBlob(config: BlobRemoteConfig, env: Env, verified: FspPhotoVerification): Promise<void> {
+  const location = managedBlobLocation(config, verified);
+  try {
+    await requestRustFsObject(config, env, location, "HEAD");
+  } catch (error) {
+    if (error instanceof BlobSourceError && error.status === "missing") return;
+    const reason = error instanceof BlobSourceError ? error.message : "Could not reach RustFS";
+    throw new WpkgError(EXIT_PRECONDITION, "FSP_MANAGED_BLOB_LOOKUP_FAILED",
+      `Cannot determine whether a managed blob already exists at ${describeBlobLocation(location)}: ${reason}.`, { sha256: verified.sha256, location });
+  }
+  throw new WpkgError(EXIT_PRECONDITION, "FSP_MANAGED_BLOB_CONFLICT",
+    `A managed blob already exists at ${describeBlobLocation(location)}; no shared location was written.`, { sha256: verified.sha256, location });
+}
+
 async function publishVerifiedLocation(
   config: BlobRemoteConfig,
   env: Env,
@@ -119,9 +134,9 @@ async function publishVerifiedLocation(
   const record: SharedBlobRecord = { size: verified.size, locations: [location] };
   const recordLocation = sharedBlobRecordLocation(config, verified);
   const receipt = { ...verified, location, recordLocation };
-  if (checkPriorRegistration(await lookupSharedBlobRecord(config, env, verified), record, location)) {
-    return { status: "already_registered" as const, ...receipt };
-  }
+  const alreadyRegistered = checkPriorRegistration(await lookupSharedBlobRecord(config, env, verified), record, location);
+  await assertNoManagedBlob(config, env, verified);
+  if (alreadyRegistered) return { status: "already_registered" as const, ...receipt };
   const body = JSON.stringify(record);
   let response: Response;
   try {
@@ -169,7 +184,7 @@ export async function registerFspPhoto(config: BlobRemoteConfig, env: Env, optio
     ));
   }
   try {
-    const receipt = await publishVerifiedLocation(config, env, location, verified);
+    const receipt = await withBlobWriteLock(config, env, verified, () => publishVerifiedLocation(config, env, location, verified));
     return { ...receipt, ...(ingest === undefined ? {} : { ingest }) };
   } catch (error) {
     if (ingest === undefined || !(error instanceof WpkgError)) throw error;

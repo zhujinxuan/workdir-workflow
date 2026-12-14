@@ -263,7 +263,10 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
   });
 
   const backfillCommand = buildCommand<BlobDigestFlags, [digest: string], WpkgContext>({
-    docs: { brief: "Conditionally upload a verified local Source blob to RustFS without replacing an existing object" },
+    docs: {
+      brief: "Conditionally upload a verified local Source blob to RustFS without replacing an existing object",
+      fullDescription: "Backfill uses rclone and requires permissions to create and release a temporary managed lock before uploading.",
+    },
     parameters: {
       flags: { ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag },
       positional: digestPositional,

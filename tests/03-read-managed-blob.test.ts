@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import { startBlobRemoteFixture } from "./fixtures/blob-remote.ts";
 
 const HEX = "8b3ab623e1009d5660b942fd9d1d3457c84c86fb3c1a0d7289d0ee33a6a30875";
@@ -225,19 +227,40 @@ test("read refuses HTTP redirects and never fetches the replacement object", asy
   }
 });
 
+test("allows a new file under unrelated manifest.json and spec.yaml files", async () => {
+  const fixture = startBlobRemoteFixture();
+  try {
+    const folder = path.join(fixture.dir, "ordinary");
+    const out = path.join(folder, "out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(path.join(folder, "manifest.json"), "{}");
+    writeFileSync(path.join(folder, "spec.yaml"), "{}");
+    fixture.setObject(OBJECT_PATH, BYTES);
+    const destination = path.join(out, "restored");
+    expect((await fixture.run(["blob", "read", HEX, "--to", destination])).envelope).toMatchObject({
+      ok: true, data: { status: "verified", destination },
+    });
+    expect(readFileSync(destination, "utf8")).toBe(BYTES);
+    expect(fixture.requests).toEqual([{ method: "GET", path: RECORD_PATH }, { method: "GET", path: OBJECT_PATH }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("read rejects writes into a sealed Package before fetching", async () => {
   const fixture = startBlobRemoteFixture();
   try {
-    const pkg = path.join(fixture.dir, "isolated-package");
-    const out = path.join(pkg, "out");
-    mkdirSync(out, { recursive: true });
-    writeFileSync(path.join(pkg, "manifest.json"), "{}");
-    writeFileSync(path.join(pkg, "spec.yaml"), "{}");
+    const { caseDir } = CaseNewResultSchema.parse((await fixture.run(["case", "new", "protected", "--project", "blob"])).envelope.data);
+    writeFileSync(path.join(fixture.dir, "source.txt"), "existing Source");
+    const { storeDir } = IngestResultSchema.parse((await fixture.run([
+      "pkg", "ingest", "protected", "--from", "source.txt", "--case", caseDir, "--local-only",
+    ])).envelope.data);
+    const out = path.join(storeDir, "out");
     fixture.setObject(OBJECT_PATH, BYTES);
     const result = await fixture.run(["blob", "read", HEX, "--to", path.join(out, "no-new-file")]);
     expect(result.envelope).toMatchObject({ ok: false, exitCode: 3, error: { code: "BLOB_DESTINATION_PROTECTED" } });
     expect(fixture.requests).toEqual([]);
-    expect(readdirSync(out)).toEqual([]);
+    expect(readdirSync(out)).toEqual(["source.txt"]);
   } finally {
     await fixture.close();
   }

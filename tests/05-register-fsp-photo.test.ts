@@ -5,6 +5,7 @@ import path from "node:path";
 import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema } from "../src/schemas/cli.ts";
 import { IngestResultSchema } from "../src/schemas/ingest.ts";
+import { conditionalBlobLock } from "./fixtures/blob-remote.ts";
 
 const ENTRY = path.resolve(import.meta.dir, "../src/cli/wpkg.ts");
 const PHOTO = "abc";
@@ -13,6 +14,12 @@ const B3 = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
 const REL_PATH = "drone-pano/wt3m/测试 # %2F.jpg";
 const PHOTO_KEY = "/wpkg-test/field-survey-photos/drone-pano/wt3m/%E6%B5%8B%E8%AF%95%20%23%20%252F.jpg";
 const RECORD_KEY = `/wpkg-test/wpkg-blobs/locations/sha256/${HEX}.json`;
+const LOCK_KEY = `/wpkg-test/wpkg-blobs/locks/sha256/${HEX}`;
+const MANAGED_KEY = `/wpkg-test/wpkg-blobs/sha256/ba/78/${HEX}`;
+const CHECK_REGISTRATION = [`GET ${PHOTO_KEY}`, `PUT ${LOCK_KEY}`, `GET ${RECORD_KEY}`];
+const CHECK_MANAGED = `HEAD ${MANAGED_KEY}`;
+const RELEASE_LOCK = `DELETE ${LOCK_KEY}`;
+const REGISTER_WRITE = [...CHECK_REGISTRATION, CHECK_MANAGED, `PUT ${RECORD_KEY}`, RELEASE_LOCK];
 const LOCATION = { kind: "store", store: "fsp-archive", path: REL_PATH };
 const RECORD = { size: 3, locations: [LOCATION] };
 const args = ["blob", "register", "--backend", "rustfs", "--rel-path", REL_PATH] as const;
@@ -23,6 +30,7 @@ function fixture() {
   mkdirSync(receiveDir);
   const requests: string[] = [];
   const objects = new Map([[PHOTO_KEY, PHOTO]]);
+  const locks = new Map<string, string>();
   const getFailures = new Map<string, number>();
   let concurrentRecord: string | undefined;
   const server = Bun.serve({
@@ -33,6 +41,10 @@ function fixture() {
       const auth = request.headers.get("authorization") ?? "";
       if (!/^AWS4-HMAC-SHA256 Credential=test-(sender|receiver)\//.test(auth) || !/Signature=[0-9a-f]{64}$/.test(auth)) {
         return new Response(null, { status: 403 });
+      }
+      if (key === LOCK_KEY && auth.includes("Credential=test-sender/")) return conditionalBlobLock(locks, request);
+      if (request.method === "HEAD" && key === MANAGED_KEY) {
+        return new Response(null, { status: getFailures.get(key) ?? (objects.has(key) ? 200 : 404) });
       }
       if (request.method === "PUT") {
         if (!auth.includes("Credential=test-sender/") || key !== RECORD_KEY ||
@@ -124,14 +136,14 @@ test("explicit registration lets a digest-only receiver read the sole archive ph
     });
     expect(JSON.parse(f.objects.get(RECORD_KEY)!)).toEqual(RECORD);
     expect([...f.objects.keys()]).toEqual([PHOTO_KEY, RECORD_KEY]);
-    expect(f.requests).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`, `PUT ${RECORD_KEY}`]);
+    expect(f.requests).toEqual(REGISTER_WRITE);
     for (const [manifest, before] of manifests) expect(readFileSync(manifest, "utf8")).toBe(before);
 
     expect(await f.run(["blob", "read", HEX, "--to", "received.jpg"], true)).toMatchObject({
       ok: true, data: { status: "verified", sha256: `sha256:${HEX}`, size: 3, location: LOCATION },
     });
     expect(readFileSync(path.join(f.receiveDir, "received.jpg"), "utf8")).toBe(PHOTO);
-    expect(f.requests.slice(3)).toEqual([`GET ${RECORD_KEY}`, `GET ${PHOTO_KEY}`]);
+    expect(f.requests.slice(REGISTER_WRITE.length)).toEqual([`GET ${RECORD_KEY}`, `GET ${PHOTO_KEY}`]);
   } finally {
     await f.close();
   }
@@ -150,7 +162,7 @@ test("register --ingest seals a local Source using the same verified archive str
     expect(ingest.manifest.outputs).toEqual([{ path: output, sha256: `sha256:${HEX}`, size: 3 }]);
     expect(ingest.manifest.meta.ingested_from).toBe(`rustfs:fsp-archive:${REL_PATH}`);
     expect(readFileSync(path.join(ingest.storeDir, "out", output), "utf8")).toBe(PHOTO);
-    expect(f.requests).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`, `PUT ${RECORD_KEY}`]);
+    expect(f.requests).toEqual(REGISTER_WRITE);
 
     const manifestPath = path.join(ingest.storeDir, "manifest.json");
     const before = readFileSync(manifestPath, "utf8");
@@ -159,7 +171,7 @@ test("register --ingest seals a local Source using the same verified archive str
       ok: true, data: { status: "already_registered", ingest: { status: "reused", pkgId: ingest.pkgId, newBlobCount: 0 } },
     });
     expect(readFileSync(manifestPath, "utf8")).toBe(before);
-    expect(f.requests.slice(3)).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`]);
+    expect(f.requests.slice(REGISTER_WRITE.length)).toEqual([...CHECK_REGISTRATION, CHECK_MANAGED, RELEASE_LOCK]);
   } finally {
     await f.close();
   }
@@ -280,7 +292,7 @@ test.each([
   try {
     f.objects.set(RECORD_KEY, existing);
     expect(await f.run(args)).toMatchObject({ ok: false, error: { code } });
-    expect(f.requests).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`]);
+    expect(f.requests).toEqual([...CHECK_REGISTRATION, RELEASE_LOCK]);
     expect(f.objects.get(RECORD_KEY)).toBe(existing);
   } finally {
     await f.close();
@@ -292,7 +304,7 @@ test("an inaccessible location record does not authorize a PUT", async () => {
   try {
     f.getFailures.set(RECORD_KEY, 403);
     expect(await f.run(args)).toMatchObject({ ok: false, error: { code: "FSP_REGISTRATION_LOOKUP_FAILED" } });
-    expect(f.requests).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`]);
+    expect(f.requests).toEqual([...CHECK_REGISTRATION, RELEASE_LOCK]);
     expect([...f.objects.keys()]).toEqual([PHOTO_KEY]);
   } finally {
     await f.close();
@@ -307,7 +319,7 @@ test.each([
   try {
     f.createDuringNextPut(winner);
     expect(await f.run(args)).toMatchObject(outcome);
-    expect(f.requests).toEqual([`GET ${PHOTO_KEY}`, `GET ${RECORD_KEY}`, `PUT ${RECORD_KEY}`, `GET ${RECORD_KEY}`]);
+    expect(f.requests).toEqual([...CHECK_REGISTRATION, CHECK_MANAGED, `PUT ${RECORD_KEY}`, `GET ${RECORD_KEY}`, RELEASE_LOCK]);
     expect(f.objects.get(RECORD_KEY)).toBe(winner);
     expect([...f.objects.keys()]).toEqual([PHOTO_KEY, RECORD_KEY]);
   } finally {

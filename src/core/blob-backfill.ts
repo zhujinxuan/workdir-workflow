@@ -5,6 +5,7 @@ import { localBlobCandidates } from "./blob-local.ts";
 import { inspectManagedBlob } from "./blob-preview.ts";
 import { BlobNotVerifiedError, describeBlobLocation, readBlobCandidates, withVerifiedBlobSnapshot, type BlobQuery } from "./blob-read.ts";
 import { requireBlobRemote, resolveRustFsCredentials, resolveRustFsObject, rustFsCandidate } from "./blob-remote.ts";
+import { withBlobWriteLock } from "./blob-write-lock.ts";
 import { WpkgError } from "./exit.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -95,25 +96,26 @@ export async function backfillManagedBlob(config: WpkgConfig, env: Env, cwd: str
       { ...initial, status: "rclone_unsupported", reason });
   }
   try {
-    return await withVerifiedBlobSnapshot(query, localBlobCandidates(config, query, cwd, env), async (staged, source) => {
-      // Registration and managed object state may have changed while we read the local source.
-      const current = await checkDestination(remote, env, query);
-      if (current.status !== "absent") return current;
-      const failure = await uploadSnapshot(executable, remote, env, current.location, staged, source.size);
-      if (failure === undefined) {
-        return {
-          sha256: query.sha256, status: "uploaded_unverified" as const, location: current.location,
-          size: source.size, checkedAt: new Date().toISOString(), source: source.location, attempts: source.attempts,
-        };
-      }
-      // A concurrent successful PUT and an ambiguous upload failure are resolved by a new observation.
-      const after = await checkDestination(remote, env, query);
-      if (after.status === "already_verified") return after;
-      const reason = `${failure}; no managed upload was confirmed${after.status === "registered" ? `; ${after.reason}` : ""}`;
-      throw new WpkgError(EXIT_IO_OR_CORRUPT, "BLOB_BACKFILL_UPLOAD_FAILED",
-        `Could not backfill ${query.sha256} at ${describeBlobLocation(current.location)} (${after.checkedAt}): ${reason}.`,
-        { ...after, status: "upload_failed", source: source.location, attempts: source.attempts, reason });
-    });
+    return await withVerifiedBlobSnapshot(query, localBlobCandidates(config, query, cwd, env), (staged, source) =>
+      withBlobWriteLock(remote, env, query, async () => {
+        // Registration and managed object state may have changed while we read the local source.
+        const current = await checkDestination(remote, env, query);
+        if (current.status !== "absent") return current;
+        const failure = await uploadSnapshot(executable, remote, env, current.location, staged, source.size);
+        if (failure === undefined) {
+          return {
+            sha256: query.sha256, status: "uploaded_unverified" as const, location: current.location,
+            size: source.size, checkedAt: new Date().toISOString(), source: source.location, attempts: source.attempts,
+          };
+        }
+        // A concurrent successful PUT and an ambiguous upload failure are resolved by a new observation.
+        const after = await checkDestination(remote, env, query);
+        if (after.status === "already_verified") return after;
+        const reason = `${failure}; no managed upload was confirmed${after.status === "registered" ? `; ${after.reason}` : ""}`;
+        throw new WpkgError(EXIT_IO_OR_CORRUPT, "BLOB_BACKFILL_UPLOAD_FAILED",
+          `Could not backfill ${query.sha256} at ${describeBlobLocation(current.location)} (${after.checkedAt}): ${reason}.`,
+          { ...after, status: "upload_failed", source: source.location, attempts: source.attempts, reason });
+      }));
   } catch (error) {
     if (!(error instanceof BlobNotVerifiedError)) throw error;
     throw new WpkgError(error.exitCode, "BLOB_BACKFILL_NO_SOURCE",

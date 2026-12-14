@@ -13,7 +13,28 @@ interface TargetRequest {
 
 type TargetObject = (request: Request) => Response | Promise<Response>;
 
-export function startBlobRemoteFixture(put?: TargetObject) {
+/** Model the two signed preconditions on a lock, separately from the immutable objects. */
+export async function conditionalBlobLock(locks: Map<string, string>, request: Request): Promise<Response> {
+  const key = new URL(request.url).pathname;
+  const auth = request.headers.get("authorization") ?? "";
+  if (request.method === "PUT" && request.headers.get("if-none-match") === "*" &&
+      /SignedHeaders=[^,]*\bif-none-match\b/.test(auth)) {
+    const owner = await request.text();
+    if (!/^[0-9a-f-]{36}$/.test(owner)) return new Response(null, { status: 400 });
+    if (locks.has(key)) return new Response(null, { status: 412 });
+    const etag = `"${new Bun.CryptoHasher("md5").update(owner).digest("hex")}"`;
+    locks.set(key, etag);
+    return new Response(null, { headers: { etag } });
+  }
+  if (request.method === "DELETE" && /SignedHeaders=[^,]*\bif-match\b/.test(auth)) {
+    if (request.headers.get("if-match") !== locks.get(key)) return new Response(null, { status: 412 });
+    locks.delete(key);
+    return new Response(null, { status: 204 });
+  }
+  return new Response(null, { status: 400 });
+}
+
+export function startBlobRemoteFixture(mutate?: TargetObject) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "wpkg-blob-remote-"));
   const configPath = path.join(dir, "wpkg.config.json");
   const objects = new Map<string, TargetObject>();
@@ -26,13 +47,13 @@ export function startBlobRemoteFixture(put?: TargetObject) {
       const requestPath = url.pathname;
       requests.push({ method: request.method, path: requestPath });
       if (request.method !== "GET" && request.method !== "HEAD" &&
-          !(request.method === "PUT" && put !== undefined)) return new Response(null, { status: 405 });
+          !((request.method === "PUT" || request.method === "DELETE") && mutate !== undefined)) return new Response(null, { status: 405 });
       const auth = request.headers.get("authorization");
       if (!auth?.startsWith(`AWS4-HMAC-SHA256 Credential=${env.WPKG_TEST_S3_ACCESS}/`) ||
           !/Signature=[0-9a-f]{64}$/.test(auth) ||
-          url.search !== (request.method === "PUT" ? "?x-id=PutObject" : "") ||
+          url.search !== (request.method === "PUT" && /\/sha256\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(requestPath) ? "?x-id=PutObject" : "") ||
           request.headers.has("x-amz-security-token")) return new Response(null, { status: 403 });
-      if (request.method === "PUT" && put !== undefined) return put(request);
+      if (request.method !== "GET" && request.method !== "HEAD" && mutate !== undefined) return mutate(request);
       return objects.get(requestPath)?.(request) ?? new Response(null, { status: 404 });
     },
   });
