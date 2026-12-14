@@ -91,6 +91,38 @@ export const BlobPruneResultSchema = z.object({
   blockedUnmirroredCount: CountSchema,
   protectedBlobCount: CountSchema,
   protectedBytes: CountSchema,
+  activeBlobCount: CountSchema,
+  activeBytes: CountSchema,
   dehydratedPackages: z.array(NonEmptyStringSchema),
   advisories: z.array(NonEmptyStringSchema),
 }).strict();
+
+export const BlobPrunePlanSchema = z.object({
+  workdirsRoot: NonEmptyStringSchema,
+  caseDir: NonEmptyStringSchema.optional(),
+  plannedAt: NonEmptyStringSchema,
+  budgetBytes: CountSchema,
+  initialBytes: CountSchema,
+  overBudgetBytes: CountSchema,
+  protectedBlobCount: CountSchema,
+  protectedBytes: CountSchema,
+  activeBlobCount: CountSchema,
+  activeBytes: CountSchema,
+  usageHistory: z.enum(["none", "available", "unavailable"]),
+  candidates: z.array(z.object({
+    sha256: Sha256PrefixedSchema,
+    size: CountSchema,
+    usesInLast30Days: CountSchema,
+    lastUsedAt: NonEmptyStringSchema,
+    lastUsedSource: z.enum(["mtime", "usage"]),
+    frequencyRank: z.number().min(1),
+    recencyRank: z.number().min(1),
+    score: z.number().min(2),
+  }).strict()),
+  candidateBytes: CountSchema,
+  potentialReclaimBytes: CountSchema,
+  potentialReadbackBytes: CountSchema,
+  advisories: z.array(NonEmptyStringSchema),
+}).strict();
+
+export type BlobPrunePlan = z.infer<typeof BlobPrunePlanSchema>;

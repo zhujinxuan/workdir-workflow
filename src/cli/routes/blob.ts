@@ -1,13 +1,14 @@
 import { buildCommand, buildRouteMap } from "@stricli/core";
 import { backfillManagedBlob } from "../../core/blob-backfill.ts";
+import { acquireBlobUseLease } from "../../core/blob-in-use.ts";
 import { localBlobCandidates } from "../../core/blob-local.ts";
-import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
+import { BlobSourceError, describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { requireBlobRemote } from "../../core/blob-remote.ts";
 import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
 import { recordBlobUse } from "../../core/blob-usage.ts";
-import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
+import { getBlobStatus, planBlobPrune, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
-import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
+import { BlobPrunePlanSchema, BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
 import { BLOB_SOURCE_ORDER, isRustFsBlobSource } from "../../schemas/blob-remote.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
 import { buildBlobRegisterCommand } from "./blob-register.ts";
@@ -16,6 +17,7 @@ import { previewBlob } from "./blob-preview.ts";
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
   readonly case?: string | undefined;
+  readonly plan?: boolean;
 }
 
 interface BlobDigestFlags extends GlobalFlags {
@@ -115,11 +117,12 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
 
   const pruneCommand = buildCommand<BlobPruneFlags, [], WpkgContext>({
     docs: {
-      brief: "LRU-evict mirror-verified Source blobs over budget",
+      brief: "Prune cold, independently verified Source blobs over budget",
     },
     parameters: {
       flags: {
         ...SHARED_GLOBAL_FLAGS,
+        plan: { kind: "boolean", brief: "Show a read-only local plan without testing mirrors or reclaiming bytes", optional: true },
         budget: {
           kind: "parsed",
           parse: (val: string) => val,
@@ -141,13 +144,25 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     async func(this: WpkgContext, flags: BlobPruneFlags) {
       await deps.runCommand(this, "blob prune", async () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const result = await pruneBlobs({
+        const options = {
           config,
           cwd: this.cwd,
           env: this.env,
           ...(flags.budget !== undefined ? { budget: flags.budget } : {}),
           ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
-        });
+        };
+        if (flags.plan) {
+          const plan = planBlobPrune(options);
+          this.advisories.push(...plan.advisories);
+          return {
+            data: BlobPrunePlanSchema.parse(plan),
+            humanText: [
+              `Blob prune plan (local estimate): ${plan.initialBytes} / ${plan.budgetBytes} bytes, ${plan.protectedBytes} protected, up to ${plan.potentialReclaimBytes} bytes reclaimable; independent copy checks may read up to ${plan.potentialReadbackBytes} remote bytes.`,
+              ...plan.candidates.map(candidate => `  ${candidate.sha256} ${candidate.size} bytes; score ${candidate.score} (frequency ${candidate.frequencyRank}, recency ${candidate.recencyRank})`),
+            ].join("\n"),
+          };
+        }
+        const result = await pruneBlobs(options);
         if (result.advisories.length > 0) {
           this.advisories.push(...result.advisories);
         }
@@ -213,14 +228,37 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
             if (isRustFsBlobSource(source)) {
               if (remote !== undefined) yield* rustFsBlobCandidates(remote, env, query, source);
             } else {
-              yield* localBlobCandidates(config, query, cwd, env, source);
+              for (const candidate of localBlobCandidates(config, query, cwd, env, source)) {
+                if (candidate.location.kind !== "cache") {
+                  yield candidate;
+                  continue;
+                }
+                let lease: Disposable | undefined;
+                try {
+                  lease = acquireBlobUseLease(resolveWorkdirsRoot(config, cwd), cwd, new Set([query.sha256]));
+                } catch (error) {
+                  yield {
+                    ...candidate,
+                    async open() {
+                      throw new BlobSourceError("unavailable", `Could not protect local blob during read: ${error instanceof Error ? error.message : String(error)}`);
+                    },
+                  };
+                  continue;
+                }
+                using inUse = lease;
+                yield candidate;
+              }
             }
           }
         }
         const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,
         });
-        recordBlobUse(resolveWorkdirsRoot(config, cwd), new Set([result.sha256]));
+        try {
+          recordBlobUse(resolveWorkdirsRoot(config, cwd), new Set([result.sha256]));
+        } catch {
+          // A resolved Workdirs root is not required to deliver an explicitly requested blob.
+        }
         return {
           data: result,
           humanText: `Verified ${result.sha256} (${result.size} bytes) from ${describeBlobLocation(result.location)} at ${result.checkedAt}; wrote ${result.destination}.`,
