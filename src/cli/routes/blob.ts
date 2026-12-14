@@ -6,6 +6,7 @@ import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blob
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
+import { previewBlob } from "./blob-preview.ts";
 
 interface BlobPruneFlags extends GlobalFlags {
   readonly budget?: string | undefined;
@@ -236,6 +237,17 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
     },
   });
 
+  const previewCommand = buildCommand<BlobDigestFlags, [digest: string], WpkgContext>({
+    docs: { brief: "Preview Source blob candidates and managed backfill without reading blob contents or writing" },
+    parameters: {
+      flags: { ...SHARED_GLOBAL_FLAGS, size: blobSizeFlag },
+      positional: digestPositional,
+    },
+    async func(this: WpkgContext, flags, digest) {
+      await deps.runCommand(this, "blob preview", () => previewBlob(this, digest, flags.size));
+    },
+  });
+
   return buildRouteMap({
     routes: {
       push: pushCommand,
@@ -244,6 +256,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
       status: statusCommand,
       read: readCommand,
       verify: verifyCommand,
+      preview: previewCommand,
     },
     docs: { brief: "Manage machine-local Source Blob Cache and configured mirrors" },
   });
