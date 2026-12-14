@@ -4,7 +4,8 @@ import { localBlobCandidates } from "../../core/blob-local.ts";
 import { describeBlobLocation, parseBlobQuery, readBlobCandidates } from "../../core/blob-read.ts";
 import { requireBlobRemote } from "../../core/blob-remote.ts";
 import { rustFsBlobCandidates } from "../../core/blob-shared.ts";
-import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs } from "../../core/blobs.ts";
+import { recordBlobUse } from "../../core/blob-usage.ts";
+import { getBlobStatus, pruneBlobs, pullBlobs, pushBlobs, resolveWorkdirsRoot } from "../../core/blobs.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { BlobPruneResultSchema, BlobPullResultSchema, BlobPushResultSchema, BlobStatusResultSchema } from "../../schemas/blob.ts";
 import { BLOB_SOURCE_ORDER, isRustFsBlobSource } from "../../schemas/blob-remote.ts";
@@ -219,6 +220,7 @@ export function buildBlobRoutes(deps: BlobRouteDeps) {
         const result = await readBlobCandidates(query, candidates(), {
           destination: flags.to, cwd: this.cwd,
         });
+        recordBlobUse(resolveWorkdirsRoot(config, cwd), new Set([result.sha256]));
         return {
           data: result,
           humanText: `Verified ${result.sha256} (${result.size} bytes) from ${describeBlobLocation(result.location)} at ${result.checkedAt}; wrote ${result.destination}.`,
