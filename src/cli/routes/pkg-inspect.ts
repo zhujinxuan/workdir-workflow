@@ -1,6 +1,7 @@
 import { buildCommand } from "@stricli/core";
 import { loadWpkgConfig } from "../../core/config.ts";
 import { walkPackageLineage } from "../../core/lineage.ts";
+import { verifyPackageRecords } from "../../core/record-project.ts";
 import { resolveReusablePackageRef } from "../../core/store.ts";
 import { findCaseAncestor, resolveCaseDir } from "../../core/store-ref.ts";
 import {
@@ -14,6 +15,13 @@ import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgCo
 interface InspectionFlags extends GlobalFlags {
   readonly case?: string | undefined;
   readonly project?: string | undefined;
+}
+
+interface VerifyFlags extends GlobalFlags {
+  readonly case?: string | undefined;
+  readonly writersStopped: boolean;
+  readonly writebackDrained: boolean;
+  readonly directVerified: boolean;
 }
 
 const inspectionFlags = {
@@ -124,5 +132,39 @@ export function buildPkgInspectionCommands(
     },
   });
 
-  return { diff, trace };
+  const verify = buildCommand<VerifyFlags, [pkgRef: string], WpkgContext>({
+    docs: { brief: "Verify the original local closure and record observed v5 bindings without running Recipes" },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        case: { ...inspectionFlags.case, brief: "Exact Case to inspect (default: search upward from cwd)" },
+        writersStopped: { kind: "boolean", default: false, brief: "Confirm legacy writers are stopped across this Workdirs root" },
+        writebackDrained: { kind: "boolean", default: false, brief: "Confirm pending legacy mount writes have drained" },
+        directVerified: { kind: "boolean", default: false, brief: "Confirm the affected scope is known and all affected objects were checked directly, not through the mount" },
+      },
+      positional: {
+        kind: "tuple",
+        parameters: [{ brief: "Package ID, prefix, Store directory name, current:<slot>, or delivery:<folder>", parse: (value: string) => value }],
+      },
+    },
+    async func(this: WpkgContext, flags: VerifyFlags, pkgRef: string) {
+      await runCommand(this, "pkg verify", () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const data = verifyPackageRecords({ ...flags, config, cwd: this.cwd, pkgRef });
+        return {
+          data,
+          humanText: [
+            `Observed local bindings at ${data.observedAt} (not proof of earlier history or publication).`,
+            ...data.records.map(item => `${item.caseDir} / ${item.dirName}: ${item.pkgId} -> ${item.recordId}`),
+            ...data.references.map(item => `${item.kind}:${item.name} -> ${item.recordId}`),
+            ...data.issues.map(item => `Blocked ${item.chain.join(" -> ")}: ${item.message}`),
+            ...data.unchecked.map(item => `Unchecked ${item.chain.join(" -> ")}: ${item.message}`),
+            `Observation: ${data.observationPath}`,
+          ].join("\n"),
+        };
+      });
+    },
+  });
+
+  return { diff, trace, verify };
 }

@@ -29,7 +29,11 @@ import { buildBlobRoutes } from "./routes/blob.ts";
 import { buildCaseRoutes } from "./routes/case.ts";
 import { buildDoctorCommands } from "./routes/doctor.ts";
 import { buildPkgDraftRoutes, buildPkgSealCommand } from "./routes/pkg-draft.ts";
+import { buildPkgDiscoverCommand } from "./routes/pkg-discover.ts";
+import { buildPkgBackupCommand } from "./routes/pkg-backup.ts";
 import { buildPkgInspectionCommands } from "./routes/pkg-inspect.ts";
+import { buildPkgRepairCommand } from "./routes/pkg-repair.ts";
+import { buildPkgPublicationCommands } from "./routes/pkg-publication.ts";
 import { buildProjectRoutes } from "./routes/project.ts";
 import { buildViewerCommands } from "./routes/project-view.ts";
 
@@ -37,7 +41,6 @@ interface PkgIngestFlags extends GlobalFlags {
   readonly from: string;
   readonly case?: string | undefined;
   readonly title?: string | undefined;
-  readonly localOnly: boolean;
 }
 
 async function runWpkgCommand(
@@ -89,7 +92,7 @@ const pkgDraftRoutes = buildPkgDraftRoutes({ runCommand: runWpkgCommand });
 
 const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContext>({
   docs: {
-    brief: "Non-destructively ingest raw inputs into a content-addressed Source Package",
+    brief: "Ingest a local Source Package without discovering mirrors, backing up or uploading",
   },
   parameters: {
     flags: {
@@ -111,11 +114,6 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
         brief: "Optional human-readable README.md H1 title (does not affect pkg_id)",
         optional: true,
       },
-      localOnly: {
-        kind: "boolean",
-        default: false,
-        brief: "Ingest locally without contacting mirrors (default: sync to online removable HDD mirrors)",
-      },
     },
     positional: {
       kind: "tuple",
@@ -135,17 +133,9 @@ const pkgIngestCommand = buildCommand<PkgIngestFlags, [slug: string], WpkgContex
         fromPath: flags.from,
         cwd: this.cwd,
         config,
-        env: this.env,
-        localOnly: flags.localOnly,
         ...(flags.case !== undefined ? { caseOption: flags.case } : {}),
         ...(flags.title !== undefined ? { title: flags.title } : {}),
       });
-      if (flags.localOnly) {
-        this.advisories.push("Local-only ingest: mirrors were not contacted.");
-      }
-      if (result.advisories !== undefined && result.advisories.length > 0) {
-        this.advisories.push(...result.advisories);
-      }
       const verb = result.status === "reused" ? "Reused existing Source package" : "Ingested Source package";
       return {
         data: IngestResultSchema.parse(result),
@@ -160,7 +150,11 @@ const pkgRoutes = buildRouteMap({
     ingest: pkgIngestCommand,
     draft: pkgDraftRoutes,
     seal: buildPkgSealCommand({ runCommand: runWpkgCommand }),
+    backup: buildPkgBackupCommand(runWpkgCommand),
+    repair: buildPkgRepairCommand(runWpkgCommand),
+    discover: buildPkgDiscoverCommand(runWpkgCommand),
     ...buildPkgInspectionCommands(runWpkgCommand),
+    ...buildPkgPublicationCommands(runWpkgCommand),
   },
   docs: { brief: "Package ingestion, Draft lifecycle, Seal, diff, and lineage commands" },
 });

@@ -135,6 +135,7 @@ test("case Doctor accepts healthy packages and classifies missing Source bytes a
   const src = f.source(caseDir, "raw");
   const build = f.seal(caseDir, "build", src.pkgId);
   expect(f.doctor("case", caseDir, 0).findings).toEqual([]);
+  f.command(["blob", "push", caseDir], caseDir);
   BlobPruneResultSchema.parse(f.command(["blob", "prune", "--budget", "0B"], caseDir));
   expect(fs.existsSync(path.join(src.storeDir, "out", "raw.txt"))).toBe(false);
   expect(f.doctor("case", caseDir, 0).findings).toEqual([

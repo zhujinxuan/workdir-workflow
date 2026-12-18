@@ -1,3 +1,4 @@
+import path from "node:path";
 import { z } from "zod";
 import type { ConfirmedPruneIntent } from "../schemas/blob-work.ts";
 
@@ -23,6 +24,15 @@ export interface ConfirmedPruneRound {
   readonly progress: z.infer<typeof PruneRoundProgress> | null;
   readonly checkpoint: (progress: z.infer<typeof PruneRoundProgress>, candidates?: readonly z.infer<typeof ConfirmedPruneIntent>["candidates"][number][]) => void;
   readonly readbackStillMatches: boolean;
+}
+
+export function retirementIndex(progress: z.infer<typeof PruneRoundProgress>) {
+  return progress.status === "checking" ? progress.cursor - 1 : progress.cursor;
+}
+
+// A unique name per candidate avoids NTFS creation-time tunneling.
+export function pruneRetirementPath(cacheRoot: string, taskId: string, index: number) {
+  return path.join(cacheRoot, `.prune-${taskId}-${index}.retiring`);
 }
 
 export function pruneFileIdentity(stat: { dev: bigint; ino: bigint; birthtimeNs: bigint }): string {

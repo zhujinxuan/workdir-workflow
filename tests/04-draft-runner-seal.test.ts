@@ -84,7 +84,7 @@ test.each(["complete", "interrupt"])("a live Draft protects Source bytes without
   fs.writeFileSync(source, "Draft consumption fixture\n");
   const run = (args: readonly string[]) => runWpkg([...args, "--json", "--config", config], { cwd: tmp });
   const ingested = IngestResultSchema.parse(parseEnvelope(run([
-    "pkg", "ingest", "source", "--from", source, "--case", caseDir, "--local-only",
+    "pkg", "ingest", "source", "--from", source, "--case", caseDir,
   ]).stdout).data);
   const created = DraftCreateResultSchema.parse(parseEnvelope(run([
     "pkg", "draft", "new", "use", "--mode", "scripted", "--case", caseDir,

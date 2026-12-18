@@ -35,15 +35,17 @@ export function isRustFsBlobSource(source: BlobSource): source is "shared" | "ma
   return source === "shared" || source === "managed";
 }
 
+export const RustFsCredentialsSchema = z.object({
+  accessKeyIdEnv: EnvNameSchema,
+  secretAccessKeyEnv: EnvNameSchema,
+  sessionTokenEnv: EnvNameSchema.optional(),
+}).strict();
+
 export const BlobRemoteConfigSchema = z.object({
   endpoint: RustFsEndpointSchema.optional(),
   endpointEnv: EnvNameSchema.optional(),
   region: z.string().regex(/^[a-zA-Z0-9-]+$/).default("us-east-1"),
-  credentials: z.object({
-    accessKeyIdEnv: EnvNameSchema,
-    secretAccessKeyEnv: EnvNameSchema,
-    sessionTokenEnv: EnvNameSchema.optional(),
-  }).strict(),
+  credentials: RustFsCredentialsSchema,
   managedStore: StoreIdSchema,
   stores: z.record(StoreIdSchema, z.object({
     bucket: BucketSchema,

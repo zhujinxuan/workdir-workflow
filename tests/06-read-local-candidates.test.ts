@@ -98,7 +98,7 @@ test("a byte-exact RustFS VFS hit cannot authorize root or Case prune when the r
     }));
     const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
     const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
-    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir]);
     const { storeDir } = IngestResultSchema.parse(ingested.envelope.data);
     const output = path.join(storeDir, "out", "input.bin");
     const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
@@ -143,7 +143,7 @@ async function ingestPruneSource(fixture: {
   expect(created.exitCode).toBe(0);
   const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
   const input = putFile(fixture.dir, "input.bin", BYTES);
-  const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+  const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir]);
   expect(ingested.exitCode).toBe(0);
   const { pkgId, storeDir } = IngestResultSchema.parse(ingested.envelope.data);
   return {
@@ -357,8 +357,9 @@ test("reads the RustFS mount after an independent HDD authorizes dehydration", a
     const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
     expect(created.exitCode).toBe(0);
     const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
-    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
-    hdd.seed(IngestResultSchema.parse(ingested.envelope.data));
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir]);
+    expect(ingested.exitCode).toBe(0);
+    expect((await fixture.run(["blob", "push", caseDir], hdd.options.env, hdd.options.preload)).exitCode).toBe(0);
     const mirrored = putFile(mirror, BLOB_PATH, BYTES);
     const pruned = await fixture.run(["blob", "prune", "--case", caseDir, "--budget", "1B"], hdd.options.env, hdd.options.preload);
     expect(pruned.envelope).toMatchObject({ ok: true, data: {
@@ -548,7 +549,7 @@ test("local hits never verify offline RustFS or authorize an over-budget prune",
     }));
     const created = await fixture.run(["case", "new", "fixture", "--project", "isolated"]);
     const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
-    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir, "--local-only"]);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", input, "--case", caseDir]);
     materialized = path.join(IngestResultSchema.parse(ingested.envelope.data).storeDir, "out", "input.bin");
     const objectPath = `/wpkg-test/wpkg-blobs/${BLOB_PATH}`;
     fixture.setObject(objectPath, BYTES);

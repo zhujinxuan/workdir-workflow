@@ -5,14 +5,18 @@ type Slot = ViewerTimeline["slots"][number];
 type Issue = Slot["consistencyIssues"][number];
 type SelectSlot = (slot: Slot, memberPkgId?: string) => void;
 const ROLE_LABEL = { source: "Source", build: "Build", verify: "Verify" };
-const SIGNAL_LABEL = { revised_from_chain: "修订谱系", origin_case_slug: "同来源 Case 与 slug" };
+const SIGNAL_LABEL = {
+  revised_from_chain: "修订谱系",
+  origin_case_slug: "同来源 Case 与 slug",
+  same_id_different_outputs: "同一 Package ID，输出不同",
+} satisfies Record<Issue["signals"][number], string>;
 
 function SlotIssue({ issue }: { issue: Issue }) {
   const { left, right, outputsEqual, diffSummary } = issue;
   return <li class="timeline-slot-finding">
     <strong>{outputsEqual ? "输出字节一致" : "输出字节不同"}</strong>
     <div>{issue.signals.map((signal) => SIGNAL_LABEL[signal]).join(" · ")}</div>
-    {[left, right].map(({ pkgId, roots }) => <div key={pkgId}>
+    {[left, right].map(({ pkgId, roots }, side) => <div key={side}>
       <code title={pkgId}>{pkgId.slice(7, 19)}</code> · {roots.join(", ")}
     </div>)}
     {!outputsEqual && <details>
@@ -86,7 +90,7 @@ function SlotCard({ slot, focused, expanded, activeNode, onExpand, onSlot, onDis
         </ul>}
         {issues.length > 0 && <>
           <h3>当前一致性提示</h3>
-          <ul>{issues.map((issue) => <SlotIssue key={`${issue.left.pkgId}:${issue.right.pkgId}`} issue={issue} />)}</ul>
+          <ul>{issues.map((issue) => <SlotIssue key={`${issue.left.pkgId}:${issue.left.roots.join(",")}:${issue.right.pkgId}:${issue.right.roots.join(",")}`} issue={issue} />)}</ul>
         </>}
         {override !== null && <div class="timeline-slot-acknowledged">
           <h3>已记录偏离确认 · 当时 {override.finding_count} 项</h3>

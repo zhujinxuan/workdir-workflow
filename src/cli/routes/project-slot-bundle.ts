@@ -63,7 +63,8 @@ export function buildProjectSlotBundleCommand(runCommand: ProjectRouteDeps["runC
         if (result.consistencyIssues.length > 0) {
           this.advisories.push(`Acknowledged ${result.consistencyIssues.length} lineage divergence finding(s).`);
         }
-        const promotion = slot === undefined ? "" : `; set slot "${slot.slot}"`;
+        const nas = slot?.sync ? `; NAS ${slot.sync.status}${slot.sync.reason ? `: ${slot.sync.reason}` : ""}` : "";
+        const promotion = slot === undefined ? "" : `; set local slot "${slot.slot}"${nas}`;
         return { data: result, humanText: `Sealed baseline bundle ${result.pkgId} (${result.mode}) at ${result.storeDir}${promotion}` };
       });
     },

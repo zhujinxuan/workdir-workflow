@@ -8,6 +8,8 @@ import type { WpkgConfig } from "../schemas/config.ts";
 import type { SlotSetResult } from "../schemas/delivery.ts";
 import type { SealResult } from "../schemas/draft.ts";
 import { SpecYamlSchema } from "../schemas/package.ts";
+import { assertProjectAuthority } from "./config.ts";
+import { assertCompatiblePackageClosures } from "./records.ts";
 import { assertReplaceableSlot, resolveSlotStorage } from "./current-slot.ts";
 import { preflightSlotConsistency, resolveProjectDir, setCurrentSlot, validateCurrentSlotSelection } from "./delivery.ts";
 import { createDraft, discardDraft, sealDraft, type SealDraftInput } from "./draft.ts";
@@ -82,6 +84,7 @@ interface CreateSlotBundleInput {
 }
 
 export function createSlotBundle(input: CreateSlotBundleInput) {
+  assertProjectAuthority(input.config);
   const slug = assertValidSlug(input.slug);
   const caseDir = fs.realpathSync.native(resolveCaseDir(input.caseOption, input.cwd));
   const projectDir = input.projectOption === undefined ? path.dirname(caseDir)
@@ -133,6 +136,7 @@ export function createSlotBundle(input: CreateSlotBundleInput) {
     ...(input.reason !== undefined ? { reason: input.reason } : {}),
   });
 
+  assertCompatiblePackageClosures(members, caseDir, input.config.hostId);
   const bundle = BundleManifestSchema.parse({
     schema: "workdir-baseline-bundle/v5",
     created_at: new Date().toISOString(),

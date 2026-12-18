@@ -5,7 +5,7 @@ const FindingPackageSchema = z.object({
   pkgId: Sha256PrefixedSchema,
   roots: z.array(z.string()),
 }).strict();
-const DivergenceSignalSchema = z.enum(["revised_from_chain", "origin_case_slug"]);
+const DivergenceSignalSchema = z.enum(["revised_from_chain", "origin_case_slug", "same_id_different_outputs"]);
 type DivergenceSignal = z.infer<typeof DivergenceSignalSchema>;
 
 export const SlotConsistencyFindingSchema = z.object({
@@ -26,7 +26,7 @@ export interface SlotConsistencyRoot {
   readonly pkgId: Sha256Prefixed;
 }
 
-type ProvenanceGroup = Map<Sha256Prefixed, { roots: Set<string>; manifests: Set<PackageManifest> }>;
+type ProvenanceGroup = Map<string, { id: Sha256Prefixed; roots: Set<string>; manifests: Set<PackageManifest> }>;
 type ProvenanceGroups = Map<string, ProvenanceGroup>;
 
 interface FindingPair {
@@ -56,12 +56,12 @@ function compareIds(a: Sha256Prefixed, b: Sha256Prefixed): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function addToGroup(groups: ProvenanceGroups, key: string, name: string, manifest: PackageManifest): void {
+function addToGroup(groups: ProvenanceGroups, key: string, name: string, manifest: PackageManifest, variant: string = manifest.pkg_id): void {
   let group = groups.get(key);
   if (group === undefined) groups.set(key, group = new Map());
   const id = manifest.pkg_id;
-  const member = group.get(id);
-  if (member === undefined) group.set(id, { roots: new Set([name]), manifests: new Set([manifest]) });
+  const member = group.get(variant);
+  if (member === undefined) group.set(variant, { id, roots: new Set([name]), manifests: new Set([manifest]) });
   else {
     member.roots.add(name);
     member.manifests.add(manifest);
@@ -74,6 +74,7 @@ export function analyzeSlotConsistency<Root extends SlotConsistencyRoot>(
 ): SlotConsistencyFinding[] {
   const revisions: ProvenanceGroups = new Map();
   const origins: ProvenanceGroups = new Map();
+  const copies = new Map<Sha256Prefixed, Map<PackageManifest, Set<string>>>();
   for (const root of roots) {
     // An independently ingested copy can retain the same ID but different
     // provenance. Package and revision lookups both use this root's Case.
@@ -108,12 +109,27 @@ export function analyzeSlotConsistency<Root extends SlotConsistencyRoot>(
       visited.add(id);
       const manifest = manifestFor(id);
       if (manifest === undefined) continue;
+      let variants = copies.get(id);
+      if (!variants) copies.set(id, variants = new Map());
+      let names = variants.get(manifest);
+      if (!names) variants.set(manifest, names = new Set());
+      names.add(root.name);
       addToGroup(revisions, revisionFamily(id), root.name, manifest);
       addToGroup(origins, `${manifest.meta.origin_case}\0${manifest.meta.slug}`, root.name, manifest);
       for (const input of Object.values(manifest.identity.inputs)) pending.push(input.pkg);
     }
   }
 
+  // The same pure Package ID can hide different results. Compare every
+  // reachable Case copy, even behind identical downstream outputs.
+  const variants: ProvenanceGroups = new Map();
+  for (const [id, group] of copies) {
+    if (group.size < 2) continue;
+    for (const [manifest, names] of group) {
+      const variant = JSON.stringify(manifest.outputs.map(({ path, sha256, size }) => [path, sha256, size]));
+      for (const name of names) addToGroup(variants, id, name, manifest, variant);
+    }
+  }
   const pairs = new Map<string, FindingPair>();
   const outputIndexes = new Map<PackageManifest, Map<string, Sha256Prefixed>>();
   function outputs(manifest: PackageManifest): ReadonlyMap<string, Sha256Prefixed> {
@@ -128,11 +144,12 @@ export function analyzeSlotConsistency<Root extends SlotConsistencyRoot>(
   function collectPairs(groups: ProvenanceGroups, signal: DivergenceSignal): void {
     for (const group of groups.values()) {
       if (group.size < 2) continue;
-      const members = [...group].sort(([a], [b]) => compareIds(a, b));
-      for (const [index, [leftId, left]] of members.entries()) {
+      const members = [...group].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      for (const [index, [, left]] of members.entries()) {
         for (let j = index + 1; j < members.length; j++) {
-          const [rightId, right] = members[j]!;
-          const key = `${leftId}/${rightId}`;
+          const right = members[j]![1];
+          const leftId = left.id, rightId = right.id;
+          const key = leftId === rightId ? `${leftId}/${index}/${j}` : `${leftId}/${rightId}`;
           let pair = pairs.get(key);
           if (pair === undefined) {
             pair = {
@@ -164,6 +181,7 @@ export function analyzeSlotConsistency<Root extends SlotConsistencyRoot>(
   }
   collectPairs(revisions, "revised_from_chain");
   collectPairs(origins, "origin_case_slug");
+  collectPairs(variants, "same_id_different_outputs");
 
   return [...pairs.values()]
     .sort((a, b) => compareIds(a.leftId, b.leftId) || compareIds(a.rightId, b.rightId))

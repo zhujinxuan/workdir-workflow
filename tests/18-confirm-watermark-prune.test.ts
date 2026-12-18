@@ -38,7 +38,7 @@ function fixture(high = 8, low = 2) {
   async function ingest(caseDir: string, slug: string, bytes: string) {
     const filename = path.join(f.dir, `${slug}.txt`);
     fs.writeFileSync(filename, bytes);
-    const { envelope } = await run(["pkg", "ingest", slug, "--from", filename, "--case", caseDir, "--local-only"]);
+    const { envelope } = await run(["pkg", "ingest", slug, "--from", filename, "--case", caseDir]);
     const source = IngestResultSchema.parse(envelope.data);
     const hex = source.manifest.outputs[0]!.sha256.slice(7);
     const rel = `sha256/${hex.slice(0, 2)}/${hex.slice(2, 4)}/${hex}`;
@@ -196,12 +196,11 @@ test("an admitted removable HDD can authorize background pruning with no blobRem
     }));
     const caseDir = CaseNewResultSchema.parse((await f.run(["case", "new", "sources", "--project", "field"])).envelope.data).caseDir;
     const item = await f.ingest(caseDir, "survey", "12345678");
-    hdd.seed(item.source);
+    const mounted = { ...hdd.options.env, BUN_OPTIONS: `--preload=./${path.basename(hdd.options.preload)}` };
+    expect((await f.run(["blob", "push", caseDir], mounted)).exitCode).toBe(0);
     const before = await f.status();
     expect(before.watermark.estimate).toMatchObject({ potentialReclaimBytes: 8, potentialReadbackBytes: 0, protectedBytes: 0 });
-    const confirmed = receipt.parse((await f.run(CONFIRM, {
-      ...hdd.options.env, BUN_OPTIONS: `--preload=./${path.basename(hdd.options.preload)}`,
-    })).envelope.data);
+    const confirmed = receipt.parse((await f.run(CONFIRM, mounted)).envelope.data);
     expect(await f.waitForTask(confirmed.taskId, ["completed"])).toMatchObject({
       target: null, sha256: null, result: { status: "pruned", budgetBytes: 2, evictedBytes: 8, remainingBytes: 0 },
     });

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { SlotConsistencyFindingSchema } from "../core/slot-consistency.ts";
 import { Sha256PrefixedSchema } from "./package.ts";
+import { DispatchBindingSchema, DispatchFactsSchema, DispatchFields, LateReportSchema, ReportLinkSchema } from "./dispatch.ts";
 
 export const MAX_DELIVERY_FOLDER_LENGTH = 40;
 export const SLOT_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]*$/;
@@ -22,6 +23,7 @@ export type SlotSlug = z.infer<typeof SlotSlugSchema>;
 export const DeliveryBuildSchema = z
   .object({
     pkg_id: Sha256PrefixedSchema,
+    record_id: Sha256PrefixedSchema.optional(),
     relpath: z.string().min(1),
   })
   .strict();
@@ -31,20 +33,24 @@ export const DeliveryVerificationSchema = z
   .object({
     name: z.string().min(1),
     pkg_id: Sha256PrefixedSchema,
+    record_id: Sha256PrefixedSchema.optional(),
     relpath: z.string().min(1),
     attached_at: z.string().datetime({ offset: true }),
   })
   .strict();
 export type DeliveryVerification = z.infer<typeof DeliveryVerificationSchema>;
 
-export const DeliveryDispatchSchema = z
-  .object({
+// Legacy sent_at is registration time. Never infer a sending time from it.
+export const DeliveryDispatchSchema = DispatchFields.partial().extend({
     id: z.string().regex(/^d\d{2,}$/, "Expected dispatch id like d01, d02"),
-    sent_at: z.string().datetime({ offset: true }),
+    sent_at: DispatchFields.shape.sent_at,
     channel: z.string().min(1),
     recipient: z.string().min(1),
     operator: z.string().min(1),
     note: z.string().optional(),
+    recorded_at: z.string().datetime({ offset: true }).optional(),
+    build: DispatchBindingSchema.optional(),
+    reports: z.array(ReportLinkSchema).min(1).optional(),
     bundle_file: z.string().min(1).optional(),
     bundle_sha256: Sha256PrefixedSchema.optional(),
     included_verify: z.boolean().optional(),
@@ -66,10 +72,28 @@ export const DeliveryYamlSchema = z
     created_at: z.string().datetime({ offset: true }),
     build: DeliveryBuildSchema,
     verifications: z.array(DeliveryVerificationSchema),
-    dispatches: z.array(DeliveryDispatchSchema),
+    dispatches: z.array(DeliveryDispatchSchema.refine(dispatch => {
+      const { id, recorded_at, build, reports, bundle_file, bundle_sha256, included_verify, ...facts } = dispatch;
+      if (!recorded_at) return dispatch.sent_at !== null && !build && !reports &&
+        !dispatch.time_basis && !dispatch.reported_at && !dispatch.event && dispatch.confirmed === undefined &&
+        !dispatch.files && !dispatch.archive && !dispatch.verify && !dispatch.subject;
+      return (!reports || build !== undefined) && DispatchFactsSchema.safeParse(facts).success;
+    }, "Invalid or incomplete Dispatch evidence")),
     do_not_send: DeliveryDoNotSendSchema.optional(),
+    late_report: LateReportSchema.optional(),
   })
   .strict()
+  .refine(({ late_report, dispatches }) => {
+    if (!late_report) return true;
+    const first = dispatches[0];
+    if (!first?.reports?.some(link => link.digest === late_report.report_digest) || first.time_basis !== "exact" || !first.sent_at) return false;
+    const difference = Date.parse(first.sent_at) - Date.parse(late_report.marked_at);
+    return late_report.chronology === "sent-before-cancellation" ? difference < 0 : difference > 0;
+  }, { path: ["late_report"], message: "Late report must identify the first Dispatch and its verified sending order." })
+  .refine(({ build, dispatches }) => dispatches.every(item => !item.build ||
+    (item.build.pkgId === build.pkg_id && item.build.recordId === build.record_id)), {
+    path: ["build"], message: "Dispatch evidence does not match the permanent Delivery binding.",
+  })
   .refine(({ dispatches, do_not_send }) => dispatches.length === 0 || do_not_send === undefined, {
     path: ["do_not_send"],
     message: "A Delivery with Dispatch Records cannot be marked do-not-send.",
@@ -178,6 +202,22 @@ export const PackDeliveryResultSchema = z
   .strict();
 export type PackDeliveryResult = z.infer<typeof PackDeliveryResultSchema>;
 
+export const SlotSyncReceiptSchema = z.object({
+  revision: Sha256PrefixedSchema,
+  authority: z.string().min(1),
+  syncedAt: z.string().datetime(),
+  slots: z.array(z.object({
+    slot: SlotSlugSchema, pkgId: Sha256PrefixedSchema, recordId: Sha256PrefixedSchema,
+  }).strict()),
+}).strict();
+
+export const SlotSyncResultSchema = z.object({
+  status: z.enum(["synced", "pending", "conflict"]),
+  lastComplete: SlotSyncReceiptSchema.nullable(),
+  observed: z.enum(["nas", "last-known", "unknown"]),
+  reason: z.string().optional(),
+}).strict();
+
 export const SlotSetResultSchema = z
   .object({
     projectDir: z.string().min(1),
@@ -188,6 +228,10 @@ export const SlotSetResultSchema = z
     linkKind: LinkKindSchema,
     usedFallback: z.boolean(),
     slotData: SlotYamlSchema,
+    localEffective: z.literal(true).optional(),
+    recordId: Sha256PrefixedSchema.optional(),
+    sync: SlotSyncResultSchema.optional(),
+    findings: z.array(SlotConsistencyFindingSchema).optional(),
   })
   .strict();
 export type SlotSetResult = z.infer<typeof SlotSetResultSchema>;

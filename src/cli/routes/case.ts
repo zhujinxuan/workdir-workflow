@@ -1,6 +1,11 @@
 import { buildCommand, buildRouteMap, type Command, type RouteMap } from "@stricli/core";
 import { createCase } from "../../core/case.ts";
 import { loadWpkgConfig } from "../../core/config.ts";
+import { WpkgError } from "../../core/exit.ts";
+import { ExactRecordSchema } from "../../core/publication-archive.ts";
+import { publicationRemote } from "../../core/publication-remote.ts";
+import { restoreCase } from "../../core/restore.ts";
+import { EXIT_USAGE_OR_FREEZE } from "../../schemas/exit-code.ts";
 import { copyPackageClosure } from "../../core/store.ts";
 import { CaseNewResultSchema } from "../../schemas/case.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
@@ -18,6 +23,11 @@ interface CaseNewFlags extends GlobalFlags {
   readonly project: string;
   readonly root?: string | undefined;
   readonly title?: string | undefined;
+}
+
+interface CaseRestoreFlags extends GlobalFlags {
+  readonly project: string;
+  readonly record: readonly string[];
 }
 
 interface CaseCopyFlags extends GlobalFlags {
@@ -81,6 +91,40 @@ export function buildCaseRoutes(deps: CaseRouteDeps): RouteMap<WpkgContext> {
     },
   });
 
+  const caseRestoreCommand = buildCommand<CaseRestoreFlags, [caseName: string], WpkgContext>({
+    docs: { brief: "Open one new, complete Case from exact published records without running their Recipes" },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        project: { kind: "parsed", parse: value => value, brief: "Target Project under defaultRoot" },
+        record: { kind: "parsed", parse: value => value, variadic: true,
+          brief: "[hostId,]pkgId,recordId using full sha256: IDs (repeat for more Packages)" },
+      },
+      positional: { kind: "tuple", parameters: [{ parse: value => value, brief: "Reserved YYYY-MM-DD-slug Case name" }] },
+    },
+    async func(this: WpkgContext, flags, caseName) {
+      await deps.runCommand(this, "case restore", async () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        const records = flags.record.map(value => {
+          const fields = value.split(",");
+          const [hostId, pkgId, recordId] = fields.length === 2 ? [undefined, ...fields] : fields;
+          if (fields.length > 3 || !ExactRecordSchema.shape.pkgId.safeParse(pkgId).success ||
+              !ExactRecordSchema.shape.recordId.safeParse(recordId).success ||
+              (hostId !== undefined && !ExactRecordSchema.shape.hostId.safeParse(hostId).success)) {
+            throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_EXACT_RECORD", "Supply --record [hostId,]pkgId,recordId with both full sha256: IDs.");
+          }
+          return { pkgId: pkgId!, recordId: recordId!, ...(hostId ? { hostId } : {}) };
+        });
+        const data = await restoreCase(publicationRemote(config, this.env), this.cwd, { caseName, project: flags.project, records });
+        for (const title of data.titles) {
+          if (title.reason) this.advisories.push(`${title.pkgId}: display title ${title.status} (${title.reason}).`);
+        }
+        return { data, humanText: [`${data.status}: ${data.caseDir}`,
+          ...data.records.map(row => `${row.role} ${row.origin.hostId} ${row.pkgId} ${row.recordId}`)].join("\n") };
+      });
+    },
+  });
+
   const caseCopyCommand = buildCommand<CaseCopyFlags, [pkgRef: string], WpkgContext>({
     docs: {
       brief: "Copy a Package and its transitive inputs closure verbatim into a Case Store",
@@ -140,9 +184,10 @@ export function buildCaseRoutes(deps: CaseRouteDeps): RouteMap<WpkgContext> {
   return buildRouteMap({
     routes: {
       new: caseNewCommand,
+      restore: caseRestoreCommand,
       copy: caseCopyCommand,
       doctor: deps.doctorCommand,
     },
-    docs: { brief: "Case-scoped creation, closure copy, and health commands" },
+    docs: { brief: "Case creation, restoration, closure copy and health commands" },
   });
 }

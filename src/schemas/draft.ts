@@ -121,6 +121,7 @@ export const RunWitnessSchema = z
     schema: z.literal("workdir-run-witness/v5"),
     draft_id: z.string().min(1),
     identity_hash: Sha256PrefixedSchema,
+    input_records: z.record(z.string(), Sha256PrefixedSchema).optional(),
     repo_dirty: z.boolean(),
     outputs: z.array(TreeEntrySchema),
     recorded_at: z.string().datetime({ offset: true }),

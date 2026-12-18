@@ -35,12 +35,23 @@ _Avoid_: Step type, deliverable kind, verification certificate
 The compute-determining specification, configuration, and optional inline scripts that define how a Package is produced, separate from display prose and audit evidence.  
 _Avoid_: Step script, command method
 
+**Build Replayability** (可重放性):
+The ability to run a Build Recipe again with the same bound inputs and required tool versions, distinct from recovering the original output bytes or verifying that the new results match.
+
 **Manifest**:
 The machine-generated seal snapshot of resolved identity, input/specification/implementation digests, output integrity, and provenance.
 
 **Package Identity** (`pkg_id`):
 The stable content address of a Package, determined by its role, schema, inputs, computation and implementation (and produced bytes when impure), independent of local paths, branch names, or prose.  
 _Avoid_: Step ID, revision number, directory path
+
+**Historical Result** (历史成果):
+A full Package ID together with its exact output tree and recursively selected upstream results, including each slot name and path restriction. Package Identity alone does not establish the same historical result.
+
+**Record ID** (记录标识, `record_id`):
+A digest of [package-external recovery evidence](commands/workdir-inspect.md#establish-a-portable-v5-baseline-writes-evidence), not a field in the v5 Manifest. It covers original provenance, the exact recovery file set, and the upstream record bound to each Input Slot. It is known before Push and is distinct from `pkg_id` and file hashes; neither replica locations nor publication receipts affect it.
+
+Recovery preserves the package-root `README.md` body and `out/README.md` byte for byte. It excludes the display H1 in the package-root `README.md`, including the file itself if Retitle created it solely for the title. Only the latest synchronized display title is retained; Retitle leaves Package IDs, Record IDs, and upstream bindings unchanged. See [一次手动推送怎样覆盖本机所有封存包？](.scratch/v5-portable-packages/issues/13-default-publication.md#answer).
 
 **Hosted Mode**:
 A Recipe that invokes an ordered list of declared external CLI commands without inline scripts.
@@ -89,11 +100,26 @@ A machine-local, content-addressed pool of read-only Source bytes shared across 
 **Blob Location**:
 A candidate place to retrieve a Source file’s exact bytes. It neither identifies the blob nor verifies that the bytes are currently retrievable, and it is not evidence of independent redundancy.
 
+**Publication Candidate Replica** (发布候选副本):
+An independent copy eligible for receiver-side verification. A location, cache hit or upload acknowledgment alone does not establish readability.
+
+**Publication Record** (发布记录):
+An immutable, target-specific commit binding the exact Record and Package IDs to a recovery archive, upstream bindings and receiver readback evidence.
+
+**Repair Record** (修复记录):
+An immutable [repair receipt](references/original-repair.md) linking a failed original location and digest to a separately stored, receiver-verified copy on the same target. It does not replace a publication commit.
+
+**Published** (已发布):
+A [publication commit](references/portable-packages.md) exists for this record on the named target. Subsequent loss of bytes changes current recoverability, not that historical fact.
+
 **Cache watermarks**:
 The high-water mark is the local Source Blob Cache size at which reclamation is suggested. The low-water mark is the smaller size a confirmed round aims to reach, not a hard limit.
 
 **Confirmed prune round**:
 One user-authorized attempt to reclaim eligible Source bytes in a Workdirs root. Resumption continues the same authorization; it does not cover newly added content or waive protection of Current Slots and active work.
+
+**Executor Prune Preauthorization** (执行机回收预授权):
+A planning-only alternative to per-round confirmation, off by default on E14 and mini PC and valid on each machine from explicit opt-in until explicitly disabled. It covers only standard watermark-based reclamation of the local Source Blob Cache before pulling inputs or after **Handoff Complete**, with all protections and independent replica checks intact; ASUS still requires confirmation for each round. See [E14 和 mini PC 如何独立管理执行任务的 Source 缓存？](.scratch/v5-portable-packages/issues/18-executor-source-cache.md#answer).
 
 **Dehydrated Source**:
 A Source Package retaining its identity and metadata after mirror-verified removal of local output materializations.  
@@ -108,8 +134,17 @@ _Avoid_: Case-level publish directory, portal
 **Delivery**:
 A named folder permanently bound to one `Build` Package, with optional links to `Verify` evidence and an append-only ledger of actual external send events.
 
+**Safe to Disconnect** (可断开):
+A planning-only state: the executor has durably accepted the task and verified that all selected inputs are ready. SSH can be disconnected without interrupting the task; this does not mean the executor can be shut down or restarted, or that **Handoff Complete** has been reached. See [哪些证据足以放行双机接入，哪些必须中止或回退？](.scratch/v5-portable-packages/issues/10-roundtrip-acceptance.md#answer).
+
+**Handoff Complete** (交接完成):
+A planning-only state: all agreed result Packages (including any agreed `Verify` Packages) and their required dependencies have been published to RustFS and confirmed independently recoverable with ASUS-equivalent read permissions. The Agent-channel response is separate: handoff requires neither ASUS to be online nor acknowledgment of receipt, and it does not trigger shutdown. See [交接中断后怎样查证、补办并保留凭据？](.scratch/v5-portable-packages/issues/16-handoff-recovery.md#answer).
+
 **Dispatch Record**:
-A factual record of an external send: channel, recipient, operator, timestamp, optional note, and optional Outbound Bundle digest. It is not a decision or adoption milestone.
+A factual record of an external send. Actual send time, report time and ledger registration time are distinct; a legacy registration timestamp cannot establish send order. Recording a Dispatch never sends files and does not imply adoption.
+
+**Pending Dispatch Report** (待入账记录):
+An original report of an actual external send awaiting reconciliation with the Project’s Delivery ledger. An independently readable NAS copy is distinct from booking the event. It is not an instruction to send.
 
 **Do-not-send**:
 An explicit, irreversible decision not to dispatch a Delivery that has never been sent.

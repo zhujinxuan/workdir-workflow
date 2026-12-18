@@ -39,13 +39,5 @@ export function createRemovableMirrorFixture(cwd: string) {
     mountRoot,
     mirrors: { rustfsRoot: path.join(cwd, "offline-rustfs"), removableHdds: [{ mirror_uuid: uuid }] },
     options: mountOptions(cwd, [{ mountRoot, uuid }]),
-    seed({ storeDir, manifest }: { storeDir: string; manifest: { outputs: readonly { sha256: string; path: string }[] } }) {
-      for (const output of manifest.outputs) {
-        const hex = output.sha256.slice("sha256:".length);
-        const dest = path.join(mountRoot, "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.copyFileSync(path.join(storeDir, "out", output.path), dest);
-      }
-    },
   };
 }

@@ -222,27 +222,35 @@ export function repairSlotPointers(slotDir: string, storage: SlotStorage, option
   return true;
 }
 
-export function installSlotGeneration(slotDir: string, previous: SlotStorage | undefined, slotData: SlotYaml, targetOut: string, options: CreateLinkOptions) {
+export function installSlotGeneration(
+  slotDir: string, previous: SlotStorage | undefined, slotData: SlotYaml, targetOut: string,
+  options: CreateLinkOptions,
+  publication: { workdirsRoot: string; cwd: string; beforeActivation(generation: string): (() => void) | undefined },
+) {
   const dir = fs.mkdtempSync(path.join(path.dirname(slotDir), generationPrefix(slotDir)));
   try {
     fs.writeFileSync(path.join(dir, "slot.yaml"), YAML.stringify(slotData), { encoding: "utf8", flag: "wx" });
     const outLink = createDirectoryLink(targetOut, path.join(dir, "out"), options);
-    const active = activeSlotPath(slotDir);
-    if (previous?.kind === "managed") {
-      const authority = ensureSlotPointers(slotDir, previous, options);
-      writeSlotPointer(active, path.basename(dir), options, authority);
-    } else {
-      // The public alias initially dangles. Both public paths become reachable
-      // together when the only mutable pointer (active) is published.
-      const alreadyLinked = isPendingSlotAlias(slotDir, active);
-      if (!alreadyLinked) writeSlotPointer(slotDir, path.basename(active), options);
-      try {
-        writeSlotPointer(active, path.basename(dir), options);
-      } catch (error) {
-        if (!alreadyLinked) removeDirectoryLink(slotDir);
-        throw error;
+    const recheck = publication.beforeActivation(path.basename(dir));
+    withCurrentSlotPublicationLock(publication.workdirsRoot, publication.cwd, () => {
+      recheck?.();
+      const active = activeSlotPath(slotDir);
+      if (previous?.kind === "managed") {
+        const authority = ensureSlotPointers(slotDir, previous, options);
+        writeSlotPointer(active, path.basename(dir), options, authority);
+      } else {
+        // The public alias initially dangles. Both public paths become reachable
+        // together when the only mutable pointer (active) is published.
+        const alreadyLinked = isPendingSlotAlias(slotDir, active);
+        if (!alreadyLinked) writeSlotPointer(slotDir, path.basename(active), options);
+        try {
+          writeSlotPointer(active, path.basename(dir), options);
+        } catch (error) {
+          if (!alreadyLinked) removeDirectoryLink(slotDir);
+          throw error;
+        }
       }
-    }
+    });
     return outLink;
   } catch (error) {
     fs.rmSync(dir, { recursive: true, force: true });

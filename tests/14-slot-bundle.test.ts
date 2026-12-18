@@ -138,6 +138,7 @@ test("the active Baseline Bundle protects all upstream Source bytes across Proje
   const notes = f.ingest(review, "notes", "notes.txt", "internal notes");
   const shared = f.ingest(elsewhere, "other-input", "different-path.csv", "survey bytes");
   const ordinary = f.ingest(elsewhere, "scratch-input", "scratch.csv", "unused bytes");
+  expect(f.call("blob", "push").ok).toBe(true);
   expect(shared.pkgId).not.toBe(raw.pkgId);
   expect(f.call("project", "slot", "bundle", "--case", baseline, "--slug", "current-baseline",
     "--member", `area=${area.pkgId}`, "--member", `notes=${notes.pkgId}`,
@@ -177,6 +178,7 @@ test.each(["missing", "ambiguous", "corrupt", "invalid-manifest"])("prune fails 
   const unrelatedCase = f.newCase("scratch", "elsewhere");
   const raw = f.ingest(caseDir, "raw", "survey.csv", "survey bytes");
   const unrelated = f.ingest(unrelatedCase, "unused", "unused.csv", "unrelated bytes");
+  expect(f.call("blob", "push").ok).toBe(true);
   const area = f.seal({ caseDir, role: "build", pkgId: raw.pkgId, output: "area.gpkg", content: "map bytes" });
   expect(f.call("project", "slot", "set", "official", area.pkgId, "--project", "demo", "--note", "Approved").ok).toBe(true);
   const manifestPath = path.join(raw.storeDir, "manifest.json");
@@ -208,6 +210,7 @@ test("slot bundle Copy mode restores a dehydrated Source and installs nested out
   const target = f.newCase("baseline");
   const raw = f.ingest(source, "source", "source.txt", "source document");
   const build = f.seal({ caseDir: source, role: "build", pkgId: raw.pkgId, output: "layers/area.gpkg", content: "map bytes" });
+  expect(f.call("blob", "push", source).ok).toBe(true);
   expect(f.call("blob", "prune", "--case", source, "--budget", "0B").ok).toBe(true);
   expect(fs.existsSync(path.join(raw.storeDir, "out", "source.txt"))).toBe(false);
   const result = f.callAt(path.join(target, "drafts"), "project", "slot", "bundle", "--project", "demo",

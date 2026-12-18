@@ -16,15 +16,6 @@ export const BlobMirrorDescriptorSchema = z.object({
   osVolumeUuid: NonEmptyStringSchema.optional(),
 }).strict();
 
-export const MirrorSyncSummarySchema = z.object({
-  onlineMirrorCount: CountSchema,
-  onlineMirrors: z.array(NonEmptyStringSchema),
-  copiedCount: CountSchema,
-  skippedCount: CountSchema,
-  bytesCopied: CountSchema,
-  advisories: z.array(NonEmptyStringSchema),
-}).strict();
-
 const DehydratedPackageSummarySchema = z.object({
   pkgId: Sha256PrefixedSchema,
   dirName: NonEmptyStringSchema,

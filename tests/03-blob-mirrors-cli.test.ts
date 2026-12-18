@@ -139,7 +139,7 @@ afterEach(() => {
   }
 });
 
-describe("mirror config schemas and opportunistic ingest mirror sync", () => {
+describe("mirror config schemas and explicit Source blob push", () => {
   test("strict Zod schemas validate mirror config, rustfsKeepPath, mirror markers, and blob cache config", () => {
     expect(DEFAULT_BLOB_CACHE_BUDGET_BYTES).toBe(10 * 1024 * 1024 * 1024);
 
@@ -171,7 +171,7 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(() => BlobCacheConfigSchema.parse({ lowWaterBytes: -1 })).toThrow();
   });
 
-  test("ingest succeeds offline, then syncs only to an independent HDD without changing Package Identity", () => {
+  test("attached HDD is not discovered on ingest or reuse; explicit push preserves Package Identity", () => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const rustfsMount = path.join(tmp, "rustfs-mounted");
@@ -201,7 +201,6 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(offlineRes.exitCode).toBe(0);
     const offlineEnv = CliEnvelopeSchema.parse(JSON.parse(offlineRes.stdout));
     expect(offlineEnv.ok).toBe(true);
-    expect(offlineEnv.advisories?.some((a) => a.toLowerCase().includes("mirror") || a.toLowerCase().includes("offline"))).toBe(true);
 
     const offlineData = IngestResultSchema.parse(offlineEnv.data);
     const hex = offlineData.manifest.outputs[0]!.sha256.slice("sha256:".length);
@@ -210,15 +209,26 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(fs.existsSync(path.join(hddMount, mirrorRel))).toBe(false);
     const offlineManifestRaw = fs.readFileSync(path.join(offlineData.storeDir, "manifest.json"), "utf8");
 
-    // 2. Online ingest finds the HDD but ignores the mounted RustFS mirror.
+    // Observe volume enumeration even when a regression never reaches the marker.
     fs.writeFileSync(path.join(rustfsMount, ".keep"), "", "utf8");
-    const localOnly = runWpkg(
-      ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseA, "--local-only", "--json", "--config", configPath],
-      hdd.options,
-    );
-    expect(localOnly.exitCode).toBe(0);
-    expect(IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(localOnly.stdout)).data).mirrorSync).toBeUndefined();
-    expect(fs.existsSync(path.join(hddMount, mirrorRel))).toBe(false);
+    const audit = path.join(tmp, "discovery.log");
+    fs.appendFileSync(hdd.options.preload, `
+      import fs from "node:fs";
+      const mount = ${JSON.stringify(hddMount)};
+      const audit = ${JSON.stringify(audit)};
+      const discover = Bun.spawnSync;
+      Bun.spawnSync = (command, options) => {
+        fs.appendFileSync(audit, command[0] + "\\n");
+        return discover(command, options);
+      };
+      for (const method of ["existsSync", "statSync", "lstatSync", "readdirSync", "readFileSync", "openSync"]) {
+        const original = fs[method];
+        fs[method] = (file, ...args) => {
+          if (typeof file === "string" && file.startsWith(mount)) fs.appendFileSync(audit, method + " " + file + "\\n");
+          return original(file, ...args);
+        };
+      }
+    `);
     const onlineRes = runWpkg(
       ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseB, "--json", "--config", configPath],
       hdd.options,
@@ -232,9 +242,7 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     const rustfsBlobPath = path.join(rustfsRoot, mirrorRel);
     const hddBlobPath = path.join(hddMount, mirrorRel);
     expect(fs.existsSync(rustfsBlobPath)).toBe(false);
-    expect(fs.existsSync(hddBlobPath)).toBe(true);
-    expect(onlineData.mirrorSync).toMatchObject({ onlineMirrorCount: 1, copiedCount: 1 });
-    expect(fs.readFileSync(hddBlobPath, "utf8")).toBe("ts,ws\n2026-01-01T00:00:00Z,8.1\n");
+    expect(fs.existsSync(hddBlobPath)).toBe(false);
 
     // manifest.json pkg_id and identity are identical and never mutated with mirror metadata
     const onlineManifest = PackageManifestSchema.parse(
@@ -245,16 +253,28 @@ describe("mirror config schemas and opportunistic ingest mirror sync", () => {
     expect(onlineManifest.hashes).toEqual(offlineManifest.hashes);
     expect(onlineManifest.extensions).toBeUndefined();
 
-    // 3. Idempotent skip when re-ingesting with existing mirror blob (mtime preserved)
-    const oldTime = new Date("2022-05-01T00:00:00Z");
-    fs.utimesSync(hddBlobPath, oldTime, oldTime);
     const res3 = runWpkg(
       ["pkg", "ingest", "wind-raw", "--from", rawFile, "--case", caseA, "--json", "--config", configPath],
       hdd.options,
     );
     expect(res3.exitCode).toBe(0);
     const reused = IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(res3.stdout)).data);
-    expect(reused).toMatchObject({ status: "reused", pkgId: offlineData.pkgId, mirrorSync: { copiedCount: 0, skippedCount: 1 } });
+    expect(reused).toMatchObject({ status: "reused", pkgId: offlineData.pkgId });
+    expect(fs.existsSync(audit)).toBe(false);
+    expect(fs.readdirSync(hddMount)).toEqual([".wpkg-mirror.json"]);
+    expect(fs.readFileSync(path.join(reused.storeDir, "out", "wind.csv"))).toEqual(fs.readFileSync(rawFile));
+
+    const push = () => {
+      const result = runWpkg(["blob", "push", caseA, "--json", "--config", configPath], hdd.options);
+      expect(result.exitCode, result.stdout).toBe(0);
+      return BlobPushResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
+    };
+    expect(push()).toMatchObject({ copiedBlobs: 1, skippedBlobs: 0 });
+    expect(fs.readFileSync(audit, "utf8")).toContain(".wpkg-mirror.json");
+    expect(fs.readFileSync(hddBlobPath, "utf8")).toBe("ts,ws\n2026-01-01T00:00:00Z,8.1\n");
+    const oldTime = new Date("2022-05-01T00:00:00Z");
+    fs.utimesSync(hddBlobPath, oldTime, oldTime);
+    expect(push()).toMatchObject({ copiedBlobs: 0, skippedBlobs: 1 });
     expect(Math.abs(fs.statSync(hddBlobPath).mtimeMs - oldTime.getTime())).toBeLessThan(2000);
     expect(fs.readFileSync(path.join(offlineData.storeDir, "manifest.json"), "utf8")).toBe(offlineManifestRaw);
     expect(fs.existsSync(rustfsBlobPath)).toBe(false);
@@ -428,12 +448,12 @@ describe("wpkg blob status and wpkg blob push", () => {
     expect(stSynced.mirrors).toEqual(stOffline.mirrors);
   });
 
-  test("a RustFS mount cannot become writable by also appearing as a marked HDD", () => {
+  test.each([".", "wpkg-packages"])("a marked HDD overlapping RustFS at %s is not writable", (subdir) => {
     const tmp = makeTempDir();
     const hdd = createRemovableMirrorFixture(tmp);
     const defaultRoot = path.join(tmp, "workdirs");
     const configPath = writeTempConfig(tmp, {
-      defaultRoot, mirrors: { ...hdd.mirrors, rustfsRoot: hdd.mountRoot },
+      defaultRoot, mirrors: { ...hdd.mirrors, rustfsRoot: path.join(hdd.mountRoot, subdir) },
     });
     fs.writeFileSync(path.join(hdd.mountRoot, ".keep"), "");
     const caseDir = setupCase(tmp, "kangping", "overlapping-mirrors", configPath);
@@ -442,8 +462,6 @@ describe("wpkg blob status and wpkg blob push", () => {
 
     const ingest = runWpkg(["pkg", "ingest", "raw", "--from", input, "--case", caseDir, "--json", "--config", configPath], hdd.options);
     expect(ingest.exitCode).toBe(0);
-    expect(IngestResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(ingest.stdout)).data).mirrorSync)
-      .toMatchObject({ onlineMirrorCount: 0, copiedCount: 0 });
     const push = runWpkg(["blob", "push", "--json", "--config", configPath], hdd.options);
     expect(push.exitCode).toBe(3);
     expect(CliEnvelopeSchema.parse(JSON.parse(push.stdout)).error?.code).toBe("MIRROR_OFFLINE");
@@ -511,6 +529,7 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     const samples = ["raw alpha", "raw beta", "raw gamma", "raw delta"]
       .map((bytes, i) => ingest(`raw-${i}`, `${i}.txt`, bytes))
       .sort((a, b) => a.local.localeCompare(b.local));
+    expect(run(["blob", "push"]).exitCode).toBe(0);
     const [a, b, c, d] = samples as [typeof samples[number], typeof samples[number], typeof samples[number], typeof samples[number]];
     const findDigest = (sample: typeof a) => sample.manifest.outputs[0]!.sha256;
     const mtime = new Date("2026-11-29T00:00:00.000Z");
@@ -640,7 +659,8 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     expect(fs.existsSync(outFilePath)).toBe(true);
 
     // The same HDD authorizes prune only when a complete SHA-256 read matches.
-    fs.copyFileSync(rawFile, mirrorBlobPath);
+    fs.unlinkSync(mirrorBlobPath);
+    expect(runWpkg(["blob", "push", caseDir, "--json", "--config", configPath], hdd.options).exitCode).toBe(0);
     const verified = runWpkg(["blob", "prune", "--budget", "0B", "--json", "--config", configPath], hdd.options);
     expect(verified.exitCode).toBe(0);
     expect(BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(verified.stdout)).data)).toMatchObject({
@@ -671,7 +691,6 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     fs.writeFileSync(newFile, "B".repeat(100), "utf8");
     fs.writeFileSync(unmirroredFile, "C".repeat(50), "utf8");
 
-    // Ingest oldFile & newFile while mirror is online
     const oldRes = IngestResultSchema.parse(CliEnvelopeSchema.parse(
       JSON.parse(
         runWpkg(
@@ -716,7 +735,9 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
       ),
     ).data);
 
-    // Ingest unmirroredFile with the HDD offline.
+    expect(runWpkg(["blob", "push", "--json", "--config", configPath], hdd.options).exitCode).toBe(0);
+
+    // The later Source is not covered by the push.
     const unmirroredRes = IngestResultSchema.parse(CliEnvelopeSchema.parse(
       JSON.parse(
         runWpkg(
@@ -812,6 +833,7 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     };
     const a = ingest(caseA);
     const b = ingest(caseB);
+    expect(runWpkg(["blob", "push", caseA, "--json", "--config", config], hdd.options).exitCode).toBe(0);
     const aOut = path.join(a.storeDir, "out", "reading.txt");
     const bOut = path.join(b.storeDir, "out", "reading.txt");
     const hex = b.manifest.outputs[0]!.sha256.slice("sha256:".length);
@@ -846,9 +868,12 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     const { run, ingest } = blobFixture(true);
     const previous = ingest("previous", "previous.txt", "old official");
     const current = ingest("current", "current.txt", "new official");
-    const select = (pkg: typeof current) => SlotSetResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(run(
-      ["project", "slot", "set", "official", pkg.pkgId, "--project", "kangping", "--note", "Approved"],
-    ).stdout)).data);
+    expect(run(["blob", "push"]).exitCode).toBe(0);
+    const select = (pkg: typeof current) => {
+      const result = run(["project", "slot", "set", "official", pkg.pkgId, "--project", "kangping", "--note", "Approved"]);
+      expect(result.exitCode, result.stdout).toBe(0);
+      return SlotSetResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).data);
+    };
     const first = select(previous);
     const formerGeneration = fs.realpathSync(first.slotDir);
     const active = select(current);
@@ -881,6 +906,7 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
   test.each(["mirror-proof", "actual-unlink"])("a concurrent Current Slot promotion at %s is serialized with prune", (boundary) => {
     const { tmp, config, hdd, run, ingest } = blobFixture(true);
     const source = ingest("publish-race", "race.txt", "keep when official");
+    expect(run(["blob", "push"]).exitCode).toBe(0);
     if (hdd === undefined) throw new Error("Expected the isolated removable mirror fixture.");
     const witness = path.join(tmp, "promotion.json");
     const command = [process.execPath, CLI_ENTRY, "project", "slot", "set", "official", source.pkgId,
@@ -919,7 +945,7 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     const outcome = BlobPruneResultSchema.parse(CliEnvelopeSchema.parse(JSON.parse(pruned.stdout)).data);
     const promotion = CliEnvelopeSchema.parse(JSON.parse(fs.readFileSync(witness, "utf8")));
     if (boundary === "mirror-proof") {
-      expect(promotion.ok).toBe(true);
+      expect(promotion.ok, promotion.error?.message).toBe(true);
       expect(outcome).toMatchObject({ status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0, protectedBlobCount: 1 });
       expect(fs.readFileSync(source.local, "utf8")).toBe("keep when official");
       expect(fs.readFileSync(source.out, "utf8")).toBe("keep when official");
@@ -1001,6 +1027,7 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     const { tmp, caseDir, run, ingest } = blobFixture(true);
     const first = ingest("a-source", "a.txt", "first Source entry");
     const later = ingest("z-source", "nested/z.txt", "last Source entry");
+    expect(run(["blob", "push", caseDir]).exitCode).toBe(0);
     const early = new Date("2021-01-01T00:00:00Z");
     const late = new Date("2022-01-01T00:00:00Z");
     fs.utimesSync(first.local, early, early);
@@ -1038,6 +1065,7 @@ describe("wpkg blob prune (cold ranking and hard mirror verification)", () => {
     (variant) => {
       const { tmp, run, ingest } = blobFixture(true);
       const data = ingest("raw", "nested/data.bin", "source bytes");
+      expect(run(["blob", "push"]).exitCode).toBe(0);
       let expected = "source bytes";
       let materialization = data.out;
       if (variant === "outside-link") {
@@ -1119,6 +1147,7 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
         runWpkg(["pkg", "ingest", "pkg-two", "--from", singleSrc, "--case", caseDir, "--json", "--config", configPath], hddOnline).stdout,
       ),
     ).data);
+    expect(runWpkg(["blob", "push", caseDir, "--json", "--config", configPath], hddOnline).exitCode).toBe(0);
     const singleHex = pkg2Data.manifest.outputs[0]!.sha256.slice("sha256:".length);
     const mountedBlob = path.join(rustfsRoot, "sha256", singleHex.slice(0, 2), singleHex.slice(2, 4), singleHex);
     fs.mkdirSync(path.dirname(mountedBlob), { recursive: true });
@@ -1208,6 +1237,7 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
     const { tmp, caseDir, run, ingest } = blobFixture(true);
     const first = ingest("a-source", "a.txt", "first Source entry");
     const later = ingest("z-source", "nested/z.txt", "last Source entry");
+    expect(run(["blob", "push", caseDir]).exitCode).toBe(0);
     expect(run(["blob", "prune", "--budget", "0B"]).exitCode).toBe(0);
     const frozen = makeFrozenTree(tmp);
     const missingParent = target === "cache" ? path.dirname(later.local) : path.dirname(later.out);
@@ -1224,15 +1254,21 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
     expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
   });
 
-  test("pull checks the resolved package when lookup proceeds by ID rather than path", () => {
+  test("pull skips frozen packages in ID scans and refuses direct Store names and paths", () => {
     const { run, ingest } = blobFixture(true);
     const data = ingest("raw", "data.bin", "source bytes");
+    expect(run(["blob", "push"]).exitCode).toBe(0);
     expect(run(["blob", "prune", "--budget", "0B"]).exitCode).toBe(0);
     fs.writeFileSync(path.join(data.storeDir, "workdir-dag.yaml"), "format: 4\n");
 
-    const result = run(["blob", "pull", data.pkgId]);
-    expect(result.exitCode).toBe(2);
-    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    const scan = run(["blob", "pull", data.pkgId]);
+    expect(scan.exitCode).toBe(3);
+    expect(CliEnvelopeSchema.parse(JSON.parse(scan.stdout)).error?.code).toBe("PKG_NOT_FOUND");
+    for (const target of [data.dirName, data.storeDir]) {
+      const direct = run(["blob", "pull", target]);
+      expect(direct.exitCode).toBe(2);
+      expect(CliEnvelopeSchema.parse(JSON.parse(direct.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    }
     expect(fs.existsSync(data.out)).toBe(false);
     expect(fs.existsSync(data.local)).toBe(false);
   });
@@ -1240,6 +1276,7 @@ describe("wpkg blob pull and rehydratePackageIfNeeded", () => {
   test("prune and pull can still read an intact mirror in a frozen tree without writing to it", () => {
     const { mirror, run, ingest } = blobFixture(true);
     const data = ingest("raw", "data.bin", "source bytes");
+    expect(run(["blob", "push"]).exitCode).toBe(0);
     fs.writeFileSync(path.join(mirror, "workdir-dag.yaml"), "format: 4\n");
     const before = fs.statSync(data.remote);
 

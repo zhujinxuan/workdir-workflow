@@ -7,6 +7,7 @@ import { inflateSync } from "node:zlib";
 import YAML from "yaml";
 import { z } from "zod";
 import { BlobPruneResultSchema } from "../src/schemas/blob.ts";
+import { CaseNewResultSchema } from "../src/schemas/case.ts";
 import { CliEnvelopeSchema, type WpkgExitCode } from "../src/schemas/cli.ts";
 import {
   AttachVerifyResultSchema, DeliverResultSchema, DeliveryYamlSchema, DispatchResultSchema,
@@ -14,8 +15,9 @@ import {
 } from "../src/schemas/delivery.ts";
 import { DoctorReportSchema } from "../src/schemas/doctor.ts";
 import { DraftCreateResultSchema, DraftRunResultSchema, SealResultSchema, type DraftCreateResult } from "../src/schemas/draft.ts";
+import { IngestResultSchema } from "../src/schemas/ingest.ts";
 import {
-  CaseCopyResultSchema, PackageManifestSchema, PackageTraceResultSchema, Sha256PrefixedSchema, SpecYamlSchema,
+  CaseCopyResultSchema, PackageTraceResultSchema, Sha256PrefixedSchema, SpecYamlSchema,
   type SpecYaml,
 } from "../src/schemas/package.ts";
 import { StarMapSchema, TimelineSchema, ViewerSessionSchema } from "../src/schemas/viewer.ts";
@@ -38,19 +40,14 @@ const read = (file: string) => fs.readFileSync(file, "utf8");
 const slot = (pkg: { pkgId: string }, file?: string) => ({ pkg: pkg.pkgId, ...(file === undefined ? {} : { path: file }) });
 const fileCount = Object.keys(INPUTS).length;
 
-const CaseNewSchema = z.object({
-  project: z.string(), slug: z.string(), caseName: z.string(), caseDir: z.string(), draftsDir: z.string(), storeDir: z.string(),
-  title: z.string().optional(),
-}).strict();
-const IngestSchema = z.object({
-  status: z.enum(["ingested", "reused"]), pkgId: Sha256PrefixedSchema, dirName: z.string(), storeDir: z.string(),
-  caseDir: z.string(), workdirsRoot: z.string(), blobCount: z.number().int(), newBlobCount: z.number().int(),
-  manifest: PackageManifestSchema, advisories: z.array(z.string()).optional(),
-  mirrorSync: z.object({
-    onlineMirrorCount: z.number().int(), onlineMirrors: z.array(z.string()), copiedCount: z.number().int(),
-    skippedCount: z.number().int(), bytesCopied: z.number().int(), advisories: z.array(z.string()),
-  }).strict().optional(),
-}).strict();
+function blobPath(root: string, digest: string) {
+  const hex = digest.slice(7);
+  return path.join(root, "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
+}
+
+function expectOriginals(pkg: { storeDir: string }) {
+  for (const [file, bytes] of Object.entries(INPUTS)) expect(read(out(pkg, file))).toBe(bytes);
+}
 
 function walk(file: string, visit: (file: string, stat: fs.Stats) => void): void {
   const stat = fs.lstatSync(file);
@@ -78,7 +75,7 @@ function fixture(root: string, project: string, onlineMirror: boolean) {
   const hdd = onlineMirror ? createRemovableMirrorFixture(root) : undefined;
   fs.writeFileSync(config, JSON.stringify({
     defaultRoot: workdirs,
-    ...(hdd === undefined ? {} : { mirrors: hdd.mirrors }),
+    ...(hdd === undefined ? {} : { hostId: "ppu", mirrors: hdd.mirrors }),
   }));
   const preload = hdd === undefined ? [] : ["--preload", hdd.options.preload];
   const args = (...argv: string[]) => [process.execPath, ...preload, cli, ...argv, "--json", "--config", config];
@@ -96,12 +93,12 @@ function fixture(root: string, project: string, onlineMirror: boolean) {
     return envelope;
   }
   const projectCommand = (...argv: string[]) => command(root, ["project", ...argv, "--project", project]);
-  const createCase = (slug: string) => CaseNewSchema.parse(command(root, ["case", "new", slug, "--project", project]).data);
+  const createCase = (slug: string) => CaseNewResultSchema.parse(command(root, ["case", "new", slug, "--project", project]).data);
   const ingest = (caseDir: string) => {
     const raw = path.join(root, "hourly-inputs");
     fs.mkdirSync(raw);
     for (const [name, bytes] of Object.entries(INPUTS)) fs.writeFileSync(path.join(raw, name), bytes);
-    const result = IngestSchema.parse(command(caseDir, ["pkg", "ingest", "meteo", "--from", raw, "--title", "Hourly measurements"]).data);
+    const result = IngestResultSchema.parse(command(caseDir, ["pkg", "ingest", "meteo", "--from", raw, "--title", "Hourly measurements"]).data);
     expect(result).toMatchObject({ status: "ingested", caseDir, workdirsRoot: workdirs, blobCount: fileCount, newBlobCount: fileCount });
     return result;
   };
@@ -282,11 +279,40 @@ async function get(base: URL, route: string) {
   return response;
 }
 
-test("kangping: cross-Case PPU variants, deduplication, transparent replay and zero-write Viewer", () => isolated("kangping", async (f) => {
+test("kangping: cross-Case PPU variants, verified backup before dehydration, transparent replay and zero-write Viewer", () => isolated("kangping", async (f) => {
   const a = f.createCase("n18-baseline");
   const b = f.createCase("land-risk");
+  const hdd = f.hdd;
+  const mirror = hdd?.mirrors.removableHdds[0]?.mirror_uuid;
+  if (!hdd || !mirror) throw new Error("The walkthrough needs an independent mirror to dehydrate Sources");
+  const emptyDisk = snapshot(hdd.mountRoot);
   const source = f.ingest(a.caseDir);
-  expect(source.mirrorSync).toMatchObject({ onlineMirrorCount: 1, copiedCount: fileCount });
+  expect(snapshot(hdd.mountRoot)).toEqual(emptyDisk);
+  expectOriginals(source);
+
+  const backup = ["pkg", "backup", source.pkgId, "--case", a.caseDir, "--mirror", mirror];
+  const detached = `${hdd.mountRoot}.offline`;
+  fs.renameSync(hdd.mountRoot, detached);
+  expect(f.command(f.root, backup, { exit: 3 }).error).toMatchObject({
+    code: "BACKUP_DISK_UNAVAILABLE", details: { mirror, status: "incomplete" },
+  });
+  expectOriginals(source);
+  const cache = path.join(f.workdirs, ".wpkg-blobs");
+  for (const output of source.manifest.outputs) {
+    expect(sha256(fs.readFileSync(blobPath(cache, output.sha256)))).toBe(output.sha256);
+  }
+
+  fs.renameSync(detached, hdd.mountRoot);
+  const verified = z.object({
+    status: z.literal("verified"), mirror: z.literal(mirror), unfinished: z.tuple([]), backupId: Sha256PrefixedSchema,
+  }).parse(f.command(f.root, backup).data);
+  expect(f.command(f.root, ["pkg", "backup", verified.backupId, "--mirror", mirror, "--verify-only"]).data)
+    .toMatchObject(verified);
+  for (const output of source.manifest.outputs) {
+    expect(sha256(fs.readFileSync(blobPath(hdd.mountRoot, output.sha256)))).toBe(output.sha256);
+  }
+  expectOriginals(source);
+
   const gross = f.seal(f.create(a.caseDir, "n18-gross", "build", "aggregate", { raw: slot(source) }, { turbine_kw: 4000 }));
   const base = f.seal(f.create(a.caseDir, "n18-base", "build", "adjust", { hourly: slot(gross, HOURLY) }, { policy: "uniform", factor: 0.9 }));
   const current = SlotSetResultSchema.parse(f.projectCommand("slot", "set", "n18", base.pkgId, "--note", "Approved N18 baseline").data);
@@ -308,8 +334,7 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
   const copiedSource = { storeDir: path.join(b.storeDir, source.dirName) };
   const storedSources = [source, copiedSource];
   for (const output of source.manifest.outputs) {
-    const hex = output.sha256.slice(7);
-    const cas = path.join(f.workdirs, ".wpkg-blobs", "sha256", hex.slice(0, 2), hex.slice(2, 4), hex);
+    const cas = blobPath(cache, output.sha256);
     const stats = fs.statSync(cas, { bigint: true });
     expect(stats.nlink).toBe(3n);
     for (const pkg of storedSources) {
@@ -371,13 +396,11 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
     status: "partial", evictedBlobs: 0, unlinkedHardlinks: 0,
     protectedBlobCount: fileCount, protectedBytes: pinnedBytes, overBudgetBytes: pinnedBytes,
   });
-  for (const pkg of storedSources) {
-    for (const [file, bytes] of Object.entries(INPUTS)) expect(read(out(pkg, file))).toBe(bytes);
-  }
+  storedSources.forEach(expectOriginals);
 
   const calibration = path.join(f.root, "calibration.txt");
   fs.writeFileSync(calibration, "alternate official calibration\n");
-  const alternate = IngestSchema.parse(f.command(a.caseDir, ["pkg", "ingest", "calibration", "--from", calibration]).data);
+  const alternate = IngestResultSchema.parse(f.command(a.caseDir, ["pkg", "ingest", "calibration", "--from", calibration]).data);
   const alternateBytes = fs.statSync(calibration).size;
   f.projectCommand("slot", "set", "n18", alternate.pkgId, "--note", "Use official calibration while reviewing the N18 baseline");
   expect(prune(alternateBytes)).toMatchObject({
@@ -387,6 +410,10 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
     for (const name of Object.keys(INPUTS)) expect(fs.existsSync(out(pkg, name))).toBe(false);
   }
   storedSources.forEach(expectDehydrated);
+  expect(read(out(alternate, "calibration.txt"))).toBe(read(calibration));
+  for (const pkg of [gross, base, ...Object.values(variants), compare]) {
+    for (const output of pkg.manifest.outputs) expect(sha256(fs.readFileSync(out(pkg, output.path)))).toBe(output.sha256);
+  }
   const beforeDoctor = snapshot(f.root);
   const doctor = DoctorReportSchema.parse(f.projectCommand("doctor").data);
   expect(doctor.findings.map(({ code }) => code)).toEqual(["SOURCE_DEHYDRATED", "SOURCE_DEHYDRATED"]);
@@ -395,7 +422,7 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
   expectDehydrated(copiedSource);
   const run = DraftRunResultSchema.parse(f.command(b.caseDir, ["pkg", "draft", "run", replay.draftId]).data);
   expect(read(path.join(run.outDir, HOURLY))).toBe(GROSS);
-  for (const [file, data] of Object.entries(INPUTS)) expect(read(out(copiedSource, file))).toBe(data);
+  expectOriginals(copiedSource);
   expectDehydrated(source);
   expect(f.seal(replay)).toMatchObject({ status: "reused", pkgId: gross.pkgId });
   expect(prune(alternateBytes)).toMatchObject({ status: "pruned", evictedBlobs: fileCount, unlinkedHardlinks: fileCount });
@@ -403,10 +430,9 @@ test("kangping: cross-Case PPU variants, deduplication, transparent replay and z
   storedSources.forEach(expectDehydrated);
 
   // The Viewer's isolated worker can read a warm mount without inheriting fake OS volume discovery.
-  if (f.hdd === undefined) throw new Error("The walkthrough needs an independent mirror to dehydrate Sources");
-  const mount = f.hdd.mirrors.rustfsRoot;
+  const mount = hdd.mirrors.rustfsRoot;
   fs.mkdirSync(mount);
-  fs.cpSync(path.join(f.hdd.mountRoot, "sha256"), path.join(mount, "sha256"), { recursive: true });
+  fs.cpSync(path.join(hdd.mountRoot, "sha256"), path.join(mount, "sha256"), { recursive: true });
   fs.writeFileSync(path.join(mount, ".keep"), "");
 
   const beforeViewer = snapshot(f.root);

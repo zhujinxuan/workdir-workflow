@@ -217,7 +217,7 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
     expect(fs.existsSync(path.join(cache, "sha256", staleHex.slice(0, 2), staleHex.slice(2, 4), staleHex))).toBe(false);
   });
 
-  test.each(["cache", "mirror"])("ingest preflights later %s destinations before creating OS scratch", (target) => {
+  test.each(["cache", "mirror"])("ingest preflights local addresses only when a later %s destination is frozen", (target) => {
     const tmp = makeTempDir();
     const workdirsRoot = path.join(tmp, "workdirs");
     const cache = path.join(workdirsRoot, ".wpkg-blobs");
@@ -259,14 +259,24 @@ describe("wpkg pkg ingest and Source Blob Cache", () => {
 
     const result = runWpkg(
       ["pkg", "ingest", "blocked", "--from", source, "--case", caseDir, "--json", "--config", config],
-      { ...hdd.options, preload, env: { ...hdd.options.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch } },
+      target === "cache" ? { ...hdd.options, preload, env: { ...hdd.options.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch } } : hdd.options,
     );
-    if (result.exitCode !== 2) throw new Error(`Expected freeze refusal (exit 2), got ${result.exitCode}: ${result.stdout}\n${result.stderr}`);
-    expect(CliEnvelopeSchema.parse(JSON.parse(result.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
-    expect(fs.readdirSync(scratch)).toEqual([]);
-    expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
-    expect(fs.readdirSync(path.join(target === "cache" ? cache : mirror, "sha256"))).toEqual([path.basename(shard)]);
-    expect(fs.existsSync(target === "cache" ? path.join(mirror, "sha256") : cache)).toBe(false);
+    const envelope = CliEnvelopeSchema.parse(JSON.parse(result.stdout));
+    if (target === "cache") {
+      expect(result.exitCode).toBe(2);
+      expect(envelope.error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+      expect(fs.readdirSync(scratch)).toEqual([]);
+      expect(fs.readdirSync(path.join(caseDir, "store"))).toEqual([]);
+      expect(fs.existsSync(path.join(mirror, "sha256"))).toBe(false);
+    } else {
+      expect(result.exitCode).toBe(0);
+      const data = IngestResultSchema.parse(envelope.data);
+      expect(fs.readFileSync(path.join(data.storeDir, "out", "z.txt"), "utf8")).toBe("last Source entry");
+      const push = runWpkg(["blob", "push", caseDir, "--json", "--config", config], hdd.options);
+      expect(push.exitCode).toBe(2);
+      expect(CliEnvelopeSchema.parse(JSON.parse(push.stdout)).error?.code).toBe("FROZEN_V1_V4_WORKTREE");
+    }
+    expect(fs.readdirSync(path.dirname(shard))).toEqual([path.basename(shard)]);
     expect(fs.readdirSync(frozen)).toEqual(["workdir-dag.yaml"]);
   });
 

@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION } from "../schemas/cli.ts";
 import type { LinkKind } from "../schemas/delivery.ts";
 import { WpkgError } from "./exit.ts";
+import { publishDirectoryPointer } from "./native-filesystem.ts";
 
 export interface CreateLinkOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -38,7 +40,7 @@ function lstatOrUndefined(targetPath: string): fs.Stats | undefined {
   }
 }
 
-function assertTargetDirExists(targetPath: string): string {
+export function assertTargetDirExists(targetPath: string): string {
   const resolvedTarget = path.resolve(targetPath);
   let stat: fs.Stats;
   try {
@@ -189,6 +191,17 @@ export function replaceDirectoryLink(
   const resolvedTarget = assertTargetDirExists(targetPath);
   const resolvedLink = path.resolve(linkPath);
   assertNotRealPathConflict(resolvedLink);
-  removeDirectoryLink(resolvedLink);
-  return createDirectoryLink(resolvedTarget, resolvedLink, options);
+  const staged = path.join(path.dirname(resolvedLink), `.wpkg-link-${randomUUID()}`);
+  // Reparse-point replacement on Windows requires the same tag. A managed
+  // junction is absolute and a managed directory symlink is relative.
+  const env = process.platform === "win32" && path.isAbsolute(readDirectoryLinkTarget(resolvedLink))
+    ? { WPKG_FORCE_JUNCTION: "1" } : options.env;
+  const created = createDirectoryLink(resolvedTarget, staged, env ? { env } : {});
+  try {
+    assertNotRealPathConflict(resolvedLink);
+    publishDirectoryPointer(staged, resolvedLink);
+    return created;
+  } finally {
+    removeDirectoryLink(staged);
+  }
 }

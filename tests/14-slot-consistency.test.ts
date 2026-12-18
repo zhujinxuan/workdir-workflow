@@ -341,6 +341,13 @@ test("slot consistency keeps each ID's Case-specific input provenance and output
   )).toEqual([
     {
       left: { pkgId: id("1"), roots: ["old-report"] },
+      right: { pkgId: id("1"), roots: ["new-report"] },
+      signals: ["same_id_different_outputs"],
+      outputsEqual: false,
+      diffSummary: { onlyInLeft: [], onlyInRight: [], modified: ["value.txt"] },
+    },
+    {
+      left: { pkgId: id("1"), roots: ["old-report"] },
       right: { pkgId: id("2"), roots: ["resurvey"] },
       signals: ["origin_case_slug"],
       outputsEqual: false,

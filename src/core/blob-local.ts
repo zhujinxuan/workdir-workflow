@@ -18,7 +18,7 @@ export function isLocalBlobPath(value: string): boolean {
 }
 
 /** Open a regular file beneath the configured root, and stream that same handle. */
-async function openLocalBlob(root: string, relativePath: string, sameDeviceAs?: string): Promise<BlobByteReader> {
+export async function openLocalBlob(root: string, relativePath: string, sameDeviceAs?: string): Promise<BlobByteReader> {
   if (!isLocalBlobPath(relativePath)) {
     throw new BlobSourceError("invalid_location", "Expected an exact relative path without traversal or special path segments");
   }

@@ -15,6 +15,9 @@ import { readSlotSnapshot, resolveSlotStorage } from "./current-slot.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
 import { stripSha256Prefix } from "./hash.ts";
+import { relativeWithin } from "./path-containment.ts";
+import { checkProjectBinding, projectBindingPath } from "./record-evidence.ts";
+import { assertCompatiblePackageClosures, RecordInspection } from "./records.ts";
 
 export interface ResolvedPackageRef {
   readonly pkgId: Sha256Prefixed;
@@ -170,7 +173,7 @@ function assertSafeSingleFolderName(name: string, label: string): string {
   return name;
 }
 
-function readDeliveryPkgId(projectDir: string, deliveryFolder: string): Sha256Prefixed {
+function readDeliveryBinding(projectDir: string, deliveryFolder: string) {
   const folder = assertSafeSingleFolderName(deliveryFolder, "delivery");
   const deliveryYamlPath = path.join(path.resolve(projectDir), "deliveries", folder, "delivery.yaml");
   assertNotFrozenLegacy([deliveryYamlPath], projectDir);
@@ -205,10 +208,11 @@ function readDeliveryPkgId(projectDir: string, deliveryFolder: string): Sha256Pr
       { deliveryYamlPath, issues: parsed.error.issues },
     );
   }
-  return parsed.data.build.pkg_id;
+  return { pkgId: parsed.data.build.pkg_id, base: path.dirname(deliveryYamlPath), relpath: parsed.data.build.relpath,
+    key: { kind: "delivery", name: folder, generation: folder } };
 }
 
-function readSlotPkgId(projectDir: string, slotName: string): Sha256Prefixed {
+function readSlotBinding(projectDir: string, slotName: string) {
   const slot = assertSafeSingleFolderName(slotName, "current slot");
   if (slot === "assets") {
     throw new WpkgError(
@@ -226,7 +230,8 @@ function readSlotPkgId(projectDir: string, slotName: string): Sha256Prefixed {
   if (snapshot === undefined) {
     throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current slot "${slot}" not found at ${slotYamlPath}.`, { slot, slotYamlPath });
   }
-  return snapshot.slotData.pkg_id;
+  return { pkgId: snapshot.slotData.pkg_id, base: slotDir, relpath: snapshot.slotData.pkg_relpath,
+    key: { kind: "current", name: slot, generation: storage?.kind === "managed" ? path.basename(storage.dir) : snapshot.slotData.updated_at } };
 }
 
 function parseHexPrefixOrDirName(pkgRef: string): string | undefined {
@@ -268,11 +273,23 @@ function scanStoreMatches(
       continue;
     }
     const pkgDir = path.join(storeDir, entry.name);
-    const manifestPath = path.join(pkgDir, "manifest.json");
-    if (!fs.existsSync(manifestPath)) {
+    if (isFrozenLegacyDir(pkgDir)) {
+      if (pkgRef === entry.name) assertNotFrozenLegacy([pkgDir], storeDir);
       continue;
     }
-    const manifest = readStoreManifest(pkgDir);
+    if (hexPrefix === undefined && entry.name !== pkgRef) continue;
+    const manifestPath = path.join(pkgDir, "manifest.json");
+    if (!fs.lstatSync(manifestPath, { throwIfNoEntry: false })?.isFile()) continue;
+    let manifest: PackageManifest;
+    try {
+      manifest = readStoreManifest(pkgDir);
+    } catch (error) {
+      // Do not let an unrelated malformed manifest disable the entire Case.
+      const suffix = /-([a-f0-9]{8,64})$/.exec(entry.name)?.[1];
+      if (error instanceof WpkgError && (error.code === "MANIFEST_CORRUPT_JSON" || error.code === "INVALID_MANIFEST_SCHEMA") &&
+          hexPrefix && (!suffix || !(hexPrefix.startsWith(suffix) || suffix.startsWith(hexPrefix)))) continue;
+      throw error;
+    }
     const fullHex = stripSha256Prefix(manifest.pkg_id);
     const isMatch =
       hexPrefix !== undefined ? fullHex.startsWith(hexPrefix) : entry.name === pkgRef;
@@ -362,14 +379,34 @@ export function isProjectPackageRef(pkgRef: string): boolean {
   return pkgRef.startsWith("delivery:") || pkgRef.startsWith("current:");
 }
 
-function resolveProjectRefId(projectDir: string, pkgRef: string): string {
-  if (pkgRef.startsWith("delivery:")) {
-    return readDeliveryPkgId(projectDir, pkgRef.slice("delivery:".length));
+function resolveProjectBinding(projectDir: string, pkgRef: string, checkOutput?: (out: string) => void, leases?: DisposableStack): CrossCasePackageMatch {
+  const delivery = pkgRef.startsWith("delivery:");
+  const { pkgId, base, relpath, key } = delivery
+    ? readDeliveryBinding(projectDir, pkgRef.slice("delivery:".length))
+    : readSlotBinding(projectDir, pkgRef.slice("current:".length));
+  const out = path.resolve(base, relpath);
+  const parts = relativeWithin(projectDir, out)?.split(path.sep);
+  const pkgDir = path.dirname(out);
+  const store = path.dirname(pkgDir);
+  const caseDir = path.dirname(store);
+  assertNotFrozenLegacy([out, path.join(pkgDir, "manifest.json")], projectDir);
+  if (parts?.length !== 4 || parts[1] !== "store" || parts[3] !== "out" || path.relative(base, out).split(path.sep).join("/") !== relpath ||
+      ![caseDir, store, pkgDir].every(dir => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) ||
+      !fs.lstatSync(path.join(pkgDir, "manifest.json"), { throwIfNoEntry: false })?.isFile()) {
+    throw new WpkgError(EXIT_PRECONDITION, "PROJECT_BINDING_MISSING", `Missing exact location for ${pkgRef}: ${out}.`, { pkgRef, pkgId, out });
   }
-  if (pkgRef.startsWith("current:")) {
-    return readSlotPkgId(projectDir, pkgRef.slice("current:".length));
+  const manifest = readStoreManifest(pkgDir);
+  if (manifest.pkg_id !== pkgId || (delivery ? manifest.identity.role !== "build" : manifest.identity.role === "verify")) {
+    throw new WpkgError(EXIT_PRECONDITION, "PROJECT_BINDING_DRIFT", `Recorded ${pkgRef} does not match ${out}.`, { pkgRef, pkgId, out, actualPkgId: manifest.pkg_id });
   }
-  return pkgRef;
+  checkOutput?.(out);
+  const dirName = path.basename(pkgDir);
+  const chain = [pkgRef, pkgId];
+  const inspection = RecordInspection.forUse(undefined, leases);
+  const { recordId } = inspection.inspect(caseDir, pkgId, chain, dirName);
+  inspection.assertStable();
+  checkProjectBinding(projectBindingPath(projectDir, key), { ...key, pkgId, recordId, relpath }, chain);
+  return { pkgId, caseDir, pkgDir, dirName, manifest };
 }
 
 function assertNotRetiredPackageRef(pkgRef: string): void {
@@ -387,12 +424,15 @@ export function resolveProjectPkgRef(
   projectDir: string,
   pkgRef: string,
   preferredCaseDir?: string,
+  checkOutput?: (out: string) => void,
+  leases?: DisposableStack,
 ): ResolvedPackageRef {
   const resolvedProject = path.resolve(projectDir);
   assertNotFrozenLegacy([resolvedProject], resolvedProject);
 
   assertNotRetiredPackageRef(pkgRef);
-  const effectiveRef = resolveProjectRefId(resolvedProject, pkgRef);
+  if (isProjectPackageRef(pkgRef)) return resolveProjectBinding(resolvedProject, pkgRef, checkOutput, leases);
+  const effectiveRef = pkgRef;
 
   const hexPrefix = parseHexPrefixOrDirName(effectiveRef);
   const caseDirs = listProjectCases(resolvedProject);
@@ -441,13 +481,25 @@ export function resolveProjectPkgRef(
   if (onlyGroup === undefined) {
     throw new WpkgError(EXIT_PRECONDITION, "PKG_NOT_FOUND", `No package matching "${pkgRef}" found.`);
   }
-  return selectPreferredPackageCopy(onlyGroup, preferredCaseDir);
+  const selected = selectPreferredPackageCopy(onlyGroup, preferredCaseDir);
+  // Check the selected Link target before inventory diagnoses missing files as
+  // corruption. Other copies and the full closure still require verification.
+  if (checkOutput) {
+    const out = path.join(selected.pkgDir, "out");
+    assertNotFrozenLegacy([out], resolvedProject);
+    checkOutput(out);
+  }
+  const candidates = preferredCaseDir !== undefined && locatePackageCase(selected).caseDir === path.resolve(preferredCaseDir)
+    ? [selected] : onlyGroup;
+  assertCompatiblePackageClosures(candidates.map(pkg => ({ name: pkgRef, pkg: locatePackageCase(pkg) })), undefined, undefined, leases);
+  return selected;
 }
 
 export function resolvePkgRef(
   caseDir: string,
   pkgRef: string,
   projectDir?: string,
+  leases?: DisposableStack,
 ): ResolvedPackageRef {
   const resolvedCaseDir = path.resolve(caseDir);
   assertNotFrozenLegacy([resolvedCaseDir], resolvedCaseDir);
@@ -458,7 +510,7 @@ export function resolvePkgRef(
     projectDir !== undefined ? path.resolve(projectDir) : path.dirname(resolvedCaseDir);
 
   if (isProjectPackageRef(pkgRef)) {
-    return resolveProjectPkgRef(inferredProjectDir, pkgRef, resolvedCaseDir);
+    return resolveProjectPkgRef(inferredProjectDir, pkgRef, resolvedCaseDir, undefined, leases);
   }
 
   const storeDir = path.join(resolvedCaseDir, "store");
@@ -476,7 +528,7 @@ export function resolvePkgRef(
 
   if (matches.length === 0) {
     if (projectDir !== undefined) {
-      return resolveProjectPkgRef(inferredProjectDir, pkgRef, resolvedCaseDir);
+      return resolveProjectPkgRef(inferredProjectDir, pkgRef, resolvedCaseDir, undefined, leases);
     }
     throw new WpkgError(
       EXIT_PRECONDITION,
@@ -530,6 +582,7 @@ export function findPkgMatchesAcrossRoot(
   workdirsRoot: string,
   pkgRef: string,
   projectFilter?: string,
+  leases?: DisposableStack,
 ): CrossCasePackageMatch[] {
   const resolvedRoot = path.resolve(workdirsRoot);
   assertNotFrozenLegacy([resolvedRoot], resolvedRoot);
@@ -557,20 +610,16 @@ export function findPkgMatchesAcrossRoot(
   const projectRef = isProjectPackageRef(pkgRef);
   const prefix = projectRef ? undefined : parseHexPrefixOrDirName(pkgRef);
   for (const projectDir of projects) {
-    let effectiveRef = pkgRef;
     if (projectRef) {
       try {
-        effectiveRef = resolveProjectRefId(projectDir, pkgRef);
+        matches.push(resolveProjectBinding(projectDir, pkgRef, undefined, leases));
       } catch (err) {
-        if (projectFilter === undefined && isMissingProjectPackageRef(err)) {
-          continue;
-        }
-        throw err;
+        if (projectFilter !== undefined || !isMissingProjectPackageRef(err)) throw err;
       }
+      continue;
     }
-    const effectivePrefix = projectRef ? stripSha256Prefix(effectiveRef) : prefix;
     for (const caseDir of listProjectCases(projectDir)) {
-      for (const pkg of scanStoreMatches(path.join(caseDir, "store"), effectiveRef, effectivePrefix)) {
+      for (const pkg of scanStoreMatches(path.join(caseDir, "store"), pkgRef, prefix)) {
         matches.push({ ...pkg, caseDir });
       }
     }
@@ -608,8 +657,17 @@ export function resolvePkgRefAcrossRoot(
   workdirsRoot: string,
   pkgRef: string,
   projectFilter?: string,
+  leases?: DisposableStack,
 ): CrossCasePackageMatch {
-  const matches = findPkgMatchesAcrossRoot(workdirsRoot, pkgRef, projectFilter);
+  const matches = findPkgMatchesAcrossRoot(workdirsRoot, pkgRef, projectFilter, leases);
+  if (matches.length > 1) {
+    if (isProjectPackageRef(pkgRef)) {
+      throw new WpkgError(EXIT_USAGE_OR_FREEZE, "AMBIGUOUS_PKG_REF", `Select a Project for ${pkgRef}.`, {
+        pkgRef, matches: matches.map(({ caseDir, pkgId, dirName }) => ({ caseDir, pkgId, dirName })),
+      });
+    }
+    assertCompatiblePackageClosures(matches.map(pkg => ({ name: pkgRef, pkg })), undefined, undefined, leases);
+  }
   const originMatch = matches.find(
     (m) => path.basename(m.caseDir) === m.manifest.meta.origin_case,
   );

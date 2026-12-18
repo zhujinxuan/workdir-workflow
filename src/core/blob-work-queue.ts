@@ -125,6 +125,22 @@ export function listBlobWork(root: string) {
   }
 }
 
+/** Unlike status, retirement recovery needs the exact authorized candidate and checkpoint together. */
+export function readUnfinishedPrune(root: string) {
+  const db = openBlobPolicyDb(root, "read");
+  if (!db) return;
+  try {
+    if (!hasWorkTable(db)) return;
+    const row = db.query(`SELECT ${COLUMNS} FROM blob_work WHERE kind = ? AND ${INCOMPLETE} ORDER BY rowid DESC LIMIT 1`).get(PRUNE_WORK_KIND);
+    if (row) {
+      const task = decodeTask(row);
+      if (task.kind === "prune") return task;
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export function latestPruneWork(root: string) {
   const db = openBlobPolicyDb(root, "read");
   if (db === null) return null;

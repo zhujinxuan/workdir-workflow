@@ -106,12 +106,14 @@ function DispatchRecords({ delivery, openExplorer }: { delivery: Delivery; openE
     <ol class="timeline-dispatch-records">
       {delivery.dispatches.map((record) => {
         const bundleName = record.bundle_file?.split(/[/\\]/).at(-1);
-        const sent = new Date(record.sent_at).toISOString().slice(0, 16).replace("T", " ");
+        const label = record.time_basis === undefined ? "Registered " : record.time_basis === "approximate" ? "≈ " : "";
         return (
           <li key={record.id}>
             <strong>{record.recipient}</strong>
             <div class="timeline-dispatch-meta">
-              {record.channel} · <time dateTime={record.sent_at}>{sent} UTC</time> · {record.operator}
+              {record.channel} · {record.sent_at === null ? "Send time unknown" : (
+                <time dateTime={record.sent_at}>{label}{new Date(record.sent_at).toISOString().slice(0, 16).replace("T", " ")} UTC</time>
+              )} · {record.operator}
             </div>
             {record.note && <p class="timeline-dispatch-note">{record.note}</p>}
             {bundleName && (

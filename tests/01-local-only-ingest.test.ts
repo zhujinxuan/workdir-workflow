@@ -105,12 +105,12 @@ function fixture(budgetBytes?: number) {
   }
 
   const caseDir = CaseNewResultSchema.parse(run(["case", "new", "source", "--project", "ingest"]).data).caseDir;
-  const ingest = (slug: string, from: string, localOnly = true) => {
-    const result = run(["pkg", "ingest", slug, "--from", from, "--case", caseDir, ...(localOnly ? ["--local-only"] : [])]);
+  const ingest = (slug: string, from: string) => {
+    const result = run(["pkg", "ingest", slug, "--from", from, "--case", caseDir]);
     return { ...IngestResultSchema.parse(result.data), commandAdvisories: result.advisories ?? [] };
   };
   const storageEvents = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trimEnd().split("\n") : [];
-  return { tmp, workdirsRoot, rustfs, mirror, run, ingest, storageEvents };
+  return { tmp, caseDir, workdirsRoot, rustfs, mirror, run, ingest, storageEvents };
 }
 
 function blobRel(bytes: string): string {
@@ -151,7 +151,21 @@ test("first growth counts a pre-existing untracked cache before giving a high-wa
   expect(f.storageEvents()).toEqual([]);
 });
 
-test("--local-only ingests an ordinary Source without contacting an online mirror", () => {
+test("ingest help omits --local-only and the obsolete option is rejected before staging", () => {
+  const f = fixture();
+  const input = path.join(f.tmp, "wind.csv");
+  fs.writeFileSync(input, "wind");
+  const help = f.run(["pkg", "ingest", "--help"]);
+  expect(help.data).toMatchObject({ text: expect.stringContaining("--from") });
+  expect(help.data).not.toMatchObject({ text: expect.stringContaining("--local-only") });
+  const rejected = f.run(["pkg", "ingest", "wind", "--from", input, "--case", f.caseDir, "--local-only"], { exitCode: 2 });
+  expect(rejected.error?.message).toContain("local-only");
+  expect(fs.readdirSync(path.join(f.caseDir, "store"))).toEqual([]);
+  expect(fs.existsSync(path.join(f.workdirsRoot, ".wpkg-blobs", blobRel("wind")))).toBe(false);
+  expect(f.storageEvents()).toEqual([]);
+});
+
+test("ordinary ingest leaves bytes local without probing a mounted RustFS mirror", () => {
   const f = fixture();
   const input = path.join(f.tmp, "wind.csv");
   const bytes = "time,wind\n2026-01-01T00:00:00Z,8.1\n";
@@ -161,8 +175,6 @@ test("--local-only ingests an ordinary Source without contacting an online mirro
 
   expect(result.status).toBe("ingested");
   expect(result.newBlobCount).toBe(1);
-  expect(result.mirrorSync).toBeUndefined();
-  expect(result.commandAdvisories).toContain("Local-only ingest: mirrors were not contacted.");
   expect(fs.readFileSync(path.join(result.storeDir, "out", "wind.csv"), "utf8")).toBe(bytes);
   expect(fs.readFileSync(path.join(f.workdirsRoot, ".wpkg-blobs", blobRel(bytes)), "utf8")).toBe(bytes);
   expect(fs.readFileSync(input, "utf8")).toBe(bytes);
@@ -171,22 +183,7 @@ test("--local-only ingests an ordinary Source without contacting an online mirro
   expect(BlobStatusResultSchema.parse(f.run(["blob", "status"]).data).budgetBytes).toBe(10 * 1024 ** 3);
 });
 
-test("ordinary ingest leaves bytes local without probing a mounted RustFS mirror", () => {
-  const f = fixture();
-  const input = path.join(f.tmp, "wind.csv");
-  const bytes = "time,wind\n2026-01-01T00:00:00Z,8.1\n";
-  fs.writeFileSync(input, bytes);
-
-  const result = f.ingest("weather", input, false);
-  expect(result.status).toBe("ingested");
-  expect(result.mirrorSync).toMatchObject({ onlineMirrorCount: 0, copiedCount: 0 });
-  expect(fs.readFileSync(path.join(result.storeDir, "out", "wind.csv"), "utf8")).toBe(bytes);
-  expect(fs.readFileSync(path.join(f.workdirsRoot, ".wpkg-blobs", blobRel(bytes)), "utf8")).toBe(bytes);
-  expect(f.storageEvents()).toEqual([]);
-  expect(fs.readdirSync(f.mirror)).toEqual([]);
-});
-
-test("neither local-only nor ordinary Source reuse contacts the mounted RustFS mirror", () => {
+test("Source reuse preserves the original manifest without contacting the mounted RustFS mirror", () => {
   const f = fixture();
   const input = path.join(f.tmp, "wind.csv");
   const bytes = "time,wind\n2026-01-01T00:00:00Z,8.1\n";
@@ -200,18 +197,8 @@ test("neither local-only nor ordinary Source reuse contacts the mounted RustFS m
   expect(reused.status).toBe("reused");
   expect(reused.pkgId).toBe(created.pkgId);
   expect(reused.newBlobCount).toBe(0);
-  expect(reused.mirrorSync).toBeUndefined();
-  expect(reused.commandAdvisories).toContain("Local-only ingest: mirrors were not contacted.");
   expect(fs.readFileSync(path.join(reused.storeDir, "out", "wind.csv"), "utf8")).toBe(bytes);
   expect(fs.readFileSync(input, "utf8")).toBe(bytes);
-  expect(fs.readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
-  expect(f.storageEvents()).toEqual([]);
-
-  const ordinary = f.ingest("weather", input, false);
-
-  expect(ordinary.status).toBe("reused");
-  expect(ordinary.pkgId).toBe(created.pkgId);
-  expect(ordinary.mirrorSync).toMatchObject({ onlineMirrorCount: 0, copiedCount: 0 });
   expect(fs.readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
   expect(fs.readdirSync(f.mirror)).toEqual([]);
   expect(f.storageEvents()).toEqual([]);

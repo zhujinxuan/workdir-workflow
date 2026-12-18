@@ -6,7 +6,6 @@ import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../
 import type { WpkgConfig } from "../schemas/config.ts";
 import { acquireBlobUseLease } from "./blob-in-use.ts";
 import {
-  assertRehydrationPaths,
   assertSourceCachePaths,
   getBlobPath,
   materializeBlobHardlink,
@@ -15,10 +14,8 @@ import {
   storeBlobFromFile,
   storeSourceBlobBatch,
   storeVerifiedBlobSnapshot,
-  syncManifestBlobsToMirrors,
   unlinkReadOnlySafe,
-  type MirrorSyncSummary,
-  type OnlineHddMirror,
+  type SourceBlobBatch,
 } from "./blobs.ts";
 import { WpkgError } from "./exit.ts";
 import { assertNotFrozenLegacy } from "./freeze.ts";
@@ -30,9 +27,12 @@ import {
   hashFileBytes,
   shouldIgnoreScriptEntry,
 } from "./hash.ts";
-import { walkPackageLineage } from "./lineage.ts";
+import { assertCompatiblePackageClosures, RecordInspection } from "./records.ts";
 import { jcsStringify } from "./jcs.ts";
 import { removeDirectoryLink } from "./links.ts";
+import {
+  buildRecordEvidence, differingFiles, installEvidence, readRecordEvidence, recordEvidencePath, type RecordEvidence,
+} from "./record-evidence.ts";
 import {
   assertValidSlug,
   findAllProjectPkgMatches,
@@ -78,6 +78,7 @@ export {
 };
 
 interface SourceIngestTarget {
+  readonly config?: WpkgConfig;
   readonly slug: string;
   readonly caseOption?: string;
   readonly title?: string;
@@ -86,9 +87,6 @@ interface SourceIngestTarget {
 
 export interface IngestSourceInput extends SourceIngestTarget {
   readonly fromPath: string;
-  readonly localOnly?: boolean;
-  readonly config?: WpkgConfig;
-  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface IngestSourceResult {
@@ -101,8 +99,6 @@ export interface IngestSourceResult {
   readonly blobCount: number;
   readonly newBlobCount: number;
   readonly manifest: PackageManifest;
-  readonly mirrorSync?: MirrorSyncSummary;
-  readonly advisories?: readonly string[];
 }
 
 interface SourceFileItem {
@@ -241,6 +237,7 @@ export function removeTreeForce(targetDir: string): void {
 }
 
 interface ResolvedSourceIngestTarget {
+  readonly hostId: string | undefined;
   readonly slug: string;
   readonly caseDir: string;
   readonly storeDir: string;
@@ -257,7 +254,7 @@ function resolveSourceIngestTarget(input: SourceIngestTarget, fromAbs?: string):
   const caseDir = resolveCaseDir(input.caseOption, input.cwd);
   const storeDir = path.join(caseDir, "store");
   const workdirsRoot = path.resolve(caseDir, "..", "..");
-  return { slug, caseDir, storeDir, workdirsRoot };
+  return { slug, caseDir, storeDir, workdirsRoot, hostId: input.config?.hostId };
 }
 
 export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResult {
@@ -265,9 +262,8 @@ export function ingestSourcePackage(input: IngestSourceInput): IngestSourceResul
   const target = resolveSourceIngestTarget(input, fromAbs);
 
   const sourceFiles = collectSourceFiles(fromAbs);
-  const mirrorConfig = input.localOnly ? undefined : input.config;
-  const blobs = storeSourceBlobBatch(target.workdirsRoot, sourceFiles, mirrorConfig, input.env);
-  return finishSourceIngest(target, fromAbs, input.title, blobs, mirrorConfig !== undefined);
+  const blobs = storeSourceBlobBatch(target.workdirsRoot, sourceFiles);
+  return finishSourceIngest(target, fromAbs, input.title, blobs);
 }
 
 /** Ingest the verified stream into the local CAS without reopening the remote source or syncing mirrors. */
@@ -287,21 +283,15 @@ export async function ingestVerifiedSource<T extends Pick<TreeEntry, "sha256" | 
   const ingest = finishSourceIngest(target, source, input.title, {
     sourceTree: [{ path: outputName, sha256: verified.sha256, size: verified.size }],
     newBlobCount: alreadyExisted ? 0 : 1,
-    onlineMirrors: [],
-  }, false);
+  });
   return { verified, ingest };
 }
 
 function finishSourceIngest(
-  { slug, caseDir, storeDir, workdirsRoot }: ResolvedSourceIngestTarget,
+  { slug, caseDir, storeDir, workdirsRoot, hostId }: ResolvedSourceIngestTarget,
   fromAbs: string,
   title: string | undefined,
-  { sourceTree, newBlobCount, onlineMirrors }: {
-    readonly sourceTree: TreeEntry[];
-    readonly newBlobCount: number;
-    readonly onlineMirrors: readonly OnlineHddMirror[];
-  },
-  syncMirrors: boolean,
+  { sourceTree, newBlobCount }: SourceBlobBatch,
 ): IngestSourceResult {
   const spec = SpecYamlSchema.parse({
     schema: "workdir-pkg-spec/v5",
@@ -339,11 +329,10 @@ function finishSourceIngest(
   const alloc = allocateShortStoreDirName(storeDir, slug, pkg_id);
 
   if (alloc.existingMatchPath !== undefined) {
+    const inspection = RecordInspection.forUse();
+    inspection.inspect(caseDir, pkg_id, [caseDir, pkg_id], alloc.dirName);
+    inspection.assertStable();
     const existingManifest = readStoreManifest(alloc.existingMatchPath);
-    const mirrorSync =
-      syncMirrors
-        ? syncManifestBlobsToMirrors(workdirsRoot, sourceTree, onlineMirrors)
-        : undefined;
     return {
       status: "reused",
       pkgId: pkg_id,
@@ -354,7 +343,6 @@ function finishSourceIngest(
       blobCount: sourceTree.length,
       newBlobCount,
       manifest: existingManifest,
-      ...(mirrorSync !== undefined ? { mirrorSync, advisories: mirrorSync.advisories } : {}),
     };
   }
 
@@ -398,6 +386,13 @@ function finishSourceIngest(
       "utf8",
     );
 
+    // Only a new ingest establishes provenance. Reuse cannot attest to a legacy Package.
+    if (hostId !== undefined) {
+      const evidence = buildRecordEvidence(stagingDir, manifest, {
+        hostId, project: path.basename(path.dirname(caseDir)), case: path.basename(caseDir), dirName: alloc.dirName,
+      }, new Map(), manifest.meta.created_at);
+      installEvidence(recordEvidencePath(caseDir, alloc.dirName), evidence);
+    }
     fs.renameSync(stagingDir, finalStoreDir);
   } catch (err) {
     removeTreeForce(stagingDir);
@@ -413,11 +408,6 @@ function finishSourceIngest(
     );
   }
 
-  const mirrorSync =
-    syncMirrors
-      ? syncManifestBlobsToMirrors(workdirsRoot, manifest.outputs, onlineMirrors)
-      : undefined;
-
   return {
     status: "ingested",
     pkgId: pkg_id,
@@ -428,7 +418,6 @@ function finishSourceIngest(
     blobCount: sourceTree.length,
     newBlobCount,
     manifest,
-    ...(mirrorSync !== undefined ? { mirrorSync, advisories: mirrorSync.advisories } : {}),
   };
 }
 
@@ -579,7 +568,7 @@ export function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageMa
       EXIT_IO_OR_CORRUPT,
       "CORRUPT_STORE_ENTRY",
       `Package ${manifest.pkg_id} at ${pkgDir} config/ tree failed integrity check.`,
-      { pkgId: manifest.pkg_id, pkgDir },
+      { pkgId: manifest.pkg_id, pkgDir, differences: differingFiles(manifest.identity.config_tree, configTree) },
     );
   }
 
@@ -592,18 +581,19 @@ export function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageMa
         EXIT_IO_OR_CORRUPT,
         "CORRUPT_STORE_ENTRY",
         `Package ${manifest.pkg_id} at ${pkgDir} scripts/ tree failed integrity check.`,
-        { pkgId: manifest.pkg_id, pkgDir },
+        { pkgId: manifest.pkg_id, pkgDir, differences: differingFiles(manifest.identity.impl.scripts_tree, scriptsTree) },
       );
     }
   }
 
   if (manifest.identity.role === "source") {
-    if (manifest.identity.source_tree === undefined || !treesEqual(manifest.outputs, manifest.identity.source_tree)) {
+    if (manifest.identity.source_tree === undefined || !treesEqual(manifest.outputs, manifest.identity.source_tree) ||
+        manifest.outputs.some((entry, index) => index > 0 && manifest.outputs[index - 1]!.path >= entry.path)) {
       throw new WpkgError(
         EXIT_IO_OR_CORRUPT,
         "CORRUPT_MANIFEST",
         `Source ${manifest.pkg_id} at ${pkgDir} has outputs diverging from its identity tree.`,
-        { pkgId: manifest.pkg_id, pkgDir },
+        { pkgId: manifest.pkg_id, pkgDir, differences: differingFiles(manifest.identity.source_tree ?? [], manifest.outputs) },
       );
     }
   } else {
@@ -624,7 +614,8 @@ export function verifySealedPackageIntegrity(pkgDir: string, manifest: PackageMa
         EXIT_IO_OR_CORRUPT,
         "CORRUPT_STORE_OUTPUT",
         `Package ${manifest.pkg_id} at ${pkgDir} out/ failed integrity check against manifest.outputs.`,
-        { pkgId: manifest.pkg_id, pkgDir },
+        { pkgId: manifest.pkg_id, pkgDir, differences: differingFiles(manifest.outputs, actualOutTree),
+          ...(manifest.identity.out_tree !== undefined ? { identityDifferences: differingFiles(manifest.identity.out_tree, actualOutTree) } : {}) },
       );
     }
     const checkPyPath = path.join(pkgDir, "check.py");
@@ -660,15 +651,19 @@ export function resolveReusablePackageRef(
   cwd: string,
   caseDir?: string,
   project?: string,
+  leases?: DisposableStack,
 ): CrossCasePackageMatch {
+  let selected: CrossCasePackageMatch | undefined;
   if (caseDir !== undefined && project === undefined) {
     try {
-      return locatePackageCase(resolvePkgRef(caseDir, pkgRef));
+      selected = locatePackageCase(resolvePkgRef(caseDir, pkgRef, undefined, leases));
     } catch (err) {
       if (!isMissingProjectPackageRef(err)) throw err;
     }
   }
-  return resolveAcrossReuseRoots(pkgRef, config, cwd, caseDir, project);
+  selected ??= resolveAcrossReuseRoots(pkgRef, config, cwd, caseDir, project, leases);
+  if (!isProjectPackageRef(pkgRef)) assertCompatiblePackageClosures([{ name: pkgRef, pkg: selected }], undefined, config.hostId, leases);
+  return selected;
 }
 
 function resolveAcrossReuseRoots(
@@ -677,28 +672,29 @@ function resolveAcrossReuseRoots(
   cwd: string,
   caseDir?: string,
   project?: string,
+  leases?: DisposableStack,
 ): CrossCasePackageMatch {
   const defaultRoot = resolveWorkdirsRoot(config, cwd);
   const caseRoot = caseDir === undefined ? undefined : path.resolve(caseDir, "..", "..");
   try {
-    return resolvePkgRefAcrossRoot(defaultRoot, pkgRef, project);
+    return resolvePkgRefAcrossRoot(defaultRoot, pkgRef, project, leases);
   } catch (err) {
     if (isMissingProjectPackageRef(err) && caseRoot !== undefined && caseRoot !== defaultRoot) {
-      return resolvePkgRefAcrossRoot(caseRoot, pkgRef, project);
+      return resolvePkgRefAcrossRoot(caseRoot, pkgRef, project, leases);
     }
     throw err;
   }
 }
 
-function resolveClosureTarget(input: CopyPackageClosureInput, targetCaseDir: string): CrossCasePackageMatch {
+function resolveClosureTarget(input: CopyPackageClosureInput, targetCaseDir: string, leases: DisposableStack): CrossCasePackageMatch {
   if (input.fromCaseOption !== undefined) {
     const fromCaseDir = resolveCaseDir(input.fromCaseOption, input.cwd);
-    return locatePackageCase(resolvePkgRef(fromCaseDir, input.pkgRef));
+    return locatePackageCase(resolvePkgRef(fromCaseDir, input.pkgRef, undefined, leases));
   }
   if (input.project === undefined && isProjectPackageRef(input.pkgRef)) {
-    return resolveReusablePackageRef(input.pkgRef, input.config, input.cwd, targetCaseDir);
+    return resolveReusablePackageRef(input.pkgRef, input.config, input.cwd, targetCaseDir, undefined, leases);
   }
-  return resolveAcrossReuseRoots(input.pkgRef, input.config, input.cwd, targetCaseDir, input.project);
+  return resolveAcrossReuseRoots(input.pkgRef, input.config, input.cwd, targetCaseDir, input.project, leases);
 }
 
 export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResult {
@@ -707,20 +703,19 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
   const targetStoreDir = path.join(targetCaseDir, "store");
   const targetWorkdirsRoot = path.resolve(targetCaseDir, "..", "..");
 
-  const targetMatch = resolveClosureTarget(input, targetCaseDir);
-  const topoOrder = walkPackageLineage([targetMatch], (caseDir, pkgId) => {
-    try {
-      return locatePackageCase(resolvePkgRef(caseDir, pkgId));
-    } catch (err) {
-      if (!(err instanceof WpkgError && err.code === "PKG_NOT_FOUND")) throw err;
-      return resolvePkgRefAcrossRoot(path.resolve(caseDir, "..", ".."), pkgId);
-    }
-  });
+  using sourceUses = new DisposableStack();
+  const targetMatch = resolveClosureTarget(input, targetCaseDir, sourceUses);
+  const inspection = assertCompatiblePackageClosures([{ name: input.pkgRef, pkg: targetMatch }], targetCaseDir, input.config.hostId, sourceUses);
+  const records = new Map<string, RecordEvidence>();
+  const { observedAt } = inspection;
 
   const allocate = createStoreDirAllocator(targetStoreDir);
   const destinationDigests = new Set<Sha256Prefixed>();
   const plan = [];
-  for (const { pkg: node } of topoOrder.values()) {
+  for (const { record, manifest: original, pinned: originPinned } of inspection.packages) {
+    if (record.caseDir !== targetMatch.caseDir) continue;
+    const { caseDir, pkgId, dirName, recordId, resultId } = record;
+    const node = { pkgId, caseDir, dirName, pkgDir: path.join(caseDir, "store", dirName), manifest: original };
     const alloc = allocate(node.manifest.meta.slug, node.pkgId);
     const reused = alloc.existingMatchPath !== undefined;
     const finalStoreDir = alloc.existingMatchPath ?? path.join(targetStoreDir, alloc.dirName);
@@ -728,40 +723,42 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
 
     const pkgDir = alloc.existingMatchPath ?? node.pkgDir;
     const manifest = pkgDir === node.pkgDir ? node.manifest : readStoreManifest(pkgDir);
-    let hydrationRoot: string | undefined;
-    if (manifest.identity.role === "source") {
-      hydrationRoot = reused ? targetWorkdirsRoot : path.resolve(node.caseDir, "..", "..");
-      assertRehydrationPaths(hydrationRoot, { pkgDir, manifest });
-      if (!reused) {
-        for (const output of manifest.outputs) destinationDigests.add(output.sha256);
-      }
+    if (!reused && manifest.identity.role === "source") {
+      for (const output of manifest.outputs) destinationDigests.add(output.sha256);
     }
-    plan.push({ node, pkgDir, manifest, hydrationRoot, reused, finalStoreDir, dirName: alloc.dirName });
+    const evidencePath = recordEvidencePath(targetCaseDir, alloc.dirName);
+    const destination = readRecordEvidence(evidencePath);
+    const evidence = originPinned || input.config.hostId !== undefined
+      ? { recordId, resultId, observedAt: record.observedAt, manifest: record.manifest } : undefined;
+    if (destination && destination.recordId !== evidence?.recordId) {
+      throw new WpkgError(EXIT_PRECONDITION, "RECORD_COPY_CONFLICT", `Recovery evidence already exists at ${evidencePath}.`, {
+        evidencePath, expected: destination.recordId, actual: evidence?.recordId ?? null,
+      });
+    }
+    if (evidence) records.set(node.pkgId, evidence);
+    plan.push({ node, manifest, reused, finalStoreDir, dirName: alloc.dirName,
+      evidencePath, evidence, pinned: destination !== undefined });
   }
   assertSourceCachePaths(targetWorkdirsRoot, destinationDigests);
 
-  // Keep the hydrated source and destination CAS bytes out of prune until
-  // each copy's staging links become visible in the destination Store.
-  const digestsByRoot = new Map([[targetWorkdirsRoot, destinationDigests]]);
-  for (const { manifest, hydrationRoot } of plan) {
-    if (hydrationRoot === undefined) continue;
-    let digests = digestsByRoot.get(hydrationRoot);
-    if (digests === undefined) digestsByRoot.set(hydrationRoot, digests = new Set());
-    for (const { sha256 } of manifest.outputs) digests.add(sha256);
+  // A different root has its own cache and may not yet have any corresponding Store entry.
+  if (path.resolve(targetMatch.caseDir, "..", "..") !== targetWorkdirsRoot) {
+    sourceUses.use(acquireBlobUseLease(targetWorkdirsRoot, input.cwd, destinationDigests));
   }
-  using sourceUses = new DisposableStack();
-  for (const [root, digests] of digestsByRoot) sourceUses.use(acquireBlobUseLease(root, input.cwd, digests));
 
   const packages: CaseCopyPackage[] = [];
   let copiedCount = 0;
   let reusedCount = 0;
 
-  for (const { node, pkgDir, manifest, hydrationRoot, reused, finalStoreDir, dirName } of plan) {
-    verifySealedPackageIntegrity(pkgDir, manifest);
-    if (hydrationRoot !== undefined) {
-      rehydratePackage(hydrationRoot, { pkgDir, manifest }, input.config, env);
-    }
+  inspection.assertStable();
+  for (const { manifest, missingSource, record } of inspection.packages) {
+    if (!missingSource) continue;
+    const pkgDir = path.join(record.caseDir, "store", record.dirName);
+    rehydratePackage(path.resolve(record.caseDir, "..", ".."), { pkgDir, manifest }, input.config, env);
+  }
+  for (const { node, manifest, reused, finalStoreDir, dirName, evidencePath, evidence, pinned } of plan) {
     if (reused) {
+      if (evidence && !pinned) installEvidence(evidencePath, evidence);
       reusedCount += 1;
       packages.push({
         pkgId: node.pkgId,
@@ -804,6 +801,19 @@ export function copyPackageClosure(input: CopyPackageClosureInput): CaseCopyResu
         copyDirectoryTree(sourceOutDir, stagingOutDir);
       }
 
+      verifySealedPackageIntegrity(stagingDir, manifest);
+      if (manifest.identity.role === "source") {
+        const actual = hashDirectoryTree(stagingOutDir, { regularFilesOnly: true });
+        if (!treesEqual(manifest.outputs, actual)) {
+          throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_STORE_OUTPUT", `Copied Source differs from ${node.pkgDir}.`,
+            { differences: differingFiles(manifest.outputs, actual) });
+        }
+      }
+      if (evidence) {
+        buildRecordEvidence(stagingDir, manifest, evidence.manifest.origin, records, observedAt, evidence);
+        // A crash may leave a receipt without bytes, but never visible bytes without their original binding.
+        if (!pinned) installEvidence(evidencePath, evidence);
+      }
       fs.renameSync(stagingDir, finalStoreDir);
     } catch (err) {
       removeTreeForce(stagingDir);

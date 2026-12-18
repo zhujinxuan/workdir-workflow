@@ -4,6 +4,17 @@ interface MarkdownHeading {
   readonly end: number;
 }
 
+export function markdownH1(title: string): string {
+  // A spaced run of literal hashes needs its own ATX closer.
+  return /(?:^|[\t ])#+$/.test(title) ? `# ${title} #` : `# ${title}`;
+}
+
+export function prependMarkdownH1(body: string, title: string): string {
+  const first = body.startsWith("\uFEFF") ? 1 : 0;
+  const newline = /\r\n|\n|\r/.exec(body)?.[0] ?? "\n";
+  return body.slice(0, first) + markdownH1(title) + newline + body.slice(first);
+}
+
 /** Find the first visible ATX or single-line Setext H1; offsets exclude the BOM and final line break. */
 export function findMarkdownH1(markdown: string): MarkdownHeading | undefined {
   const newline = /\r\n|\n|\r/g;

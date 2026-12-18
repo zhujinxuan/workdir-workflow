@@ -122,7 +122,7 @@ test("explicit registration lets a digest-only receiver read the sole archive ph
     const manifests = [];
     for (const name of ["one.jpg", "two.jpg"]) {
       writeFileSync(path.join(f.dir, name), PHOTO);
-      const command = ["pkg", "ingest", "photos", "--from", name, "--case", caseDir, "--local-only"];
+      const command = ["pkg", "ingest", "photos", "--from", name, "--case", caseDir];
       const result = IngestResultSchema.parse((await f.run(command)).data);
       expect(result.manifest.outputs).toEqual([{ path: name, sha256: `sha256:${HEX}`, size: 3 }]);
       expect(IngestResultSchema.parse((await f.run(command)).data).pkgId).toBe(result.pkgId);

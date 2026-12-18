@@ -4,6 +4,8 @@ description: Revise a Draft or seed a new Draft from a sealed Package
 
 # Revise a Package Recipe
 
+Revision creates new work. To retrieve a past result, [recover the original](../references/recipe.md#recover-the-original-or-run-a-new-experiment) instead. For a Build revision, [review replayability](../references/recipe.md#design-a-build-for-replay) even if only one parameter changes.
+
 1. Resolve the exact Case and target. For an active Draft, edit its Recipe in place and [run it again](workdir-run-draft.md). For a sealed Package, inspect the Package Manifest and the output you intend to change; use `bun-wpkg pkg trace "$pkg_ref"` if dependency scope is unclear.
 2. Seed a fresh Draft without touching the Store:
 

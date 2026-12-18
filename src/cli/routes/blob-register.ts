@@ -43,7 +43,7 @@ export function buildBlobRegisterCommand(runCommand: (ctx: WpkgContext, command:
         const result = await registerFspPhoto(requireBlobRemote(config.blobRemote), this.env, {
           backend: flags.backend, relPath: flags.relPath, blake3: flags.blake3, sha256: flags.sha256,
           ...(flags.ingest === undefined ? {} : {
-            ingest: { slug: flags.ingest, cwd: this.cwd, ...(flags.case === undefined ? {} : { caseOption: flags.case }) },
+            ingest: { config, slug: flags.ingest, cwd: this.cwd, ...(flags.case === undefined ? {} : { caseOption: flags.case }) },
           }),
         });
         const verb = result.status === "registered" ? "Registered" : "Already registered";

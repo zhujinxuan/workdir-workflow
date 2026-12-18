@@ -36,16 +36,23 @@ import {
   type SlotSetResult,
   type SlotSlug,
 } from "../schemas/delivery.ts";
+import type { DispatchBinding, DispatchFacts, ReportLink } from "../schemas/dispatch.ts";
+import { RecordInspection } from "./records.ts";
 import type { PackageManifest, Sha256Prefixed } from "../schemas/package.ts";
 import { assertArchiveSignature, publishOutboundArchive } from "./archive.ts";
 import { formatLocalDatePrefix } from "./case.ts";
+import { assertProjectAuthority } from "./config.ts";
+import { assertSlotRecovery, exactSelection, inspectSlot, publishSelection, type SlotSelection } from "./slot-sync.ts";
+import { bindingTarget } from "./record-project.ts";
+import { findCaseAncestor } from "./store-ref.ts";
 import { assertReplaceableSlot, installSlotGeneration, listSlotNames, readSlotSnapshot, repairSlotPointers, resolveSlotStorage, withCurrentSlotPublicationLock, withSlotWriter } from "./current-slot.ts";
 import { WpkgError } from "./exit.ts";
 import { withFileLock } from "./file-lock.ts";
 import { assertNotFrozenLegacy, isFrozenLegacyDir } from "./freeze.ts";
 import { computePackageHashesAndId, hashFileBytes, stripSha256Prefix } from "./hash.ts";
-import { assertNotRealPathConflict, createDirectoryLink, isDirectoryLink, readDirectoryLinkTarget, removeDirectoryLink, replaceDirectoryLink } from "./links.ts";
-import { findMarkdownH1 } from "./markdown-heading.ts";
+import { assertNotRealPathConflict, assertTargetDirExists, createDirectoryLink, isDirectoryLink, readDirectoryLinkTarget, removeDirectoryLink, replaceDirectoryLink } from "./links.ts";
+import { markdownH1, prependMarkdownH1 } from "./markdown-heading.ts";
+import { packageHeading, readRecordEvidence, recordEvidencePath } from "./record-evidence.ts";
 import { pathContains, relativeWithin } from "./path-containment.ts";
 import { analyzeSlotConsistency, preferredConsistencyCopy, type SlotConsistencyFinding, type SlotConsistencyRoot } from "./slot-consistency.ts";
 import {
@@ -331,6 +338,7 @@ function updateDelivery<T extends { readonly delivery: DeliveryYaml; readonly ro
 export interface DeliverBuildInput {
   readonly pkgRef: string;
   readonly slug: string;
+  readonly initialSend?: { resolved: ResolvedPackageRef; dispatch: DeliveryDispatch; lateReport?: DeliveryYaml["late_report"] };
   readonly projectOption?: string;
   readonly title?: string;
   readonly cwd: string;
@@ -354,7 +362,7 @@ export function deliverBuild(input: DeliverBuildInput): DeliverResult {
     );
   }
 
-  const resolved = resolveProjectPkgRef(projectDir, input.pkgRef);
+  const resolved = input.initialSend?.resolved ?? resolveProjectPkgRef(projectDir, input.pkgRef, undefined, assertTargetDirExists);
   if (resolved.manifest.identity.role !== "build") {
     throw new WpkgError(
       EXIT_USAGE_OR_FREEZE,
@@ -366,7 +374,7 @@ export function deliverBuild(input: DeliverBuildInput): DeliverResult {
 
   const deliveriesDir = path.join(projectDir, "deliveries");
   const deliveryDir = path.join(deliveriesDir, folderName);
-  if (fs.existsSync(deliveryDir)) {
+  if (fs.lstatSync(deliveryDir, { throwIfNoEntry: false })) {
     throw new WpkgError(
       EXIT_PRECONDITION,
       "DELIVERY_ALREADY_EXISTS",
@@ -380,6 +388,12 @@ export function deliverBuild(input: DeliverBuildInput): DeliverResult {
   const deliveryYamlPath = path.join(deliveryDir, "delivery.yaml");
   assertNotFrozenLegacy([deliveryYamlPath, deliverableLink, targetOutDir], input.cwd);
 
+  let recordId = input.initialSend?.dispatch.build?.recordId;
+  if (!recordId && input.config.projectSync) {
+    const inspection = new RecordInspection(input.config.hostId!);
+    recordId = inspection.inspect(path.resolve(resolved.pkgDir, "../.."), resolved.pkgId, [folderName], resolved.dirName).recordId;
+    inspection.assertStable();
+  }
   const trimmedTitle = input.title?.trim();
   const deliveryData = DeliveryYamlSchema.parse({
     schema: "workdir-delivery/v5",
@@ -387,27 +401,26 @@ export function deliverBuild(input: DeliverBuildInput): DeliverResult {
     created_at: now.toISOString(),
     build: {
       pkg_id: resolved.pkgId,
+      ...(recordId ? { record_id: recordId } : {}),
       relpath: toPosixRelPath(deliveryDir, targetOutDir),
     },
     verifications: [],
-    dispatches: [],
+    dispatches: input.initialSend ? [input.initialSend.dispatch] : [],
+    ...(input.initialSend?.lateReport ? { late_report: input.initialSend.lateReport } : {}),
   });
 
-  fs.mkdirSync(deliveryDir, { recursive: true });
+  // A new version and its first Dispatch must become visible together.
+  fs.mkdirSync(deliveriesDir, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(deliveriesDir, ".staging-"));
   let linkResult: { readonly kind: "symlink" | "junction"; readonly usedFallback: boolean };
   try {
-    linkResult = createDirectoryLink(targetOutDir, deliverableLink, {
+    linkResult = createDirectoryLink(targetOutDir, path.join(stage, "deliverable"), {
       ...(input.env !== undefined ? { env: input.env } : {}),
     });
-    writeYamlAtomic(deliveryYamlPath, deliveryData);
+    writeYamlAtomic(path.join(stage, "delivery.yaml"), deliveryData);
+    fs.renameSync(stage, deliveryDir);
   } catch (err) {
-    try {
-      if (fs.existsSync(deliveryDir)) {
-        fs.rmSync(deliveryDir, { recursive: true, force: true });
-      }
-    } catch {
-      // ignore cleanup error
-    }
+    fs.rmSync(stage, { recursive: true, force: true });
     throw err;
   }
 
@@ -440,7 +453,7 @@ export function attachVerify(input: AttachVerifyInput): AttachVerifyResult {
   const deliveryDir = path.join(projectDir, "deliveries", folderName);
   const deliveryYamlPath = path.join(deliveryDir, "delivery.yaml");
 
-  const resolved = resolveProjectPkgRef(projectDir, input.verifyPkgRef);
+  const resolved = resolveProjectPkgRef(projectDir, input.verifyPkgRef, undefined, assertTargetDirExists);
   if (resolved.manifest.identity.role !== "verify") {
     throw new WpkgError(
       EXIT_USAGE_OR_FREEZE,
@@ -467,6 +480,12 @@ export function attachVerify(input: AttachVerifyInput): AttachVerifyResult {
         { folderName, verificationName },
       );
     }
+    let recordId: string | undefined;
+    if (input.config.projectSync) {
+      const inspection = new RecordInspection(input.config.hostId!);
+      recordId = inspection.inspect(path.resolve(resolved.pkgDir, "../.."), resolved.pkgId, [folderName, verificationName], resolved.dirName).recordId;
+      inspection.assertStable();
+    }
     const delivery = DeliveryYamlSchema.parse({
       ...existing,
       verifications: [
@@ -474,6 +493,7 @@ export function attachVerify(input: AttachVerifyInput): AttachVerifyResult {
         {
           name: verificationName,
           pkg_id: resolved.pkgId,
+          ...(recordId ? { record_id: recordId } : {}),
           relpath: toPosixRelPath(deliveryDir, targetOutDir),
           attached_at: (input.now ?? new Date()).toISOString(),
         },
@@ -597,7 +617,7 @@ function findRecordedBundle(
   return undefined;
 }
 
-function readDispatchBundle(bundle: string, candidate: string) {
+export function readDispatchBundle(bundle: string, candidate: string) {
   const before = fs.statSync(candidate, { bigint: true, throwIfNoEntry: false });
   if (!before?.isFile()) {
     throw new WpkgError(
@@ -618,10 +638,11 @@ function readDispatchBundle(bundle: string, candidate: string) {
 
 export interface RecordDispatchInput {
   readonly deliveryFolder: string;
-  readonly channel: string;
-  readonly recipient: string;
-  readonly operator: string;
-  readonly note?: string;
+  readonly facts: DispatchFacts;
+  readonly build?: DispatchBinding;
+  readonly expectedBuild?: DeliveryYaml["build"];
+  readonly report?: ReportLink;
+  readonly mergeId?: string;
   readonly bundle?: string;
   readonly includeVerify?: boolean;
   readonly projectOption?: string;
@@ -637,11 +658,6 @@ export function recordDispatch(input: RecordDispatchInput): DispatchResult {
   const deliveryYamlPath = path.join(deliveryDir, "delivery.yaml");
   assertNotFrozenLegacy([deliveryYamlPath], input.cwd);
 
-  const channel = assertNonEmptyTrimmed(input.channel, "channel");
-  const recipient = assertNonEmptyTrimmed(input.recipient, "recipient");
-  const operator = assertNonEmptyTrimmed(input.operator, "operator");
-  const note = input.note !== undefined ? input.note.trim() : undefined;
-
   if (input.bundle === undefined && input.includeVerify === true) {
     throw new WpkgError(EXIT_USAGE_OR_FREEZE, "INVALID_USAGE", "--include-verify requires --bundle.");
   }
@@ -655,6 +671,18 @@ export function recordDispatch(input: RecordDispatchInput): DispatchResult {
   const includedVerify = input.includeVerify === true;
   const recorded = updateDelivery(deliveryYamlPath, input.cwd, (existing) => {
     assertDeliverySendable(existing, folderName);
+    const expected = input.expectedBuild;
+    if (expected && (existing.build.pkg_id !== expected.pkg_id || existing.build.relpath !== expected.relpath ||
+        existing.build.record_id !== expected.record_id)) {
+      throw new WpkgError(EXIT_PRECONDITION, "DISPATCH_BINDING_CHANGED", "Delivery binding changed during verification.");
+    }
+    if (input.mergeId && input.report) {
+      const prior = existing.dispatches.find(item => item.id === input.mergeId);
+      if (!prior) throw new WpkgError(EXIT_PRECONDITION, "DISPATCH_NOT_FOUND", "The selected Dispatch no longer exists.");
+      const dispatch = { ...prior, reports: [...(prior.reports ?? []), input.report] };
+      return { dispatch, delivery: DeliveryYamlSchema.parse({ ...existing,
+        dispatches: existing.dispatches.map(item => item === prior ? dispatch : item) }) };
+    }
     let bundleFacts = {};
     if (input.bundle !== undefined && bundlePath !== undefined) {
       const { bundleAbsPath, sha256 } = readDispatchBundle(input.bundle, bundlePath);
@@ -671,23 +699,27 @@ export function recordDispatch(input: RecordDispatchInput): DispatchResult {
       }
       const relative = relativeWithin(fs.realpathSync.native(deliveryDir), bundleAbsPath);
       bundleFacts = {
+        archive: { name: path.basename(bundleAbsPath), sha256 },
         bundle_file: relative?.split(path.sep).join("/") ?? bundleAbsPath,
         bundle_sha256: sha256,
-        included_verify: includedVerify,
+        ...(!input.config.projectSync || includedVerify || input.facts.verify !== undefined ? { included_verify: includedVerify } : {}),
       };
     }
     const dispatch = DeliveryDispatchSchema.parse({
       id: nextDispatchId(existing.dispatches),
-      sent_at: (input.now ?? new Date()).toISOString(),
-      channel,
-      recipient,
-      operator,
-      ...(note ? { note } : {}),
+      ...input.facts,
+      recorded_at: (input.now ?? new Date()).toISOString(),
+      ...(input.report ? { reports: [input.report] } : {}),
+      ...(input.build ? { build: input.build } : {}),
       ...bundleFacts,
     });
     return {
       dispatch,
-      delivery: DeliveryYamlSchema.parse({ ...existing, dispatches: [...existing.dispatches, dispatch] }),
+      delivery: DeliveryYamlSchema.parse({
+        ...existing,
+        build: input.build ? { ...existing.build, record_id: input.build.recordId } : existing.build,
+        dispatches: [...existing.dispatches, dispatch],
+      }),
     };
   });
   return DispatchResultSchema.parse({ projectDir, folderName, deliveryDir, ...recorded });
@@ -776,6 +808,18 @@ export function packDelivery(input: PackDeliveryInput): PackDeliveryResult {
         `Archive destination "${requested}" is retained in the send ledger. Choose a new --dest.`,
         { dest: requested, dispatchId: prior.id },
       );
+    }
+    if (input.config.projectSync || existing.build.record_id || (includeVerify && existing.verifications.some(v => v.record_id))) {
+      const inspection = RecordInspection.forUse(input.config.hostId);
+      const check = (binding: DeliveryYaml["build"], verificationName?: string) => {
+        bindingTarget(projectDir, {
+          kind: verificationName ? "verify" : "delivery", name: verificationName ?? folderName, generation: folderName,
+          base: deliveryDir, relpath: binding.relpath, pkgId: binding.pkg_id, recordId: binding.record_id, group: `delivery:${folderName}`,
+        }, inspection);
+      };
+      check(existing.build);
+      if (includeVerify) for (const verify of existing.verifications) check(verify, verify.name);
+      inspection.assertStable();
     }
     const trees = sources.map((source) => packSource(deliveryYamlPath, source));
     if (includeVerify && trees.length === 1) {
@@ -890,6 +934,10 @@ function verifyLinkTargetParity(
 }
 
 interface RepairLinkPlan {
+  readonly generation: string;
+  readonly name: string;
+  readonly relpath: string;
+  readonly recordId?: string | undefined;
   readonly sourceType: "delivery-build" | "delivery-verify" | "current-slot";
   readonly sourceFile: string;
   readonly linkPath: string;
@@ -898,15 +946,35 @@ interface RepairLinkPlan {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
-function repairSingleLink(options: RepairLinkPlan): RepairLinkItem {
-  verifyLinkTargetParity(options.targetOutDir, options.pkgId, options.sourceFile);
-
-  let existingStat: fs.Stats | undefined;
-  try {
-    existingStat = fs.lstatSync(options.linkPath);
-  } catch {
-    existingStat = undefined;
+function repairSingleLink(project: string, config: WpkgConfig, options: RepairLinkPlan): RepairLinkItem {
+  const { name, generation, pkgId, relpath, sourceType, linkPath, targetOutDir } = options;
+  const kind = sourceType === "current-slot" ? "current" : sourceType === "delivery-build" ? "delivery" : "verify";
+  const base = kind === "current" ? path.join(project, "registry", "current", name) : path.dirname(options.sourceFile);
+  const parts = relativeWithin(project, targetOutDir)?.split(path.sep);
+  if (parts?.length !== 4 || parts[1] !== "store" || parts[3] !== "out" || toPosixRelPath(base, targetOutDir) !== relpath) {
+    throw new WpkgError(EXIT_PRECONDITION, "LINK_LOCATION_INVALID", `Not a canonical local Store target: ${relpath}.`, { linkPath });
   }
+  let parent = project;
+  for (const part of parts.slice(0, -1)) {
+    parent = path.join(parent, part);
+    if (!fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new WpkgError(EXIT_PRECONDITION, "LINK_LOCATION_INVALID", `Missing or linked Store directory: ${parent}.`, { linkPath });
+    }
+  }
+  if (!fs.lstatSync(path.join(parent, "manifest.json"), { throwIfNoEntry: false })?.isFile()) {
+    throw new WpkgError(EXIT_PRECONDITION, "LINK_LOCATION_INVALID", `Missing ordinary manifest at ${parent}.`, { linkPath });
+  }
+  verifyLinkTargetParity(targetOutDir, pkgId, options.sourceFile);
+  const inspection = RecordInspection.forUse(config.hostId);
+  const { pinned, record } = bindingTarget(project, {
+    kind, name, generation, pkgId, relpath, base, recordId: options.recordId, group: kind === "current" ? `current:${name}` : `delivery:${generation}`,
+  }, inspection);
+  assertSlotRecovery(inspection, new Set([record]), config, options.env ?? process.env);
+  inspection.assertStable();
+  if (config.projectSync && !pinned && !options.recordId) {
+    throw new WpkgError(EXIT_PRECONDITION, "LINK_BINDING_UNPROVEN", `Verify the exact project binding before repairing ${linkPath}.`, { linkPath });
+  }
+  const existingStat = fs.lstatSync(linkPath, { throwIfNoEntry: false });
 
   if (existingStat === undefined) {
     const created = createDirectoryLink(options.targetOutDir, options.linkPath, {
@@ -976,10 +1044,20 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
   const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
   const items: RepairLinkItem[] = [];
   const deliveryRepairs: RepairLinkPlan[] = [];
+  const failures: WpkgError[] = [];
+  function attempt(entry: string, run: () => void) {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof WpkgError && error.exitCode === EXIT_USAGE_OR_FREEZE) throw error;
+      failures.push(error instanceof WpkgError ? error : new WpkgError(EXIT_IO_OR_CORRUPT, "LINK_REPAIR_FAILED",
+        `Cannot repair ${entry}: ${error instanceof Error ? error.message : String(error)}`, { entry }));
+    }
+  }
 
   const deliveriesDir = path.join(projectDir, "deliveries");
   assertNotFrozenLegacy([deliveriesDir], input.cwd);
-  if (isDirectory(deliveriesDir)) {
+  if (fs.lstatSync(deliveriesDir, { throwIfNoEntry: false })?.isDirectory()) {
     const entries = fs.readdirSync(deliveriesDir, { withFileTypes: true });
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
@@ -992,11 +1070,15 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
         continue;
       }
       assertNotFrozenLegacy([deliveryYamlPath], input.cwd);
+      if (!fs.lstatSync(deliveryYamlPath).isFile()) {
+        failures.push(new WpkgError(EXIT_PRECONDITION, "LINK_BINDING_UNPROVEN", `Not an ordinary Delivery record: ${deliveryYamlPath}.`));
+        continue;
+      }
       const delivery = readDeliveryYaml(deliveryYamlPath);
-
       const buildTarget = path.resolve(deliveryDir, delivery.build.relpath);
       deliveryRepairs.push({
         sourceType: "delivery-build",
+        generation: entry.name, name: entry.name, relpath: delivery.build.relpath, recordId: delivery.build.record_id,
         sourceFile: deliveryYamlPath,
         linkPath: path.join(deliveryDir, "deliverable"),
         targetOutDir: buildTarget,
@@ -1007,11 +1089,15 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
       for (const verification of delivery.verifications) {
         const name = normalizeSingleFolderName(verification.name, "INVALID_VERIFICATION_NAME", "verification name");
         const vLinkPath = path.join(deliveryDir, "verification", name);
-        const fromDelivery = path.resolve(deliveryDir, verification.relpath);
-        const fromLinkParent = path.resolve(path.dirname(vLinkPath), verification.relpath);
-        const vTarget = isDirectory(fromDelivery) ? fromDelivery : fromLinkParent;
+        const container = fs.lstatSync(path.dirname(vLinkPath), { throwIfNoEntry: false });
+        if (container && !container.isDirectory()) {
+          failures.push(new WpkgError(EXIT_PRECONDITION, "REAL_PATH_CONFLICT", `Refused linked or occupied verification directory: ${path.dirname(vLinkPath)}.`));
+          continue;
+        }
+        const vTarget = path.resolve(deliveryDir, verification.relpath);
         deliveryRepairs.push({
           sourceType: "delivery-verify",
+          generation: entry.name, name, relpath: verification.relpath, recordId: verification.record_id,
           sourceFile: deliveryYamlPath,
           linkPath: vLinkPath,
           targetOutDir: vTarget,
@@ -1030,27 +1116,31 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
   const slots: string[] = [];
   for (const name of listSlotNames(currentDir, true)) {
     const slotDir = path.join(currentDir, name);
-    const storage = resolveSlotStorage(slotDir);
-    if (storage === undefined) {
-      throw new WpkgError(EXIT_PRECONDITION, "SLOT_RECOVERY_UNPROVEN", `Cannot repair '${slotDir}': no exact committed generation is established. Leave existing files untouched.`, { slotDir });
-    }
-    if (storage.kind === "managed") assertReplaceableSlot(slotDir, storage);
-    const record = path.join(storage.dir, "slot.yaml");
-    assertNotFrozenLegacy([record], input.cwd);
-    const snapshot = readSlotSnapshot(slotDir, storage);
-    if (snapshot === undefined) continue;
-    const target = path.resolve(slotDir, snapshot.slotData.pkg_relpath);
-    assertNotFrozenLegacy([target, path.join(path.dirname(target), "manifest.json")], input.cwd);
-    slots.push(slotDir);
+    attempt(slotDir, () => {
+      const storage = resolveSlotStorage(slotDir);
+      if (storage === undefined) {
+        throw new WpkgError(EXIT_PRECONDITION, "SLOT_RECOVERY_UNPROVEN", `Cannot repair '${slotDir}': no exact committed generation is established. Leave existing files untouched.`, { slotDir });
+      }
+      if (storage.kind === "managed") assertReplaceableSlot(slotDir, storage);
+      const record = path.join(storage.dir, "slot.yaml");
+      assertNotFrozenLegacy([record], input.cwd);
+      const snapshot = readSlotSnapshot(slotDir, storage);
+      if (!snapshot) throw new WpkgError(EXIT_PRECONDITION, "REAL_PATH_CONFLICT", `Refused ordinary directory at ${slotDir}.`, { slotDir });
+      const target = path.resolve(slotDir, snapshot.slotData.pkg_relpath);
+      assertNotFrozenLegacy([target, path.join(path.dirname(target), "manifest.json")], input.cwd);
+      slots.push(slotDir);
+    });
   }
-  for (const repair of deliveryRepairs) items.push(repairSingleLink(repair));
+  for (const repair of deliveryRepairs) {
+    attempt(repair.linkPath, () => items.push(repairSingleLink(projectDir, input.config, repair)));
+  }
 
   const options = input.env === undefined ? {} : { env: input.env };
   const workdirsRoot = path.dirname(fs.realpathSync(projectDir));
-  for (const slotDir of slots) {
+  for (const slotDir of slots) attempt(slotDir, () => {
     const item = withSlotWriter(slotDir, input.cwd, () => {
       const snapshot = readSlotSnapshot(slotDir);
-      if (snapshot === undefined) return undefined;
+      if (!snapshot) throw new WpkgError(EXIT_PRECONDITION, "SLOT_RECOVERY_UNPROVEN", `Lost active generation for ${slotDir}.`, { slotDir });
       const { storage, slotData } = snapshot;
       if (storage.kind === "managed") assertReplaceableSlot(slotDir, storage);
       const visibleMissing = fs.lstatSync(slotDir, { throwIfNoEntry: false }) === undefined;
@@ -1058,8 +1148,9 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
       const linkPath = path.join(storage.dir, "out");
       const targetOutDir = path.resolve(slotDir, slotData.pkg_relpath);
       assertNotFrozenLegacy([sourceFile, targetOutDir], input.cwd);
-      const repaired = repairSingleLink({
-        sourceType: "current-slot", sourceFile, linkPath, targetOutDir, pkgId: slotData.pkg_id, ...options,
+      const repaired = repairSingleLink(projectDir, input.config, {
+        name: slotData.slot, generation: storage.kind === "managed" ? path.basename(storage.dir) : slotData.updated_at,
+        relpath: slotData.pkg_relpath, sourceType: "current-slot", sourceFile, linkPath, targetOutDir, pkgId: slotData.pkg_id, ...options,
       });
       const rebuiltPointer = withCurrentSlotPublicationLock(workdirsRoot, input.cwd, () =>
         repairSlotPointers(slotDir, storage, options));
@@ -1071,7 +1162,13 @@ export function repairProjectLinks(input: RepairProjectLinksInput): RepairLinksR
         action,
       };
     });
-    if (item !== undefined) items.push(item);
+    items.push(item);
+  });
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) {
+    throw new WpkgError(EXIT_PRECONDITION, "LINK_REPAIR_BLOCKED", `${failures.length} entries could not be repaired. Other entries were checked independently.`, {
+      items, failures: failures.map(({ code, message }) => ({ code, message })),
+    });
   }
 
   let createdCount = 0;
@@ -1114,12 +1211,7 @@ function readBoundSlotPackage(projectDir: string, slot: string): ResolvedPackage
   if (storage === undefined) return undefined;
   const snapshot = readSlotSnapshot(slotDir, storage);
   if (snapshot === undefined) return undefined;
-  const { pkg_id: pkgId, pkg_relpath: relpath } = snapshot.slotData;
-  const target = path.resolve(slotDir, relpath);
-  const pkgDir = path.dirname(target);
-  assertNotFrozenLegacy([target, path.join(pkgDir, "manifest.json")], projectDir);
-  const manifest = verifyLinkTargetParity(target, pkgId, record);
-  return { pkgId, pkgDir, dirName: path.basename(pkgDir), manifest };
+  return resolveProjectPkgRef(projectDir, `current:${slot}`);
 }
 
 function requireBoundSlotPackage(projectDir: string, slot: string): ResolvedPackageRef {
@@ -1128,21 +1220,20 @@ function requireBoundSlotPackage(projectDir: string, slot: string): ResolvedPack
   throw new WpkgError(EXIT_PRECONDITION, "SLOT_NOT_FOUND", `Current Slot "${slot}" is not set.`, { slot, projectDir });
 }
 
-function resolveSlotPackageRef(projectDir: string, ref: string): ResolvedPackageRef {
+function resolveSlotPackageRef(projectDir: string, ref: string, cwd: string): ResolvedPackageRef {
   if (ref.startsWith("current:")) {
     return requireBoundSlotPackage(projectDir, parseSlotName(ref.slice("current:".length)));
   }
-  return resolveProjectPkgRef(projectDir, ref);
+  return resolveProjectPkgRef(projectDir, ref, findCaseAncestor(cwd));
 }
 
 function activeSlotRoots(projectDir: string, excluding?: string): ProjectSlotRoot[] {
   const currentDir = path.join(projectDir, "registry", "current");
   assertNotFrozenLegacy([currentDir], projectDir);
   const roots: ProjectSlotRoot[] = [];
-  for (const name of listSlotNames(currentDir)) {
+  for (const name of listSlotNames(currentDir, true)) {
     if (name === excluding) continue;
-    const pkg = readBoundSlotPackage(projectDir, name);
-    if (pkg !== undefined) roots.push(slotRoot(name, pkg));
+    roots.push(slotRoot(name, requireBoundSlotPackage(projectDir, name)));
   }
   return roots;
 }
@@ -1237,7 +1328,7 @@ export function checkCurrentSlots(input: CheckCurrentSlotsInput): SlotCheckResul
   const selected = input.refs.map(ref => {
     const namedSlot = SlotSlugSchema.safeParse(ref);
     const pkg = (namedSlot.success ? readBoundSlotPackage(projectDir, namedSlot.data) : undefined)
-      ?? resolveSlotPackageRef(projectDir, ref);
+      ?? resolveSlotPackageRef(projectDir, ref, input.cwd);
     return slotRoot(slot !== undefined && input.refs.length === 1 ? slot : ref, pkg);
   });
   if (slot !== undefined && selected.length === 0) selected.push(slotRoot(slot, requireBoundSlotPackage(projectDir, slot)));
@@ -1321,12 +1412,13 @@ function assertActiveSlotGenerationsNotFrozen(currentDir: string, cwd: string): 
 }
 
 export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
+  assertProjectAuthority(input.config);
   const { slot, note } = validateCurrentSlotSelection(input.slot, input.note);
   const reason = slotOverrideReason(input);
   const projectDir = resolveProjectDir(input.projectOption, input.cwd, input.config);
   let selectCandidate: SealSlotCandidate;
   if (input.seal === undefined) {
-    const resolved = resolveSlotPackageRef(projectDir, input.pkgRef);
+    const resolved = resolveSlotPackageRef(projectDir, input.pkgRef, input.cwd);
     assertSlotCandidateWritable(slot, resolved, input.cwd, input.pkgRef);
     selectCandidate = () => resolved;
   } else {
@@ -1385,10 +1477,33 @@ export function setCurrentSlot(input: SetCurrentSlotInput): SlotSetResult {
     });
     const options = input.env === undefined ? {} : { env: input.env };
     const workdirsRoot = path.dirname(fs.realpathSync(projectDir));
-    const link = withCurrentSlotPublicationLock(workdirsRoot, input.cwd, () =>
-      installSlotGeneration(slotDir, previous, slotData, targetOutDir, options));
+    let selection: SlotSelection | undefined;
+    const link = installSlotGeneration(slotDir, previous, slotData, targetOutDir, options, {
+      workdirsRoot, cwd: input.cwd,
+      beforeActivation(generation) {
+        if (input.config.hostId) {
+          const prepared = exactSelection(projectDir, input.config, input.env ?? process.env, { generation, slotData });
+          selection = prepared.selection;
+          return prepared.recheck;
+        }
+        const inspection = RecordInspection.forUse();
+        const { record } = inspectSlot(projectDir, { generation, slotData }, inspection);
+        const recheck = assertSlotRecovery(inspection, new Set([record]), input.config, input.env ?? process.env);
+        inspection.assertStable();
+        return recheck;
+      },
+    });
+    // Only the local pointer switch commits a choice. NAS errors are a
+    // separate result and cannot undo or obscure the successful promotion.
+    const sync = input.config.projectSync && selection
+      ? publishSelection(projectDir, input.config.projectSync, selection, slot) : undefined;
+    const recordId = selection?.slots.find(item => item.slotData.slot === slot)?.recordId;
     return SlotSetResultSchema.parse({
       projectDir, slot, slotDir, slotYamlPath, outLink, linkKind: link.kind, usedFallback: link.usedFallback, slotData,
+      localEffective: true,
+      ...(recordId !== undefined ? { recordId } : {}),
+      ...(sync !== undefined ? { sync } : {}),
+      ...(findings.length ? { findings } : {}),
     });
   }));
 }
@@ -1415,11 +1530,13 @@ export function listCurrentSlots(input: ListCurrentSlotsInput): SlotListResult {
       const targetOutDir = path.resolve(slotDir, slotData.pkg_relpath);
       let linkHealthy = false;
       try {
-        linkHealthy =
-          !storage.needsRepair &&
-          isDirectoryLink(pinnedOut) &&
-          isDirectory(targetOutDir) &&
-          path.relative(fs.realpathSync(pinnedOut), fs.realpathSync(targetOutDir)) === "";
+        if (!storage.needsRepair && isDirectoryLink(pinnedOut)) {
+          const written = readDirectoryLinkTarget(pinnedOut);
+          const parts = relativeWithin(projectDir, targetOutDir)?.split(path.sep);
+          linkHealthy = parts?.length === 4 && parts[1] === "store" && parts[3] === "out" &&
+            path.relative(path.resolve(storage.dir, written), targetOutDir) === "" &&
+            parts.every((_, index) => fs.lstatSync(path.join(projectDir, ...parts.slice(0, index + 1)), { throwIfNoEntry: false })?.isDirectory());
+        }
       } catch {
         linkHealthy = false;
       }
@@ -1440,18 +1557,13 @@ export function listCurrentSlots(input: ListCurrentSlotsInput): SlotListResult {
 }
 
 function updateReadmeH1(readmePath: string, title: string): void {
-  // A title ending in spaced hashes needs its own ATX closer so the title's hashes are literal.
-  const heading = /(?:^|[\t ])#+$/.test(title) ? `# ${title} #` : `# ${title}`;
-  const raw = fs.existsSync(readmePath) ? fs.readFileSync(readmePath, "utf8") : "";
-  const existing = findMarkdownH1(raw);
-  let output: string;
-  if (existing !== undefined) {
-    output = raw.slice(0, existing.start) + heading + raw.slice(existing.end);
-  } else {
-    const first = raw.startsWith("\uFEFF") ? 1 : 0;
-    const newline = /\r\n|\n|\r/.exec(raw)?.[0] ?? "\n";
-    output = raw.slice(0, first) + heading + newline + raw.slice(first);
-  }
+  const bytes = fs.existsSync(readmePath) ? fs.readFileSync(readmePath) : undefined;
+  const raw = bytes?.toString("utf8") ?? "";
+  const pkgDir = path.dirname(readmePath);
+  const prior = bytes && readRecordEvidence(recordEvidencePath(path.dirname(path.dirname(pkgDir)), path.basename(pkgDir)));
+  const existing = bytes && packageHeading(bytes, prior?.manifest.files.find(entry => entry.path === "README.md"), raw);
+  const output = existing ? raw.slice(0, existing.start) + markdownH1(title) + raw.slice(existing.end)
+    : prependMarkdownH1(raw, title);
   fs.writeFileSync(readmePath, output, "utf8");
 }
 

@@ -192,8 +192,7 @@ function closureFreezeFixture() {
   fs.writeFileSync(path.join(rawLast, "nested", "last.txt"), "last Source bytes");
   const first = ingestSource(origin, "first", rawFirst, config, tmp);
   const last = ingestSource(origin, "last", rawLast, config, tmp);
-  hdd.seed(first);
-  hdd.seed(last);
+  cli(hdd.options, config, "blob", "push", origin);
   const recipe = {
     caseDir: origin,
     slug: "closure",
@@ -547,7 +546,7 @@ describe("Ticket 06: Closure Copy, Seeding, Auto-Pull, Depth, Diff & Trace", () 
     const payload = "exact source bytes\n";
     fs.writeFileSync(raw, payload);
     const source = ingestSource(origin, "hydrate-me", raw, config, tmp, { WPKG_MIRROR_SCAN_DIRS: "" });
-    hdd.seed(source);
+    cli(hdd.options, config, "blob", "push", origin);
     const mounted = path.join(mount, "wpkg-blobs", path.relative(path.join(root, ".wpkg-blobs"), blobPath(root, source.manifest)));
     fs.mkdirSync(path.dirname(mounted), { recursive: true });
     fs.copyFileSync(raw, mounted);

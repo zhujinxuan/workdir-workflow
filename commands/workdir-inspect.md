@@ -4,6 +4,19 @@ description: Inspect Case Store health, lineage, or Project integrity without wr
 
 # Inspect production
 
+## Establish a portable v5 baseline (writes evidence)
+
+Use this **only for onboarding**, not a read-only inspection. Configure a stable `hostId` (for example `asus`) in the local config. First identify the entire affected root and any in-flight operations. Stop old writers, drain old mount writebacks, then reconcile the affected objects directly against the storage service, bypassing the mount. If no writes were ever queued, document how you established that. Stop the root cutover if scope is uncertain, work remains or the baseline changes. Preserve both observations and reconcile before retrying.
+
+```bash
+bun-wpkg pkg verify "$pkg_ref" --case "$case_dir" \
+  --writers-stopped --writeback-drained --direct-verified --json
+```
+
+These flags attest to checks you performed; they do not stop processes, flush a mount or contact storage for you. Keep `evidencePath` and the upstream records with the Case, outside the Store. Record the observation time, exact Package and Record IDs and checked references. This establishes the binding observed now, not proof of earlier history or remote publication. Investigate each reported chain in its original Case; never substitute another copy by ID. Leave frozen paths out of scope.
+
+## Inspect without writes
+
 1. Use the narrowest relevant scope:
 
    ```bash

@@ -159,7 +159,7 @@ test("a backfill enqueued during prune read-back protects both cache and sealed 
     const env = { WPKG_MIRROR_SCAN_DIRS: "" };
     const created = await fixture.run(["case", "new", "source", "--project", "test"], env);
     const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
-    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", source, "--case", caseDir, "--local-only"], env);
+    const ingested = await fixture.run(["pkg", "ingest", "source", "--from", source, "--case", caseDir], env);
     const { storeDir } = z.object({ storeDir: z.string() }).parse(ingested.envelope.data);
     const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
     const sealed = path.join(storeDir, "out", "source.bin");
@@ -314,7 +314,7 @@ test("a completed upload receipt never substitutes for fresh prune evidence or p
     const env = { WPKG_MIRROR_SCAN_DIRS: "" };
     const source = putFile(fixture.dir, "source.bin", BYTES);
     const { caseDir } = CaseNewResultSchema.parse((await fixture.run(["case", "new", "source", "--project", "test"], env)).envelope.data);
-    const ingest = await fixture.run(["pkg", "ingest", "source", "--from", source, "--case", caseDir, "--local-only"], env);
+    const ingest = await fixture.run(["pkg", "ingest", "source", "--from", source, "--case", caseDir], env);
     const { storeDir } = z.object({ storeDir: z.string() }).parse(ingest.envelope.data);
     const cached = path.join(fixture.config.defaultRoot, ".wpkg-blobs", BLOB_PATH);
     const sealed = path.join(storeDir, "out", "source.bin");
@@ -474,10 +474,10 @@ test("ordinary ingest, reuse, and push never use configured RustFS write credent
     const { caseDir } = CaseNewResultSchema.parse(created.envelope.data);
     const ingest = ["pkg", "ingest", "photo", "--from", source, "--case", caseDir];
     expect((await fixture.run(ingest, env)).envelope).toMatchObject({
-      ok: true, data: { status: "ingested", mirrorSync: { copiedCount: 0 } },
+      ok: true, data: { status: "ingested" },
     });
     expect((await fixture.run(ingest, env)).envelope).toMatchObject({
-      ok: true, data: { status: "reused", mirrorSync: { copiedCount: 0 } },
+      ok: true, data: { status: "reused" },
     });
     expect((await fixture.run(["blob", "push", caseDir], env)).envelope).toMatchObject({
       ok: false, exitCode: 3, error: { code: "MIRROR_OFFLINE" },

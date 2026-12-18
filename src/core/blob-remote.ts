@@ -50,27 +50,28 @@ export function resolveRustFsEndpoint(config: BlobRemoteConfig, env: Env): strin
 }
 
 /** Sign an exact path-style S3 request using only the configured credentials. */
-export async function signRustFsObject(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation, init: RequestInit): Promise<Request> {
+export async function signRustFsObject(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation, init: RequestInit, versionId?: string): Promise<Request> {
   const { key, bucket } = resolveRustFsObject(config, location);
   const credentials = resolveRustFsCredentials(config, env);
   const encodedKey = encodeURIComponent(key).replace(/%2F/g, "/")
     .replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
   const url = new URL(`/${bucket}/${encodedKey}`, resolveRustFsEndpoint(config, env));
+  if (versionId !== undefined) url.searchParams.set("versionId", versionId);
   const signer = new AwsClient({ ...credentials, region: config.region, service: "s3", retries: 0 });
   return signer.sign(url, { ...init, redirect: "error" });
 }
 
 /** Request exactly one configured object, without following redirects or exposing response bodies in errors. */
-export async function requestRustFsObject(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation, method: "GET" | "HEAD"): Promise<Response> {
+export async function requestRustFsObject(config: BlobRemoteConfig, env: Env, location: StoreBlobLocation, method: "GET" | "HEAD", versionId?: string): Promise<Response> {
   let response: Response;
   try {
-    const request = await signRustFsObject(config, env, location, { method });
+    const request = await signRustFsObject(config, env, location, { method }, versionId);
     response = await fetch(request, { decompress: false });
   } catch (error) {
     if (error instanceof BlobSourceError) throw error;
     throw new BlobSourceError("unavailable", "Could not reach RustFS");
   }
-  if (response.status === 200) return response;
+  if (response.status === 200 && (versionId === undefined || response.headers.get("x-amz-version-id") === versionId)) return response;
   await response.body?.cancel().catch(() => {});
   const status = response.status;
   if (status === 404) throw new BlobSourceError("missing", "Object not found (HTTP 404)");

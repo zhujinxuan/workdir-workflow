@@ -14,12 +14,12 @@ import {
 import type { PackageManifest, Sha256Prefixed, TreeEntry } from "../schemas/package.ts";
 import { acquireBlobUseLease, readActiveBlobUses, type ActiveBlobUses } from "./blob-in-use.ts";
 import { BLOBS_DIR_NAME } from "./blob-policy.ts";
-import { pruneFileIdentity, type ConfirmedPruneRound } from "./blob-prune-round.ts";
+import { pruneFileIdentity, pruneRetirementPath, PruneRoundProgress, retirementIndex, type ConfirmedPruneRound } from "./blob-prune-round.ts";
 import { collectBlobCacheChange, flushBlobCacheChanges, trackedBlobCacheBytes } from "./blob-cache-usage.ts";
 import { BlobNotVerifiedError, BlobSourceError, readBlobCandidates } from "./blob-read.ts";
 import { managedBlobLocation, requestRustFsObject, rustFsCandidate } from "./blob-remote.ts";
 import { rankBlobsByUse } from "./blob-usage.ts";
-import { listBlobWork, readBlobWorkProtectedDigests, withBlobWorkPruneGuard } from "./blob-work-queue.ts";
+import { listBlobWork, readBlobWorkProtectedDigests, readUnfinishedPrune, withBlobWorkPruneGuard } from "./blob-work-queue.ts";
 import { withCurrentSlotPublicationLock } from "./current-slot.ts";
 import { readCurrentSlotBlobProtection, withCurrentSlotBlobPruneGuard, type CurrentSlotBlobProtection } from "./current-slot-blobs.ts";
 import { WpkgError } from "./exit.ts";
@@ -58,15 +58,6 @@ export type OnlineHddMirror = MirrorDescriptor & {
 };
 
 const RUSTFS_READ_ONLY = "RustFS mounts are read-only for mirror sync. Use `wpkg blob backfill <sha256>` to explicitly upload a verified blob to the configured managed store.";
-
-export interface MirrorSyncSummary {
-  readonly onlineMirrorCount: number;
-  readonly onlineMirrors: readonly string[];
-  readonly copiedCount: number;
-  readonly skippedCount: number;
-  readonly bytesCopied: number;
-  readonly advisories: readonly string[];
-}
 
 function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return err instanceof Error && "code" in err;
@@ -325,12 +316,15 @@ export async function storeVerifiedBlobSnapshot<T extends Pick<TreeEntry, "sha25
   }
 }
 
+export interface SourceBlobBatch {
+  readonly sourceTree: TreeEntry[];
+  readonly newBlobCount: number;
+}
+
 export function storeSourceBlobBatch(
   workdirsRoot: string,
   files: readonly { readonly srcPath: string; readonly relPath: string }[],
-  config: WpkgConfig | undefined,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): { readonly sourceTree: TreeEntry[]; readonly newBlobCount: number; readonly onlineMirrors: readonly OnlineHddMirror[] } {
+): SourceBlobBatch {
   const cacheRoot = getBlobStoreRoot(workdirsRoot);
   assertCacheWritePaths(workdirsRoot, [cacheRoot]);
   let stagingDir: string | undefined;
@@ -349,10 +343,7 @@ export function storeSourceBlobBatch(
       return { srcPath, entry, blobPath };
     });
 
-    // Even a .keep probe can block on the RustFS mount; discover only HDDs for ingest.
-    const onlineMirrors = config === undefined ? [] : [...discoverHddMirrorCandidates(config, env, workdirsRoot)].filter(isOnlineHddMirror);
     assertCacheWritePaths(workdirsRoot, [...cachePaths.values()]);
-    assertMirrorWritePaths(workdirsRoot, cachePaths.keys(), onlineMirrors);
     const scratchRoot = fs.realpathSync(os.tmpdir());
     assertNotFrozenLegacy([scratchRoot], workdirsRoot);
     stagingDir = fs.mkdtempSync(path.join(scratchRoot, "wpkg-ingest-"));
@@ -394,7 +385,7 @@ export function storeSourceBlobBatch(
         newBlobCount += 1;
       }
     }
-    return { sourceTree: plan.map(({ entry }) => entry), newBlobCount, onlineMirrors };
+    return { sourceTree: plan.map(({ entry }) => entry), newBlobCount };
   } catch (err) {
     if (err instanceof WpkgError) {
       throw err;
@@ -489,6 +480,7 @@ function getCandidateMountRoots(
   const disjointFromRustFs = (mountRoot: string) => !rustFsRoots.some((root) =>
     pathContains(root, mountRoot) ||
     pathContains(path.join(mountRoot, "wpkg-blobs"), root) ||
+    pathContains(path.join(mountRoot, "wpkg-packages"), root) ||
     pathContains(path.join(mountRoot, "sha256"), root));
   try {
     if (process.platform === "darwin") {
@@ -663,7 +655,7 @@ export function* discoverMirrorCandidates(
 }
 
 /** HDD admission is independent of the RustFS mount and its availability. */
-function* discoverHddMirrorCandidates(
+export function* discoverHddMirrorCandidates(
   config: WpkgConfig,
   env: Readonly<Record<string, string | undefined>>,
   workdirsRoot: string,
@@ -684,11 +676,11 @@ function* discoverHddMirrorCandidates(
   }
 }
 
-function isOnlineHddMirror(mirror: MirrorDescriptor): mirror is OnlineHddMirror {
+export function isOnlineHddMirror(mirror: MirrorDescriptor): mirror is OnlineHddMirror {
   return mirror.kind === "hdd" && mirror.online && mirror.mirrorRoot !== undefined && mirror.mountRoot !== undefined;
 }
 
-function inspectMirrorBlob(
+export function inspectMirrorBlob(
   workdirsRoot: string,
   mirror: MirrorDescriptor,
   expectedSha256: Sha256Prefixed,
@@ -794,56 +786,6 @@ function copyLocalBlobToMirror(
       unlinkReadOnlySafe(tmpPath);
     }
   }
-}
-
-export function syncManifestBlobsToMirrors(
-  workdirsRoot: string,
-  outputs: readonly TreeEntry[],
-  onlineMirrors: readonly OnlineHddMirror[],
-): MirrorSyncSummary {
-  if (onlineMirrors.length === 0) {
-    return {
-      onlineMirrorCount: 0,
-      onlineMirrors: [],
-      copiedCount: 0,
-      skippedCount: 0,
-      bytesCopied: 0,
-      advisories: [
-        "No independent removable HDD mirror is online; blobs stored locally only. Run `wpkg blob push` when an HDD mirror is connected.",
-        RUSTFS_READ_ONLY,
-      ],
-    };
-  }
-
-  let copiedCount = 0;
-  let skippedCount = 0;
-  let bytesCopied = 0;
-  const seenBlobs = new Set<string>();
-
-  for (const entry of outputs) {
-    if (seenBlobs.has(entry.sha256)) {
-      continue;
-    }
-    seenBlobs.add(entry.sha256);
-    for (const mirror of onlineMirrors) {
-      const action = copyLocalBlobToMirror(workdirsRoot, mirror, entry.sha256, entry.size);
-      if (action === "copied") {
-        copiedCount += 1;
-        bytesCopied += entry.size;
-      } else {
-        skippedCount += 1;
-      }
-    }
-  }
-
-  return {
-    onlineMirrorCount: onlineMirrors.length,
-    onlineMirrors: onlineMirrors.map((m) => m.label),
-    copiedCount,
-    skippedCount,
-    bytesCopied,
-    advisories: [],
-  };
 }
 
 export interface LocalBlobEntry {
@@ -1659,6 +1601,41 @@ export function planBlobPrune(options: BlobPruneOptions): BlobPrunePlan {
   };
 }
 
+/** A worker interrupted after the eviction rename still owns these exact local
+ * bytes. Only that worker can settle the retirement. Slot publication rechecks
+ * the verified inode under the same lock used by settlement. */
+export function verifiedPruneRetirement(root: string, entry: TreeEntry) {
+  const task = readUnfinishedPrune(root);
+  if (!task?.payload || task.result === null) return;
+  const progress = PruneRoundProgress.safeParse(task.result);
+  if (!progress.success) return;
+  const index = retirementIndex(progress.data);
+  const candidate = task.payload.candidates[index];
+  if (!candidate || candidate.sha256 !== entry.sha256 || candidate.size !== entry.size) return;
+  const rootIdentity = task.payload.rootIdentity;
+  const file = pruneRetirementPath(getBlobStoreRoot(root), task.taskId, index);
+  const stat = () => {
+    const dir = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (!dir?.isDirectory() || pruneFileIdentity(dir) !== rootIdentity) return;
+    const current = localPruneStat(root, file);
+    if (current?.isFile() && current.size === BigInt(entry.size) && pruneFileIdentity(current) === candidate.identity) return current;
+  };
+  const initial = stat();
+  if (!initial) return;
+  assertNotFrozenLegacy([file], root);
+  if (!matchesBlob(file, entry)) {
+    throw new WpkgError(EXIT_IO_OR_CORRUPT, "INVALID_PRUNE_CHECKPOINT", `Retiring bytes differ from ${entry.sha256}.`);
+  }
+  const recheck = () => {
+    const current = stat();
+    if (!current || current.mtimeNs !== initial.mtimeNs || current.ctimeNs !== initial.ctimeNs) {
+      throw new WpkgError(EXIT_PRECONDITION, "PRUNE_RETIREMENT_CHANGED", `Retiring bytes changed during selection: ${entry.sha256}.`);
+    }
+  };
+  recheck();
+  return recheck;
+}
+
 export async function pruneBlobs(options: BlobPruneOptions & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly round?: ConfirmedPruneRound;
@@ -1704,9 +1681,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
 
   const selection = localPruneCandidates(scope);
   let snapshot = round?.intent.candidates;
-  // Each candidate gets a fresh name. Reusing a recently deleted name can
-  // transplant another file's creation time on NTFS (file-system tunneling).
-  const retirementPath = (index: number) => path.join(getBlobStoreRoot(workdirsRoot), `.prune-${round!.taskId}-${index}.retiring`);
+  const retirementPath = (index: number) => pruneRetirementPath(getBlobStoreRoot(workdirsRoot), round!.taskId, index);
   let cursor = resumed?.cursor ?? 0;
   let remainingBytes = observedBytes;
   let evictedBlobs = resumed?.evictedBlobs ?? 0;
@@ -1794,7 +1769,7 @@ export async function pruneBlobs(options: BlobPruneOptions & {
       retirementAdvisory = `Retained ${candidate.sha256} during eviction recovery because ${retain}.`;
     });
   if (resumed !== undefined && resumed !== null) {
-    const index = resumed.status === "checking" ? cursor - 1 : cursor;
+    const index = retirementIndex(resumed);
     const retirement = retirementPath(index);
     if (index >= 0 && localPruneStat(workdirsRoot, retirement) !== undefined) {
       settleRetirement(retirement, index, resumed.status);

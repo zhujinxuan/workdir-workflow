@@ -53,9 +53,14 @@ export function openBlobPolicyDb(workdirsRoot: string, mode: "read"): Database |
 export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): Database | null;
 /** Open only local policy state; never create the workdirs root or mutate on a read. */
 export function openBlobPolicyDb(workdirsRoot: string, mode: "read" | "write"): Database | null {
+  return openLocalCacheDb(workdirsRoot, mode, "policy.sqlite");
+}
+
+export function openLocalCacheDb(workdirsRoot: string, mode: "read" | "write", basename: string): Database | null {
+  if (!/^[a-z][a-z0-9-]*\.sqlite$/.test(basename)) throw unsafePolicyPath(basename);
   const cache = localBlobPolicyDir(workdirsRoot, mode);
   if (cache === null) return null;
-  const filename = path.join(cache, "policy.sqlite");
+  const filename = path.join(cache, basename);
   const existing = plainFile(filename);
   if (existing === undefined && mode === "read") return null;
   const journal = `${filename}-journal`;

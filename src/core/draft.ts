@@ -45,9 +45,8 @@ import {
   type SpecYaml,
   type TreeEntry,
 } from "../schemas/package.ts";
-import { acquireBlobUseLease } from "./blob-in-use.ts";
 import { recordBlobUse } from "./blob-usage.ts";
-import { assertRehydrationPaths, rehydratePackage } from "./blobs.ts";
+import { rehydratePackage } from "./blobs.ts";
 import { loadWpkgConfig } from "./config.ts";
 import { assertDraftTreeRemovable } from "./draft-freeze.ts";
 import { WpkgError } from "./exit.ts";
@@ -61,6 +60,8 @@ import {
 } from "./hash.ts";
 import { jcsStringify } from "./jcs.ts";
 import { lineageDepth, walkPackageLineage } from "./lineage.ts";
+import { buildRecordEvidence, differingFiles, installEvidence, recordEvidencePath } from "./record-evidence.ts";
+import { assertCompatiblePackageClosures, RecordInspection, refuseResultConflict } from "./records.ts";
 import {
   assertValidSlug,
   copyDirectoryTree,
@@ -143,6 +144,8 @@ interface PreflightContext {
   readonly role: DraftRole;
   readonly resolvedInputs: Record<string, V5ContextInput>;
   readonly inputPackages: ReadonlyMap<Sha256Prefixed, CrossCasePackageMatch>;
+  readonly inspection: RecordInspection;
+  readonly inputRecords: Record<string, string>;
   readonly runtime: RuntimeResolution;
   readonly hermeticity: Hermeticity;
   readonly configDir: string;
@@ -369,9 +372,10 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
   if (input.detach === true && input.from === undefined) {
     throw new WpkgError(EXIT_USAGE_OR_FREEZE, "DETACH_WITHOUT_FROM", "--detach requires --from <pkg_ref>.");
   }
+  using seedLeases = new DisposableStack();
   const seed = input.from === undefined
     ? undefined
-    : resolveReusablePackageRef(input.from, input.config, input.cwd, caseDir);
+    : resolveReusablePackageRef(input.from, input.config, input.cwd, caseDir, undefined, seedLeases);
   const seedSpec = seed === undefined
     ? undefined
     : parseSpecYaml(fs.readFileSync(path.join(seed.pkgDir, "spec.yaml"), "utf8"));
@@ -409,6 +413,8 @@ export function createDraft(input: CreateDraftInput): DraftCreateResult {
   const mode = modeParsed.data;
 
   if (seed !== undefined && seedSpec !== undefined && seed.caseDir !== caseDir) {
+    // Check all branches before the first missing one can write into the destination.
+    assertCompatiblePackageClosures([{ name: seed.dirName, pkg: seed }], caseDir, input.config.hostId, seedLeases);
     for (const { pkg } of Object.values(seedSpec.inputs)) {
       try {
         resolvePkgRef(caseDir, pkg);
@@ -626,26 +632,14 @@ function resolveDraftInputs(
   config: WpkgConfig,
   env: Readonly<Record<string, string | undefined>>,
   workdirsRoot: string,
-  pinSources: (digests: ReadonlySet<Sha256Prefixed>) => void,
-): { resolvedInputs: Record<string, V5ContextInput>; inputPackages: Map<Sha256Prefixed, CrossCasePackageMatch> } {
+  leases: DisposableStack,
+) {
   const resolved: Record<string, V5ContextInput> = {};
   const inputPackages = new Map<Sha256Prefixed, CrossCasePackageMatch>();
   for (const [slotName, slot] of Object.entries(spec.inputs)) {
     let upstream = inputPackages.get(slot.pkg);
     if (upstream === undefined) {
       upstream = locatePackageCase(resolvePkgRef(caseDir, slot.pkg));
-      const recomputed = computePackageHashesAndId(upstream.manifest.identity);
-      if (recomputed.pkg_id !== upstream.manifest.pkg_id) {
-        throw new WpkgError(
-          EXIT_IO_OR_CORRUPT,
-          "CORRUPT_MANIFEST",
-          `Upstream package "${slot.pkg}" (slot "${slotName}") at ${upstream.pkgDir} failed manifest identity integrity check.`,
-          { slotName, pkgId: slot.pkg, pkgDir: upstream.pkgDir },
-        );
-      }
-      if (upstream.manifest.identity.role === "source") {
-        assertRehydrationPaths(workdirsRoot, upstream);
-      }
       inputPackages.set(slot.pkg, upstream);
     }
 
@@ -684,20 +678,22 @@ function resolveDraftInputs(
     };
   }
 
-  const sourceDigests = new Set<Sha256Prefixed>();
-  for (const upstream of inputPackages.values()) {
-    if (upstream.manifest.identity.role === "source") {
-      // A Recipe's context exposes the Source out/ as well as its selected path.
-      for (const output of upstream.manifest.outputs) sourceDigests.add(output.sha256);
+  const members = Object.entries(spec.inputs).map(([name, { pkg }]) => ({ name, pkg: inputPackages.get(pkg)! }));
+  let inspection = assertCompatiblePackageClosures(members, caseDir, config.hostId, leases);
+  const missing = [];
+  for (const { manifest, record, missingSource } of inspection.packages) {
+    if (missingSource) missing.push({ pkgDir: path.join(caseDir, "store", record.dirName), manifest });
+  }
+  if (missing.length) {
+    for (const target of missing) rehydratePackage(workdirsRoot, target, config, env);
+    // The materialization changed directory stamps. Require a complete new observation.
+    inspection = assertCompatiblePackageClosures(members, caseDir, config.hostId);
+    for (const { missingSource, chain } of inspection.packages) {
+      if (missingSource) throw new WpkgError(EXIT_PRECONDITION, "RECORD_FILES_MISSING", "Source files disappeared after materialization.", { chain });
     }
   }
-  pinSources(sourceDigests);
-  // Every direct input is resolved and its paths checked before hydrating any Source.
-  for (const upstream of inputPackages.values()) {
-    if (upstream.manifest.identity.role === "source") {
-      rehydratePackage(workdirsRoot, upstream, config, env);
-    }
-  }
+  const inputRecords = Object.fromEntries(members.map(({ name, pkg }) =>
+    [name, inspection.inspect(caseDir, pkg.pkgId).recordId]));
 
   for (const [slotName, { pkg_id: pkgId, out_dir: outDir, resolved_path: resolvedPath }] of Object.entries(resolved)) {
     if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
@@ -709,7 +705,8 @@ function resolveDraftInputs(
       );
     }
     const slotPath = spec.inputs[slotName]?.path;
-    if (slotPath !== undefined && !fs.existsSync(resolvedPath)) {
+    if (slotPath !== undefined && (!fs.existsSync(resolvedPath) || !inputPackages.get(pkgId)!.manifest.outputs.some(
+      entry => entry.path === slotPath || entry.path.startsWith(`${slotPath}/`)))) {
       throw new WpkgError(
         EXIT_PRECONDITION,
         "INPUT_PATH_NOT_FOUND",
@@ -718,7 +715,7 @@ function resolveDraftInputs(
       );
     }
   }
-  return { resolvedInputs: resolved, inputPackages };
+  return { resolvedInputs: resolved, inputPackages, inspection, inputRecords };
 }
 
 function assertEnvRequired(
@@ -913,11 +910,9 @@ function runPreflight(
   }
 
   assertClosedDraftRoot(resolvedDraft.draftDir, spec.impl.mode);
-  let sourceUseLease: Disposable | undefined;
+  const sourceUseLease = new DisposableStack();
   try {
-    const { resolvedInputs, inputPackages } = resolveDraftInputs(caseDir, spec, config, input.env, workdirsRoot, digests => {
-      sourceUseLease = acquireBlobUseLease(workdirsRoot, input.cwd, digests);
-    });
+    const inputs = resolveDraftInputs(caseDir, spec, config, input.env, workdirsRoot, sourceUseLease);
     assertEnvRequired(spec.impl.env_required, input.env);
     const runtime = resolveRuntime(spec.impl.runtime, config, operation === "seal");
     const hermeticity = deriveHermeticity(spec.impl.runtime.kind, spec.impl.externals);
@@ -929,8 +924,7 @@ function runPreflight(
       resolvedDraft,
       spec,
       role,
-      resolvedInputs,
-      inputPackages,
+      ...inputs,
       runtime,
       hermeticity,
       configDir: path.join(resolvedDraft.draftDir, "config"),
@@ -940,7 +934,7 @@ function runPreflight(
       sourceUseLease,
     };
   } catch (error) {
-    sourceUseLease?.[Symbol.dispose]();
+    sourceUseLease.dispose();
     throw error;
   }
 }
@@ -1296,6 +1290,7 @@ function writeRunWitness(
   draftDir: string,
   draftId: string,
   identityHash: Sha256Prefixed,
+  inputRecords: Record<string, string>,
   repoDirty: boolean,
   outputs: readonly TreeEntry[],
 ): RunWitness {
@@ -1303,6 +1298,7 @@ function writeRunWitness(
     schema: "workdir-run-witness/v5",
     draft_id: draftId,
     identity_hash: identityHash,
+    input_records: inputRecords,
     repo_dirty: repoDirty,
     outputs: [...outputs],
     recorded_at: new Date().toISOString(),
@@ -1320,11 +1316,10 @@ function hasValidCleanWitness(
   draftDir: string,
   draftId: string,
   expectedIdentityHash: Sha256Prefixed,
+  inputRecords: Record<string, string>,
   currentOutTree: readonly TreeEntry[],
+  cachePath: string | undefined,
 ): boolean {
-  if (currentOutTree.length === 0) {
-    return false;
-  }
   const witnessPath = path.join(draftDir, WITNESS_FILENAME);
   if (!fs.existsSync(witnessPath)) {
     return false;
@@ -1349,10 +1344,19 @@ function hasValidCleanWitness(
   if (witness.identity_hash !== expectedIdentityHash) {
     return false;
   }
-  if (witness.outputs.length === 0) {
-    return false;
+  if (witness.outputs.length === 0) return false;
+  if (jcsStringify(witness.input_records ?? {}) !== jcsStringify(inputRecords)) {
+    throw new WpkgError(EXIT_PRECONDITION, "DRAFT_INPUT_DRIFT", `Input records changed since running ${draftId}. Keep the witnessed outputs separate.`, {
+      draftId, expectedInputs: witness.input_records ?? null, actualInputs: inputRecords,
+    });
   }
-  return treesEqual(witness.outputs, currentOutTree);
+  if (treesEqual(witness.outputs, currentOutTree)) return true;
+  if (cachePath !== undefined) {
+    throw new WpkgError(EXIT_PRECONDITION, "DRAFT_OUTPUT_DRIFT", `Outputs changed since running ${draftId}; refusing to discard them for ${cachePath}.`, {
+      draftDir, cachePath, differences: differingFiles(witness.outputs, currentOutTree),
+    });
+  }
+  return false;
 }
 
 function recordDraftSourceUse(pf: PreflightContext): void {
@@ -1381,11 +1385,13 @@ export function runDraftRecipe(input: RunDraftInput): DraftRunResult {
   executeRecipe(pf, input.env);
   const outputs = hashDirectoryTree(pf.outDir);
   const repoDirty = pf.runtime.isDirty || runtimeDrifted(pf.runtime);
+  pf.inspection.assertStable();
   if (outputs.length > 0) {
     writeRunWitness(
       pf.resolvedDraft.draftDir,
       pf.resolvedDraft.meta.draft_id,
       identityHash,
+      pf.inputRecords,
       repoDirty,
       outputs,
     );
@@ -1476,35 +1482,32 @@ export function sealDraft(input: SealDraftInput): SealResult {
   const cachePath = pureAllocation?.existingMatchPath;
   const cached = cachePath === undefined ? undefined : readStoreManifest(cachePath);
 
-  let witnessUsed = false;
+  const preIdentityHash = computeIdentityHash(preIdentity);
   let recipeRan = false;
-  let outTree: TreeEntry[];
-  if (cached !== undefined) {
+  let outTree = fs.existsSync(path.join(draftDir, WITNESS_FILENAME)) ? hashDirectoryTree(pf.outDir) : [];
+  const witnessUsed = hasValidCleanWitness(draftDir, meta.draft_id, preIdentityHash, pf.inputRecords, outTree, cachePath);
+  if (cached !== undefined && !witnessUsed) {
     outTree = cached.outputs;
-  } else {
-    const preIdentityHash = computeIdentityHash(preIdentity);
-    outTree = hashDirectoryTree(pf.outDir);
-    witnessUsed = hasValidCleanWitness(draftDir, meta.draft_id, preIdentityHash, outTree);
-    if (!witnessUsed) {
-      removeRunWitness(draftDir);
-      executeRecipe(pf, input.env);
-      recipeRan = true;
-      assertDraftTreeRemovable(draftDir, input.cwd);
-      if (runtimeDrifted(pf.runtime)) {
-        throw new WpkgError(EXIT_PRECONDITION, "RUNTIME_CHANGED", "The external checkout changed during Recipe execution.");
-      }
-      assertClosedDraftRoot(draftDir, pf.spec.impl.mode);
-      outTree = hashDirectoryTree(pf.outDir);
-      if (outTree.length === 0) {
-        throw new WpkgError(
-          EXIT_PRECONDITION,
-          "EMPTY_OUTPUT",
-          `Refused to seal Draft "${meta.draft_id}": Build and Verify packages must emit at least one artifact into out/.`,
-          { draftId: meta.draft_id, outDir: pf.outDir },
-        );
-      }
-      writeRunWitness(draftDir, meta.draft_id, preIdentityHash, false, outTree);
+  } else if (!witnessUsed) {
+    removeRunWitness(draftDir);
+    executeRecipe(pf, input.env);
+    recipeRan = true;
+    assertDraftTreeRemovable(draftDir, input.cwd);
+    if (runtimeDrifted(pf.runtime)) {
+      throw new WpkgError(EXIT_PRECONDITION, "RUNTIME_CHANGED", "The external checkout changed during Recipe execution.");
     }
+    assertClosedDraftRoot(draftDir, pf.spec.impl.mode);
+    outTree = hashDirectoryTree(pf.outDir);
+    if (outTree.length === 0) {
+      throw new WpkgError(
+        EXIT_PRECONDITION,
+        "EMPTY_OUTPUT",
+        `Refused to seal Draft "${meta.draft_id}": Build and Verify packages must emit at least one artifact into out/.`,
+        { draftId: meta.draft_id, outDir: pf.outDir },
+      );
+    }
+    pf.inspection.assertStable();
+    writeRunWitness(draftDir, meta.draft_id, preIdentityHash, pf.inputRecords, false, outTree);
   }
 
   const identity: PackageIdentity = pureHashes === undefined ? { ...preIdentity, out_tree: outTree } : preIdentity;
@@ -1516,7 +1519,11 @@ export function sealDraft(input: SealDraftInput): SealResult {
     if (manifest.pkg_id !== pkg_id) {
       throw new WpkgError(EXIT_IO_OR_CORRUPT, "CORRUPT_MANIFEST", `Unexpected Package ID at ${existing}.`);
     }
-    verifySealedPackageIntegrity(existing, manifest);
+    const record = pf.inspection.inspect(pf.caseDir, pkg_id, [existing, pkg_id], alloc.dirName);
+    if (witnessUsed && !treesEqual(outTree, manifest.outputs)) {
+      refuseResultConflict(pkg_id, { chain: [draftDir, pkg_id], outputs: outTree },
+        { chain: [existing, pkg_id], outputs: manifest.outputs, resultId: record.resultId });
+    }
   }
 
   if (pf.role === "build") {
@@ -1590,6 +1597,14 @@ export function sealDraft(input: SealDraftInput): SealResult {
       if (manifest === undefined) {
         input.beforePublish?.(candidate, finalStoreDir);
         fs.writeFileSync(path.join(stagingDir, "manifest.json"), `${JSON.stringify(candidate, null, 2)}\n`, { flag: "wx" });
+        const { hostId, observedAt } = pf.inspection;
+        pf.inspection.commit();
+        if (hostId !== undefined) {
+          const evidence = buildRecordEvidence(stagingDir, candidate, {
+            hostId, project: path.basename(path.dirname(pf.caseDir)), case: path.basename(pf.caseDir), dirName: alloc.dirName,
+          }, new Map(pf.inspection.records.map(record => [record.pkgId, record])), observedAt);
+          installEvidence(recordEvidencePath(pf.caseDir, alloc.dirName), evidence);
+        }
         fs.renameSync(stagingDir, finalStoreDir);
         manifest = candidate;
       }
@@ -1607,7 +1622,10 @@ export function sealDraft(input: SealDraftInput): SealResult {
       removeTreeForce(stagingDir);
     }
   }
-  if (existing !== undefined && manifest !== undefined) input.beforePublish?.(manifest, finalStoreDir);
+  if (existing !== undefined && manifest !== undefined) {
+    pf.inspection.assertStable();
+    input.beforePublish?.(manifest, finalStoreDir);
+  }
 
   removeTreeForce(draftDir);
   const result = SealResultSchema.parse({

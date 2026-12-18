@@ -281,7 +281,7 @@ test("read rejects writes into a sealed Package before fetching", async () => {
     const { caseDir } = CaseNewResultSchema.parse((await fixture.run(["case", "new", "protected", "--project", "blob"])).envelope.data);
     writeFileSync(path.join(fixture.dir, "source.txt"), "existing Source");
     const { storeDir } = IngestResultSchema.parse((await fixture.run([
-      "pkg", "ingest", "protected", "--from", "source.txt", "--case", caseDir, "--local-only",
+      "pkg", "ingest", "protected", "--from", "source.txt", "--case", caseDir,
     ])).envelope.data);
     const out = path.join(storeDir, "out");
     fixture.setObject(OBJECT_PATH, BYTES);

@@ -1,19 +1,24 @@
 import { buildCommand, buildRouteMap, type Command, type RouteMap } from "@stricli/core";
-import { loadWpkgConfig } from "../../core/config.ts";
+import { assertProjectAuthority, loadWpkgConfig } from "../../core/config.ts";
 import {
   attachVerify,
-  cancelDelivery,
   checkCurrentSlots,
   deliverBuild,
   listCurrentSlots,
   packDelivery,
-  recordDispatch,
   repairProjectLinks,
+  resolveProjectDir,
   retitleProjectTarget,
   setCurrentSlot,
 } from "../../core/delivery.ts";
 import { SHARED_GLOBAL_FLAGS, type CommandSuccess, type GlobalFlags, type WpkgContext } from "../context.ts";
+import { buildDispatchRoutes, buildSuggestVerifyCommand } from "./project-dispatch.ts";
+import { cancelAfterReview } from "../../core/dispatch.ts";
 import { buildProjectSlotBundleCommand } from "./project-slot-bundle.ts";
+import path from "node:path";
+import { EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../../schemas/exit-code.ts";
+import { WpkgError } from "../../core/wpkg-error.ts";
+import { exactSelection, syncedSelection, syncCurrentSlots } from "../../core/slot-sync.ts";
 
 export interface ProjectRouteDeps {
   readonly runCommand: (
@@ -37,6 +42,7 @@ interface DeliverAttachVerifyFlags extends GlobalFlags {
 }
 
 interface DeliverCancelFlags extends GlobalFlags {
+  readonly confirmedUnsent: boolean;
   readonly reason: string;
   readonly project?: string | undefined;
 }
@@ -45,16 +51,6 @@ interface DeliverPackFlags extends GlobalFlags {
   readonly format?: string | undefined;
   readonly includeVerify: boolean;
   readonly dest?: string | undefined;
-  readonly project?: string | undefined;
-}
-
-interface DispatchFlags extends GlobalFlags {
-  readonly channel: string;
-  readonly recipient: string;
-  readonly operator: string;
-  readonly note?: string | undefined;
-  readonly bundle?: string | undefined;
-  readonly includeVerify: boolean;
   readonly project?: string | undefined;
 }
 
@@ -76,6 +72,8 @@ interface SlotCheckFlags extends GlobalFlags {
 
 interface SlotListFlags extends GlobalFlags {
   readonly project?: string | undefined;
+  readonly synced: boolean;
+  readonly latest: boolean;
 }
 
 interface RetitleFlags extends GlobalFlags {
@@ -121,6 +119,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     async func(this: WpkgContext, flags: DeliverCreateFlags, pkgRef: string) {
       await deps.runCommand(this, "project deliver", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
+        assertProjectAuthority(config);
         const result = deliverBuild({
           pkgRef,
           slug: flags.slug,
@@ -189,6 +188,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     ) {
       await deps.runCommand(this, "project deliver attach-verify", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
+        assertProjectAuthority(config);
         const result = attachVerify({
           deliveryFolder,
           verifyPkgRef,
@@ -223,6 +223,11 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
           parse: (val: string) => val,
           brief: "Why this Delivery must not be sent",
         },
+        confirmedUnsent: {
+          kind: "boolean",
+          brief: "User confirms this Delivery has never been sent (required with projectSync)",
+          default: false,
+        },
         project: {
           kind: "parsed",
           parse: (val: string) => val,
@@ -243,8 +248,10 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     async func(this: WpkgContext, flags: DeliverCancelFlags, deliveryFolder: string) {
       await deps.runCommand(this, "project deliver cancel", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
-        const result = cancelDelivery({
+        assertProjectAuthority(config);
+        const result = cancelAfterReview({
           deliveryFolder,
+          confirmedUnsent: flags.confirmedUnsent,
           reason: flags.reason,
           cwd: this.cwd,
           config,
@@ -306,6 +313,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     async func(this: WpkgContext, flags: DeliverPackFlags, deliveryFolder: string) {
       await deps.runCommand(this, "project deliver pack", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
+        assertProjectAuthority(config);
         const result = packDelivery({
           deliveryFolder,
           includeVerify: flags.includeVerify,
@@ -318,87 +326,6 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
         return {
           data: result,
           humanText: `Packed ${result.fileCount} file(s) to ${result.bundleAbsPath} (${result.bundleSha256})`,
-        };
-      });
-    },
-  });
-
-  const dispatchCommand = buildCommand<DispatchFlags, [deliveryFolder: string], WpkgContext>({
-    docs: {
-      brief: "Record a completed external send; this command does not transmit files",
-    },
-    parameters: {
-      flags: {
-        ...SHARED_GLOBAL_FLAGS,
-        channel: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Delivery channel (e.g. wechat, email, usb, portal)",
-        },
-        recipient: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "External recipient name/organization",
-        },
-        operator: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Sending operator identifier",
-        },
-        note: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Optional factual note for this dispatch",
-          optional: true,
-        },
-        bundle: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Path from cwd to the exact archive sent (Pack prints the absolute path)",
-          optional: true,
-        },
-        includeVerify: {
-          kind: "boolean",
-          brief: "Attest that the sent archive included Verify evidence (requires --bundle)",
-          default: false,
-        },
-        project: {
-          kind: "parsed",
-          parse: (val: string) => val,
-          brief: "Target project name or path (defaults to searching upward from cwd)",
-          optional: true,
-        },
-      },
-      positional: {
-        kind: "tuple",
-        parameters: [
-          {
-            brief: "Delivery folder name under <project>/deliveries/",
-            parse: (val: string) => val,
-          },
-        ],
-      },
-    },
-    async func(this: WpkgContext, flags: DispatchFlags, deliveryFolder: string) {
-      await deps.runCommand(this, "project dispatch", () => {
-        const { config } = loadWpkgConfig(this.configPath, this.env);
-        const result = recordDispatch({
-          deliveryFolder,
-          channel: flags.channel,
-          recipient: flags.recipient,
-          operator: flags.operator,
-          cwd: this.cwd,
-          config,
-          ...(flags.note !== undefined ? { note: flags.note } : {}),
-          ...(flags.bundle !== undefined ? { bundle: flags.bundle } : {}),
-          ...(flags.bundle !== undefined || flags.includeVerify
-            ? { includeVerify: flags.includeVerify }
-            : {}),
-          ...(flags.project !== undefined ? { projectOption: flags.project } : {}),
-        });
-        return {
-          data: result,
-          humanText: `Recorded dispatch ${result.dispatch.id} (${result.dispatch.channel} -> ${result.dispatch.recipient}) on ${result.folderName}`,
         };
       });
     },
@@ -501,9 +428,11 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
         if (result.usedFallback) {
           this.advisories.push(`Used Directory Junction fallback for ${result.outLink}.`);
         }
+        if (result.findings) this.advisories.push(`Acknowledged ${result.findings.length} lineage divergence finding(s).`);
+        const nas = result.sync ? `; NAS ${result.sync.status}${result.sync.reason ? `: ${result.sync.reason}` : ""}` : "";
         return {
           data: result,
-          humanText: `Set slot "${result.slot}" -> ${result.slotData.pkg_id} (${result.linkKind})`,
+          humanText: `Set local slot "${result.slot}" -> ${result.slotData.pkg_id} (${result.linkKind})${nas}`,
         };
       });
     },
@@ -550,6 +479,25 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     },
   });
 
+  const slotSyncCommand = buildCommand<RepairLinksFlags, [], WpkgContext>({
+    docs: { brief: "Synchronize the active local Registry to NAS without publishing Packages" },
+    parameters: {
+      flags: {
+        ...SHARED_GLOBAL_FLAGS,
+        project: { kind: "parsed", parse: value => value, optional: true, brief: "Target Project name or path" },
+      },
+      positional: { kind: "tuple", parameters: [] },
+    },
+    async func(this: WpkgContext, flags) {
+      await deps.runCommand(this, "project slot sync", () => {
+        const { config } = loadWpkgConfig(this.configPath, this.env);
+        assertProjectAuthority(config);
+        const data = syncCurrentSlots(resolveProjectDir(flags.project, this.cwd, config), config, this.env);
+        return { data, humanText: `Synchronized ${data.slots.length} Current Slot(s) to NAS for ${data.project}.` };
+      });
+    },
+  });
+
   const slotListCommand = buildCommand<SlotListFlags, [], WpkgContext>({
     docs: {
       brief: "List authoritative Current Slots in <project>/registry/current/",
@@ -557,6 +505,8 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     parameters: {
       flags: {
         ...SHARED_GLOBAL_FLAGS,
+        synced: { kind: "boolean", default: false, brief: "Read only the last complete NAS selection (may be stale)" },
+        latest: { kind: "boolean", default: false, brief: "Require the interactive host's exact local Registry" },
         project: {
           kind: "parsed",
           parse: (val: string) => val,
@@ -572,6 +522,21 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     async func(this: WpkgContext, flags: SlotListFlags) {
       await deps.runCommand(this, "project slot list", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
+        if (flags.latest && flags.synced) throw new WpkgError(EXIT_USAGE_OR_FREEZE, "SLOT_SCOPE_INVALID", "Choose --latest or --synced, not both.");
+        const reader = config.projectSync && config.projectSync.authority !== config.hostId;
+        if (flags.latest && (reader || !config.hostId)) {
+          throw new WpkgError(EXIT_PRECONDITION, "SLOT_LATEST_UNAVAILABLE", "Read --latest on the configured interactive host; NAS may be stale.");
+        }
+        if (flags.synced || reader || flags.latest) {
+          const requested = flags.project?.trim();
+          const data = flags.latest
+            ? { ...exactSelection(resolveProjectDir(flags.project, this.cwd, config), config, this.env).selection, scope: "authority", mayBeStale: false }
+            : syncedSelection(config, requested && requested !== "." && requested !== ".." && !/[\\/]/.test(requested)
+              ? requested : path.basename(resolveProjectDir(flags.project, this.cwd, config)));
+          const label = data.mayBeStale ? "Last complete NAS sync (may be stale)" : "Local authority";
+          const lines = data.slots.map(s => `${s.slotData.slot}: ${s.pkgId} / ${s.recordId} (${s.origin.hostId}) — ${s.slotData.note}`);
+          return { data, humanText: [label, ...lines].join("\n") };
+        }
         const result = listCurrentSlots({
           cwd: this.cwd,
           config,
@@ -625,6 +590,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     async func(this: WpkgContext, flags: RetitleFlags, target: string, title: string) {
       await deps.runCommand(this, "project retitle", () => {
         const { config } = loadWpkgConfig(this.configPath, this.env);
+        assertProjectAuthority(config);
         const result = retitleProjectTarget({
           target,
           title,
@@ -644,6 +610,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
     routes: {
       create: deliverCreateCommand,
       "attach-verify": deliverAttachVerifyCommand,
+      "suggest-verify": buildSuggestVerifyCommand(deps.runCommand),
       pack: deliverPackCommand,
       cancel: deliverCancelCommand,
     },
@@ -654,6 +621,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
   const projectSlotRoutes = buildRouteMap({
     routes: {
       set: slotSetCommand,
+      sync: slotSyncCommand,
       check: slotCheckCommand,
       bundle: buildProjectSlotBundleCommand(deps.runCommand),
       list: slotListCommand,
@@ -664,7 +632,7 @@ export function buildProjectRoutes(deps: ProjectRouteDeps): RouteMap<WpkgContext
   return buildRouteMap({
     routes: {
       deliver: projectDeliverRoutes,
-      dispatch: dispatchCommand,
+      dispatch: buildDispatchRoutes(deps.runCommand),
       slot: projectSlotRoutes,
       retitle: retitleCommand,
       "repair-links": repairLinksCommand,

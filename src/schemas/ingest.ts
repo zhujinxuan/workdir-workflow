@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { MirrorSyncSummarySchema } from "./blob.ts";
 import { PackageManifestSchema, Sha256PrefixedSchema } from "./package.ts";
 
 export const IngestResultSchema = z.object({
@@ -12,6 +11,4 @@ export const IngestResultSchema = z.object({
   blobCount: z.number().int().nonnegative(),
   newBlobCount: z.number().int().nonnegative(),
   manifest: PackageManifestSchema,
-  mirrorSync: MirrorSyncSummarySchema.optional(),
-  advisories: z.array(z.string().min(1)).optional(),
 }).strict();

@@ -3,6 +3,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { open } from "node:fs/promises";
 import { StoreBlobLocationSchema, type BlobRemoteConfig, type StoreBlobLocation } from "../schemas/blob-remote.ts";
 import type { SharedBlobRecord } from "../schemas/blob-shared.ts";
+import type { WpkgConfig } from "../schemas/config.ts";
 import { EXIT_IO_OR_CORRUPT, EXIT_PRECONDITION, EXIT_USAGE_OR_FREEZE } from "../schemas/exit-code.ts";
 import type { Sha256Prefixed } from "../schemas/package.ts";
 import { BlobSourceError, describeBlobLocation, parseBlobQuery, writeBlobChunk } from "./blob-read.ts";
@@ -19,7 +20,7 @@ interface FspPhotoOptions {
   readonly relPath: string;
   readonly blake3?: string | undefined;
   readonly sha256?: string | undefined;
-  readonly ingest?: { readonly slug: string; readonly cwd: string; readonly caseOption?: string };
+  readonly ingest?: { readonly slug: string; readonly cwd: string; readonly caseOption?: string; readonly config: WpkgConfig };
 }
 
 interface FspPhotoVerification {
